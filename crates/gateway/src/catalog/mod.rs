@@ -52,6 +52,9 @@ mod tests {
             pricing,
             family: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         }
     }
 
@@ -62,7 +65,8 @@ mod tests {
             cost_band(&model_with_pricing(Some(ModelPricing {
                 input_per_1k: 0.0002,
                 output_per_1k: 0.0006,
-                per_request: None
+                per_request: None,
+                cached_input_per_1k: None,
             }))),
             CostBand::Low
         ); // 0.0008 < 0.002
@@ -70,7 +74,8 @@ mod tests {
             cost_band(&model_with_pricing(Some(ModelPricing {
                 input_per_1k: 0.0008,
                 output_per_1k: 0.004,
-                per_request: None
+                per_request: None,
+                cached_input_per_1k: None,
             }))),
             CostBand::Mid
         ); // 0.0048 < 0.02
@@ -78,7 +83,8 @@ mod tests {
             cost_band(&model_with_pricing(Some(ModelPricing {
                 input_per_1k: 0.02,
                 output_per_1k: 0.06,
-                per_request: None
+                per_request: None,
+                cached_input_per_1k: None,
             }))),
             CostBand::High
         ); // 0.08 ≥ 0.02
@@ -87,7 +93,8 @@ mod tests {
             cost_band(&model_with_pricing(Some(ModelPricing {
                 input_per_1k: 0.002,
                 output_per_1k: 0.0,
-                per_request: None
+                per_request: None,
+                cached_input_per_1k: None,
             }))),
             CostBand::Mid
         );
@@ -95,7 +102,8 @@ mod tests {
             cost_band(&model_with_pricing(Some(ModelPricing {
                 input_per_1k: 0.02,
                 output_per_1k: 0.0,
-                per_request: None
+                per_request: None,
+                cached_input_per_1k: None,
             }))),
             CostBand::High
         );
@@ -104,6 +112,7 @@ mod tests {
             input_per_1k: 0.02,
             output_per_1k: 0.06,
             per_request: None,
+            cached_input_per_1k: None,
         })); // would be High
         over.catalog = Some(CatalogMeta {
             cost_band: Some(CostBand::Low),

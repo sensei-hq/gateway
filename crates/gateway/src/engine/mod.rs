@@ -28,6 +28,7 @@ mod consensus;
 mod dispatch;
 mod execute;
 pub(crate) mod exhaustion;
+pub mod observe;
 mod panel;
 mod stream;
 mod util;
@@ -79,6 +80,11 @@ pub struct Gateway {
     /// from Task 7, write side is the `PerformanceRecorder` in `recorders` —
     /// both share this one store, exactly as `cooldown` and `model_lockout` do.
     performance: crate::gates::performance::PerformanceStore,
+    /// Execution-trace observers (gh#106): notified on every recorded
+    /// `ExecutionTrace` (success and failure). Empty ⇒ no notifications;
+    /// the store write in `record_trace` is unchanged. Sink/reporting
+    /// surface for dashboards and alerts — see `ExecutionObserver`.
+    trace_observers: Vec<std::sync::Arc<dyn crate::engine::observe::ExecutionObserver>>,
     /// Randomness for weighted routing, handed to every selection via
     /// [`Self::selection_service`].
     ///
@@ -156,6 +162,7 @@ impl Gateway {
             performance,
             rng: Arc::new(crate::random::SplitMix64::from_entropy()),
             resilience_min_samples: resilience.min_samples,
+            trace_observers: Vec::new(),
         }
     }
 
@@ -188,6 +195,16 @@ impl Gateway {
     /// Attach a [`GatewayStore`] so each terminal call is persisted (enabling
     /// burn-rate/spend queries and, on the AUTH track, quota enforcement).
     /// Builder-style; without it the gateway records nothing.
+    /// Register an [`observe::ExecutionObserver`] notified on every recorded
+    /// `ExecutionTrace` (gh#106). Builder-style; empty by default.
+    pub fn with_execution_observer(
+        mut self,
+        observer: Arc<dyn observe::ExecutionObserver>,
+    ) -> Self {
+        self.trace_observers.push(observer);
+        self
+    }
+
     pub fn with_store(mut self, store: Arc<dyn GatewayStore>) -> Self {
         self.store = Some(store);
         self
@@ -544,6 +561,10 @@ impl Gateway {
                         (Some(a), Some(b)) => Some(a.max(b)),
                         (a, b) => a.or(b),
                     },
+                    cached_input_per_1k: match (w.cached_input_per_1k, p.cached_input_per_1k) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    },
                 },
             });
         }
@@ -600,6 +621,20 @@ impl Gateway {
     /// rule nobody asked for. The number to watch is `execution_traces`' size (one
     /// object per call), not this write's latency.
     async fn record_trace(&self, trace: StoredTrace) {
+        // Observer surface first (gh#106): sinks for dashboards/alerts see
+        // the trace whether or not a store is configured.
+        for observer in &self.trace_observers {
+            observer.on_trace(&trace.trace);
+        }
+        #[cfg(feature = "metrics")]
+        {
+            metrics::counter!("gateway.calls").increment(1);
+            if trace.trace.status == crate::types::trace::TraceStatus::Success {
+                metrics::counter!("gateway.calls.success").increment(1);
+            } else {
+                metrics::counter!("gateway.calls.failed").increment(1);
+            }
+        }
         if let Some(store) = &self.store
             && let Err(e) = store.insert_execution_trace(&trace).await
         {
@@ -916,6 +951,9 @@ mod min_window_tests {
             max_output_tokens,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         }
     }
 
@@ -1016,6 +1054,7 @@ mod min_window_tests {
             input_per_1k,
             output_per_1k,
             per_request,
+            cached_input_per_1k: None,
         });
         m
     }

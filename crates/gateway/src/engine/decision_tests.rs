@@ -125,6 +125,9 @@ fn model(id: &str, router: &str, api_model_id: &str, window: u32) -> ModelConfig
         max_output_tokens: 1,
         pricing: None,
         catalog: None,
+        supports_structured_output: true,
+        supports_tool_calling: true,
+        supports_vision: true,
     }
 }
 
@@ -208,6 +211,7 @@ fn decision_request(state: serde_json::Value, questions: DecisionQuestions) -> I
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     }
 }
 

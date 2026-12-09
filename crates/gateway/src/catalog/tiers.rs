@@ -9,6 +9,14 @@ use std::collections::HashMap;
 /// persistence layer that SP-CAT deliberately holds off — so they stub to
 /// `Priority` with a loud warning. Callers detect the degrade via
 /// [`IntraTierStrategy::is_dynamic`].
+///
+/// These two dynamic variants are **held off, not planned**: without live
+/// usage they cannot order by anything but config, and inventing a config-only
+/// approximation (e.g. sorting by free-allowance size) would be a different
+/// strategy under the same name. They stay on the public surface only so
+/// existing configs that name them keep deserializing; new configs should use
+/// `Priority` or `Cost` (gh#113). Remove them once the persistence layer lands
+/// (torii owns persistence — see DECISIONS §11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum IntraTierStrategy {
     Priority,
@@ -262,6 +270,9 @@ mod tests {
             pricing: None,
             family: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         }
     }
 
@@ -284,6 +295,7 @@ mod tests {
                 input_per_1k: blended / 2.0,
                 output_per_1k: blended / 2.0,
                 per_request: None,
+                cached_input_per_1k: None,
             }),
             ..base(id)
         }
@@ -340,6 +352,9 @@ mod tests {
     fn with_catalog(id: &str, meta: CatalogMeta) -> ModelConfig {
         ModelConfig {
             catalog: Some(meta),
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
             ..base(id)
         }
     }

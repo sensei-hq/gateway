@@ -71,6 +71,31 @@ impl super::Gateway {
         // `tests::the_engine_selects_on_the_pessimistic_estimate_not_the_cost_one`.
         let input_tokens = estimate_input_tokens(&request.payload);
         let input_tokens_pessimistic = estimate_input_tokens_pessimistic(&request.payload);
+        // The request's output cap feeds the budget estimate (gh#107): price
+        // the output the caller will actually buy, not the model ceiling.
+        let max_output_tokens = match &request.payload {
+            crate::types::request::Payload::Chat { max_tokens, .. } => *max_tokens,
+            _ => None,
+        };
+        // Feature needs for the capability gate (gh#97/#103): schema-constrained,
+        // tool-bearing, or image-bearing requests only admit models that honor them.
+        let (needs_structured_output, needs_tool_calling, needs_vision) = match &request.payload {
+            crate::types::request::Payload::Chat {
+                messages,
+                response_format,
+                tools,
+                ..
+            } => {
+                use crate::types::request::MediaAttachment;
+                let has_image = messages.iter().any(|m| {
+                    m.attachments
+                        .iter()
+                        .any(|a| matches!(a, MediaAttachment::Image { .. }))
+                });
+                (response_format.is_some(), !tools.is_empty(), has_image)
+            }
+            _ => (false, false, false),
+        };
         let criteria = SelectionCriteria {
             capability: request.capability.clone(),
             model: request.model.clone(),
@@ -79,6 +104,10 @@ impl super::Gateway {
             budget: request.budget,
             input_tokens: Some(input_tokens),
             input_tokens_pessimistic: Some(input_tokens_pessimistic),
+            max_output_tokens,
+            needs_structured_output,
+            needs_tool_calling,
+            needs_vision,
             // One of the TWO sites (with `stream.rs`) where a caller's routing
             // preferences enter selection. `None` here made the whole of
             // SP-ROUTE-1 inert with a green suite — `only`/`ignore` never
@@ -188,6 +217,7 @@ impl super::Gateway {
                             actual_cost: response.actual_cost.clone(),
                             routing: response.routing.clone(),
                         },
+                        request.correlation_id.as_deref(),
                     ))
                     .await;
                     return Ok(response);
@@ -297,6 +327,7 @@ impl super::Gateway {
                     actual_cost: None,
                     routing: result.decision.clone(),
                 },
+                request.correlation_id.as_deref(),
             ))
             .await;
         }
@@ -439,10 +470,11 @@ impl super::Gateway {
                     candidate.model_config.pricing.as_ref(),
                     response.usage.clone(),
                 ) {
-                    response.actual_cost = Some(Cost::from_usage(
+                    response.actual_cost = Some(Cost::from_usage_with_fee(
                         &usage,
                         pricing.input_per_1k,
                         pricing.output_per_1k,
+                        pricing.per_request.unwrap_or(0.0),
                     ));
                 }
 
@@ -617,10 +649,15 @@ fn build_trace(
     call: &InferenceCall,
     result: &SelectionResult,
     outcome: TraceOutcome<'_>,
+    correlation_id: Option<&str>,
 ) -> StoredTrace {
     let created_at = call.recorded_at;
     let trace = ExecutionTrace {
-        request_id: call.id.to_string(),
+        // Caller's id when set (gh#106: links the trace back to the
+        // orchestrator run/effect), else the ledger row's own id.
+        request_id: correlation_id
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| call.id.to_string()),
         capability: call.capability.clone(),
         status: outcome.status,
         // The call's own figure rather than a second measurement, so the trace and

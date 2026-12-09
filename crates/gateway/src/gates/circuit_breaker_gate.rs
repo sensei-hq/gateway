@@ -33,6 +33,25 @@ impl CircuitBreakerSink {
     }
 }
 
+/// Whether a failure is a caller fault, not endpoint evidence (gh#108):
+/// an input the candidate cannot serve, a malformed request, or a 4xx
+/// provider rejection (bad request, unknown model, validation — 401/429
+/// already map to their own variants upstream). Such errors cast NO breaker
+/// vote: counting them would trip the breaker on caller mistakes and then
+/// block healthy traffic. Server faults (5xx), transport (`Network` /
+/// `Timeout`), rate limits, and auth still count — they say something
+/// about the endpoint or its credentials.
+fn is_client_error(e: Option<&crate::types::error::GatewayError>) -> bool {
+    match e {
+        Some(crate::types::error::GatewayError::InputRejected { .. })
+        | Some(crate::types::error::GatewayError::InvalidRequest { .. }) => true,
+        Some(crate::types::error::GatewayError::ProviderError {
+            status: Some(s), ..
+        }) => (400..500).contains(s),
+        _ => false,
+    }
+}
+
 impl HealthRecorder for CircuitBreakerSink {
     fn on_outcome(&self, o: &AttemptOutcome<'_>) -> Option<std::time::Instant> {
         // A `StreamAcquired` outcome is a latency observation, not a verdict —
@@ -48,6 +67,10 @@ impl HealthRecorder for CircuitBreakerSink {
         }
         if o.success {
             self.breaker.record_success(o.endpoint);
+            None
+        } else if is_client_error(o.error) {
+            // Caller fault — the endpoint said nothing about its health.
+            // No vote in either direction (gh#108).
             None
         } else {
             self.breaker.record_failure(o.endpoint);
@@ -98,6 +121,9 @@ mod tests {
             max_output_tokens: 8192,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         }
     }
 
@@ -133,6 +159,10 @@ mod tests {
             // Not a window test — `None` admits, so this fixture is unaffected by
             // `ContextWindowGate`.
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             health: &health,
             now: Instant::now(),
             config: &gateway_config,
@@ -169,6 +199,10 @@ mod tests {
             // Not a window test — `None` admits, so this fixture is unaffected by
             // `ContextWindowGate`.
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             health: &health,
             now: Instant::now(),
             config: &gateway_config,
@@ -242,5 +276,50 @@ mod tests {
             returned, None,
             "below-threshold failure stays closed → None"
         );
+    }
+
+    /// gh#108: 4xx provider rejections and request faults cast no breaker
+    /// vote; server/transport faults still trip it.
+    #[test]
+    fn sink_ignores_client_errors_but_counts_server_faults() {
+        use crate::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
+        use crate::types::error::GatewayError;
+        let cb = CircuitBreakerManager::new(CircuitBreakerConfig {
+            threshold: 1,
+            ..Default::default()
+        });
+        cb.can_execute("r:m");
+        let sink = CircuitBreakerSink::new(cb.clone());
+        // 400 → client error → no vote → still Closed.
+        let returned = sink.on_outcome(&AttemptOutcome {
+            endpoint: "r:m",
+            router: "r",
+            success: false,
+            error: Some(&GatewayError::ProviderError {
+                adapter: "r".into(),
+                message: "bad request".into(),
+                status: Some(400),
+            }),
+            duration_ms: 1,
+            output_tokens: None,
+            phase: AttemptPhase::Complete,
+        });
+        assert_eq!(cb.get_state("r:m").name(), "closed");
+        assert_eq!(returned, None);
+        // 500 → server fault → trips (threshold 1).
+        sink.on_outcome(&AttemptOutcome {
+            endpoint: "r:m",
+            router: "r",
+            success: false,
+            error: Some(&GatewayError::ProviderError {
+                adapter: "r".into(),
+                message: "boom".into(),
+                status: Some(500),
+            }),
+            duration_ms: 1,
+            output_tokens: None,
+            phase: AttemptPhase::Complete,
+        });
+        assert_eq!(cb.get_state("r:m").name(), "open");
     }
 }

@@ -51,6 +51,11 @@ pub fn to_chat_request(
         max_tokens,
         temperature,
         tools,
+        response_format,
+        tool_choice,
+        top_p,
+        stop,
+        seed,
     } = &req.payload
     else {
         return Err(wrong_payload("chat"));
@@ -62,6 +67,11 @@ pub fn to_chat_request(
         max_tokens: *max_tokens,
         temperature: *temperature,
         tools: tools.clone(),
+        response_format: response_format.clone(),
+        tool_choice: tool_choice.clone(),
+        top_p: *top_p,
+        stop: stop.clone(),
+        seed: *seed,
     })
 }
 
@@ -268,6 +278,11 @@ mod tests {
                 max_tokens: Some(10),
                 temperature: Some(0.5),
                 tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: None,
             auth: None,
@@ -276,6 +291,7 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
         }
     }
 
@@ -295,6 +311,7 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
         }
     }
 
@@ -343,6 +360,7 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
         };
         assert!(to_chat_request(&ir, None).is_err());
     }

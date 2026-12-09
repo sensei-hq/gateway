@@ -28,10 +28,35 @@ pub struct FacadeBuilder {
     config: GatewayConfig,
     breaker: CircuitBreakerConfig,
     registry: AdapterRegistry,
+    /// When `true`, [`Self::try_build`] fails if any router failed to build
+    /// or any model was dropped; [`Self::build`] stays lenient (logs and
+    /// skips) for backwards compatibility (gh#113). Never fails by default.
+    strict: bool,
     #[cfg(feature = "local")]
     plans: HashMap<String, ProvisionPlan>,
     #[cfg(feature = "local")]
     max_concurrent_provisioning: usize,
+}
+
+/// What [`FacadeBuilder::build`] skipped while composing (gh#113): routers
+/// whose adapters failed to build and models dropped for an uncomparable
+/// price. Empty for a fully-wired build. [`FacadeBuilder::build`] only logs
+/// these, so a production deploy can silently run partial — use
+/// [`Facade::skipped`] or [`FacadeBuilder::try_build`] (with
+/// [`FacadeBuilder::strict`]) to surface them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildSkipped {
+    /// `"router '<id>': <error>"` entries, one per failed router.
+    pub routers: Vec<String>,
+    /// `"model '<id>': <reason>"` entries, one per dropped model.
+    pub models: Vec<String>,
+}
+
+impl BuildSkipped {
+    /// `None` when nothing was skipped (a fully-wired build).
+    pub fn is_empty(&self) -> bool {
+        self.routers.is_empty() && self.models.is_empty()
+    }
 }
 
 /// The composed [`Gateway`], plus (feature `local`) the supervisor handle the
@@ -40,6 +65,9 @@ pub struct FacadeBuilder {
 pub struct Facade {
     /// The wired gateway — ready to `execute` / `execute_stream`.
     pub gateway: Gateway,
+    /// Routers that failed to build and models dropped during composition.
+    /// Empty for a fully-wired build (gh#113).
+    pub skipped: BuildSkipped,
     /// The provisioning supervisor backing the gateway's readiness probe.
     #[cfg(feature = "local")]
     pub supervisor: Arc<ProvisioningSupervisor>,
@@ -54,11 +82,22 @@ impl FacadeBuilder {
             config,
             breaker: CircuitBreakerConfig::default(),
             registry: AdapterRegistry::new(),
+            strict: false,
             #[cfg(feature = "local")]
             plans: HashMap::new(),
             #[cfg(feature = "local")]
             max_concurrent_provisioning: 2,
         }
+    }
+
+    /// Fail [`Self::try_build`] when anything is skipped in [`Self::build`]
+    /// (a router that failed to build, or a model dropped for an
+    /// uncomparable price). [`Self::build`] stays lenient regardless
+    /// (gh#113): production deploys that need loud misconfiguration set
+    /// `strict` and call `try_build`.
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
     }
 
     /// Override the circuit-breaker policy (defaults to
@@ -94,10 +133,35 @@ impl FacadeBuilder {
     /// [`Gateway::with_readiness`] (feature `local`), all over the one shared
     /// registry. Cloud adapters that fail to build (e.g. a missing key) are
     /// logged and skipped — construction never fails on a single bad router.
+    /// What was skipped is on [`Facade::skipped`] (gh#113).
     pub async fn build(self) -> Facade {
+        // `build` is lenient by design (backwards compatible); `try_build`
+        // carries the strict variant. Both share one composition path via
+        // `compose`, so they cannot diverge.
+        self.compose().await
+    }
+
+    /// Strict composition: like [`Self::build`], but `Err(skipped)` when
+    /// anything was skipped — enabled via [`Self::strict`] (or read
+    /// [`Facade::skipped`] after the fact). Without `strict`, the same
+    /// composition succeeds and reports the skips (gh#113).
+    pub async fn try_build(self) -> Result<Facade, BuildSkipped> {
+        let strict = self.strict;
+        let facade = self.compose().await;
+        if strict && !facade.skipped.is_empty() {
+            Err(facade.skipped)
+        } else {
+            Ok(facade)
+        }
+    }
+
+    /// Shared composition for [`Self::build`] / [`Self::try_build`].
+    async fn compose(self) -> Facade {
+        let mut skipped = BuildSkipped::default();
         #[cfg(feature = "cloud")]
         for (router, err) in register_cloud_from_config(&self.registry, &self.config).await {
             tracing::warn!(router = %router, error = %err, "cloud adapter not registered (skipped)");
+            skipped.routers.push(format!("router '{router}': {err}"));
         }
 
         // A model whose price cannot be COMPARED is not safely routable, so drop
@@ -124,16 +188,21 @@ impl FacadeBuilder {
         // `build`'s signature is unchanged; it may simply build with fewer models.
         // Pinned by `pricing_tests::a_dropped_model_never_outranks_a_priced_one`.
         let mut config = self.config;
+        // Collect the drop reasons beside the retain so they reach
+        // `Facade::skipped` (gh#113) instead of dying in a warn log.
+        let mut dropped_models: Vec<String> = Vec::new();
         config.models.retain(
             |id, model| match model.pricing.as_ref().map(|p| p.validate()) {
                 Some(Err(reason)) => {
                     tracing::warn!(model = %id, error = %reason,
                         "model dropped: its pricing cannot be compared");
+                    dropped_models.push(format!("model '{id}': {reason}"));
                     false
                 }
                 _ => true,
             },
         );
+        skipped.models = dropped_models;
 
         let breaker = CircuitBreakerManager::new(self.breaker);
         let gateway = Gateway::new(config, self.registry.clone(), breaker);
@@ -147,12 +216,13 @@ impl FacadeBuilder {
             let gateway = gateway.with_readiness(supervisor.clone());
             Facade {
                 gateway,
+                skipped,
                 supervisor,
             }
         }
         #[cfg(not(feature = "local"))]
         {
-            Facade { gateway }
+            Facade { gateway, skipped }
         }
     }
 }
@@ -315,6 +385,9 @@ mod tests {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         }
     }
 
@@ -372,6 +445,11 @@ mod tests {
                 max_tokens: None,
                 temperature: None,
                 tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: None,
             auth: None,
@@ -380,6 +458,7 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
         }
     }
 
@@ -733,6 +812,9 @@ mod pricing_tests {
             max_output_tokens: 1024,
             pricing,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         }
     }
 
@@ -754,6 +836,7 @@ mod pricing_tests {
                         input_per_1k: 0.5,
                         output_per_1k: 0.5,
                         per_request: None,
+                        cached_input_per_1k: None,
                     }),
                 ),
             ),
@@ -765,6 +848,7 @@ mod pricing_tests {
                         input_per_1k: -1.0,
                         output_per_1k: -1.0,
                         per_request: None,
+                        cached_input_per_1k: None,
                     }),
                 ),
             ),
@@ -813,6 +897,11 @@ mod pricing_tests {
                 max_tokens: None,
                 temperature: None,
                 tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: None,
             auth: None,
@@ -824,6 +913,7 @@ mod pricing_tests {
                 sort: Some(SortKey::Price),
                 ..Default::default()
             }),
+            correlation_id: None,
         }
     }
 

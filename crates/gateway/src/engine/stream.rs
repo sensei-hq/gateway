@@ -74,6 +74,29 @@ impl super::Gateway {
         // whereas `execute` can still return an error. Parity pinned by
         // `tests::execute_stream_gates_on_the_context_window_like_execute`.
         let input_tokens = estimate_input_tokens(&request.payload);
+        let max_output_tokens = match &request.payload {
+            crate::types::request::Payload::Chat { max_tokens, .. } => *max_tokens,
+            _ => None,
+        };
+        // Feature needs for the capability gate (gh#97/#103): schema-constrained,
+        // tool-bearing, or image-bearing requests only admit models that honor them.
+        let (needs_structured_output, needs_tool_calling, needs_vision) = match &request.payload {
+            crate::types::request::Payload::Chat {
+                messages,
+                response_format,
+                tools,
+                ..
+            } => {
+                use crate::types::request::MediaAttachment;
+                let has_image = messages.iter().any(|m| {
+                    m.attachments
+                        .iter()
+                        .any(|a| matches!(a, MediaAttachment::Image { .. }))
+                });
+                (response_format.is_some(), !tools.is_empty(), has_image)
+            }
+            _ => (false, false, false),
+        };
         let criteria = SelectionCriteria {
             capability: request.capability.clone(),
             model: request.model.clone(),
@@ -82,6 +105,10 @@ impl super::Gateway {
             budget: request.budget,
             input_tokens: Some(input_tokens),
             input_tokens_pessimistic: Some(estimate_input_tokens_pessimistic(&request.payload)),
+            max_output_tokens,
+            needs_structured_output,
+            needs_tool_calling,
+            needs_vision,
             // The streaming half of the same wiring as `execute.rs` — a caller's
             // preferences must not depend on which entry point they came in
             // through.
@@ -286,8 +313,18 @@ impl super::Gateway {
                                 if chunk.usage.is_some() {
                                     usage_acc = chunk.usage;
                                 }
-                                if !chunk.content.is_empty() {
-                                    yield StreamEvent::Chunk { content: chunk.content };
+                                // Yield content and tool-call deltas. A
+                                // terminal chunk carrying only `finish_reason`
+                                // + usage (no content, no calls) is NOT
+                                // yielded — `Done` already carries the
+                                // usage — so consumers counting chunks see
+                                // the same stream as before gh#103.
+                                if !chunk.content.is_empty() || !chunk.tool_calls.is_empty() {
+                                    yield StreamEvent::Chunk {
+                                        content: chunk.content,
+                                        tool_calls: chunk.tool_calls,
+                                        finish_reason: chunk.finish_reason,
+                                    };
                                 }
                             }
                             Err(e) => {
@@ -385,8 +422,13 @@ impl super::Gateway {
                                         .as_ref()
                                         .zip(candidate.model_config.pricing.as_ref())
                                         .map(|(u, p)| {
-                                            Cost::from_usage(u, p.input_per_1k, p.output_per_1k)
-                                                .total_cost
+                                            Cost::from_usage_with_fee(
+                                                u,
+                                                p.input_per_1k,
+                                                p.output_per_1k,
+                                                p.per_request.unwrap_or(0.0),
+                                            )
+                                            .total_cost
                                         })
                                         .unwrap_or(0.0),
                                     cost_estimated: None,
@@ -464,7 +506,13 @@ impl super::Gateway {
                         .pricing
                         .as_ref()
                         .map(|p| {
-                            Cost::from_usage(&tokens, p.input_per_1k, p.output_per_1k).total_cost
+                            Cost::from_usage_with_fee(
+                                &tokens,
+                                p.input_per_1k,
+                                p.output_per_1k,
+                                p.per_request.unwrap_or(0.0),
+                            )
+                            .total_cost
                         })
                         .unwrap_or(0.0);
 

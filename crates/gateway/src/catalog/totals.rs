@@ -106,6 +106,9 @@ mod tests {
                 }),
                 ..Default::default()
             }),
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         }
     }
 

@@ -33,7 +33,8 @@ pub use engine::Gateway;
 /// than a second one of its own. See the function's doc for the defect that made this
 /// worth a public surface.
 pub use engine::estimate_input_tokens_pessimistic;
-pub use facade::{Facade, FacadeBuilder};
+pub use engine::observe::ExecutionObserver;
+pub use facade::{BuildSkipped, Facade, FacadeBuilder};
 pub use panel::{PanelResponse, PanelSlotResult};
 pub use pruning::{Availability, ChainWarning, prune_unavailable};
 pub use purpose::{ModelHint, Purpose, PurposeBuilder, PurposeResult, StepBuilder, StepInput};

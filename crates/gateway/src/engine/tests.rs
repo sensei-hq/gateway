@@ -42,6 +42,9 @@ fn test_config_with_noop() -> GatewayConfig {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
 
@@ -85,6 +88,11 @@ fn chat_request() -> InferenceRequest {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -93,6 +101,7 @@ fn chat_request() -> InferenceRequest {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     }
 }
 
@@ -127,8 +136,12 @@ fn priced_gateway_config() -> GatewayConfig {
                 input_per_1k: 0.0008,
                 output_per_1k: 0.004,
                 per_request: None,
+                cached_input_per_1k: None,
             }),
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     GatewayConfig {
@@ -154,6 +167,11 @@ fn priced_chat_request() -> InferenceRequest {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -162,6 +180,7 @@ fn priced_chat_request() -> InferenceRequest {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     }
 }
 
@@ -255,6 +274,9 @@ async fn chain_selection_injects_resolved_api_model_id() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     let mut chains = HashMap::new();
@@ -301,6 +323,11 @@ async fn chain_selection_injects_resolved_api_model_id() {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -309,6 +336,7 @@ async fn chain_selection_injects_resolved_api_model_id() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     };
     gw.execute(&request).await.unwrap();
 
@@ -544,6 +572,9 @@ async fn reserved_capability_returns_unsupported_not_no_adapter() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     let config = GatewayConfig {
@@ -578,6 +609,7 @@ async fn reserved_capability_returns_unsupported_not_no_adapter() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     };
     let msg = gw.execute(&request).await.unwrap_err().to_string();
     assert!(
@@ -636,6 +668,11 @@ async fn execute_no_candidates_errors() {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -644,6 +681,7 @@ async fn execute_no_candidates_errors() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     };
 
     let result = gw.execute(&request).await;
@@ -756,6 +794,11 @@ async fn execute_with_direct_model() {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -764,6 +807,7 @@ async fn execute_with_direct_model() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     };
 
     let response = gw.execute(&request).await.unwrap();
@@ -1180,6 +1224,9 @@ fn test_config_with_failing_and_noop() -> GatewayConfig {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     models.insert(
@@ -1194,6 +1241,9 @@ fn test_config_with_failing_and_noop() -> GatewayConfig {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
 
@@ -1878,6 +1928,9 @@ fn cap_config() -> GatewayConfig {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     let mut chains = HashMap::new();
@@ -2076,6 +2129,9 @@ async fn execute_all_fail_returns_error() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
 
@@ -2166,6 +2222,9 @@ async fn execute_adapter_not_found() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     models.insert(
@@ -2180,6 +2239,9 @@ async fn execute_adapter_not_found() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
 
@@ -2267,6 +2329,9 @@ async fn execute_all_fail_populates_attempts_detail() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     models.insert(
@@ -2281,6 +2346,9 @@ async fn execute_all_fail_populates_attempts_detail() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
 
@@ -2919,8 +2987,12 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
                 input_per_1k: 0.0008,
                 output_per_1k: 0.004,
                 per_request: None,
+                cached_input_per_1k: None,
             }),
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     let config = GatewayConfig {
@@ -2950,6 +3022,11 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -2958,17 +3035,18 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     };
 
     let events = collect_stream(&gw, &request).await;
 
     assert_eq!(events.len(), 3, "two chunks + one done, got {events:?}");
     match &events[0] {
-        StreamEvent::Chunk { content } => assert_eq!(content, "Hello, "),
+        StreamEvent::Chunk { content, .. } => assert_eq!(content, "Hello, "),
         other => panic!("expected first Chunk, got {other:?}"),
     }
     match &events[1] {
-        StreamEvent::Chunk { content } => assert_eq!(content, "world!"),
+        StreamEvent::Chunk { content, .. } => assert_eq!(content, "world!"),
         other => panic!("expected second Chunk, got {other:?}"),
     }
     match &events[2] {
@@ -3020,6 +3098,9 @@ async fn execute_stream_falls_back_before_first_byte() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     models.insert(
@@ -3034,6 +3115,9 @@ async fn execute_stream_falls_back_before_first_byte() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     let mut chains = HashMap::new();
@@ -3140,6 +3224,7 @@ async fn execute_stream_non_chat_capability_errors_up_front() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     };
 
     match gw.execute_stream(&request).await {
@@ -3518,6 +3603,9 @@ fn chat_model(id: &str, provider: &str, family: &str) -> ModelConfig {
         max_output_tokens: 1024,
         pricing: None,
         catalog: None,
+        supports_structured_output: true,
+        supports_tool_calling: true,
+        supports_vision: true,
     }
 }
 
@@ -4619,6 +4707,9 @@ fn ab_chain_config_priced(
                 max_output_tokens: 1024,
                 pricing: pricing.clone(),
                 catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
             },
         );
     }
@@ -4971,6 +5062,7 @@ async fn all_over_budget_returns_allgated_raise_budget() {
             input_per_1k: 0.0008,
             output_per_1k: 0.004,
             per_request: None,
+            cached_input_per_1k: None,
         }),
     );
     let gw = ab_gateway(config);
@@ -5235,6 +5327,9 @@ fn window_chain_config(big: u32, small: u32) -> GatewayConfig {
                 max_output_tokens: 1024,
                 pricing: None,
                 catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
             },
         );
     }
@@ -5284,7 +5379,11 @@ fn window_chain_config(big: u32, small: u32) -> GatewayConfig {
 fn schema_heavy_chat_payload() -> Payload {
     use crate::types::request::ToolDefinition;
 
-    let tools: Vec<ToolDefinition> = (0..80)
+    // 60 tools (was 80): the cost estimate now counts tool schemas too
+    // (gh#107), so 80 pushes cost over 8192 and the fixture stops
+    // discriminating the two estimators. 60 keeps cost < 8192 < pessimistic
+    // (the /3 vs /4 gap still separates them).
+    let tools: Vec<ToolDefinition> = (0..60)
         .map(|i| ToolDefinition {
             name: format!("tool_{i}"),
             description: Some("does a thing".into()),
@@ -5305,6 +5404,11 @@ fn schema_heavy_chat_payload() -> Payload {
         max_tokens: None,
         temperature: None,
         tools,
+        response_format: None,
+        tool_choice: None,
+        top_p: None,
+        stop: Vec::new(),
+        seed: None,
     };
     assert!(
         estimate_input_tokens(&payload) < 8_192,
@@ -5333,6 +5437,11 @@ fn chat_request_of_length(bytes: usize) -> InferenceRequest {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         ..chat_request()
     }
@@ -5688,6 +5797,9 @@ async fn a_mid_stream_failure_is_recorded_as_a_failure() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     let config = GatewayConfig {
@@ -5717,6 +5829,11 @@ async fn a_mid_stream_failure_is_recorded_as_a_failure() {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -5725,6 +5842,7 @@ async fn a_mid_stream_failure_is_recorded_as_a_failure() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     };
 
     let events = collect_stream(&gw, &request).await;
@@ -5780,8 +5898,12 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
                 input_per_1k: 0.0008,
                 output_per_1k: 0.004,
                 per_request: None,
+                cached_input_per_1k: None,
             }),
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     let config = GatewayConfig {
@@ -5814,6 +5936,11 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -5822,6 +5949,7 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     };
 
     let events = collect_stream(&gw, &request).await;
@@ -5938,6 +6066,9 @@ fn single_endpoint_config(id: &str) -> GatewayConfig {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     GatewayConfig {
@@ -6255,6 +6386,9 @@ fn mid_gateway_config() -> GatewayConfig {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     GatewayConfig {
@@ -6280,6 +6414,11 @@ fn mid_chat_request() -> InferenceRequest {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -6288,6 +6427,7 @@ fn mid_chat_request() -> InferenceRequest {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     }
 }
 
@@ -6338,6 +6478,7 @@ async fn a_streaming_success_casts_one_breaker_vote_not_two() {
         threshold: 1,
         timeout: std::time::Duration::from_millis(0),
         half_open_max_requests: 3,
+        ..Default::default()
     });
     // Drive "mid:mid" into HalfOpen directly: one failure to Open, then one
     // `can_execute` (timeout already expired) for the Open -> HalfOpen
@@ -6346,7 +6487,7 @@ async fn a_streaming_success_casts_one_breaker_vote_not_two() {
     cb.record_failure("mid:mid");
     assert!(cb.can_execute("mid:mid"), "expired Open must admit");
     match cb.get_state("mid:mid") {
-        BreakerState::HalfOpen { success_count } => assert_eq!(success_count, 0),
+        BreakerState::HalfOpen { success_count, .. } => assert_eq!(success_count, 0),
         other => panic!(
             "expected HalfOpen{{success_count:0}} before the attempt, got {}",
             other.name()
@@ -6363,7 +6504,7 @@ async fn a_streaming_success_casts_one_breaker_vote_not_two() {
     let _ = collect_stream(&gw, &mid_chat_request()).await;
 
     match cb.get_state("mid:mid") {
-        BreakerState::HalfOpen { success_count } => assert_eq!(
+        BreakerState::HalfOpen { success_count, .. } => assert_eq!(
             success_count, 1,
             "one successful streaming attempt must cast exactly one breaker vote"
         ),
@@ -6777,6 +6918,10 @@ fn latency_route(gw: &Gateway, config: &GatewayConfig) -> Vec<String> {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: Some(crate::types::request::RoutingPreferences {
                 sort: Some(crate::types::request::SortKey::Latency),
                 ..Default::default()
@@ -6870,6 +7015,10 @@ fn production_selection_reads_the_gateways_live_performance_store() {
         budget: None,
         input_tokens: None,
         input_tokens_pessimistic: None,
+        max_output_tokens: None,
+        needs_structured_output: false,
+        needs_tool_calling: false,
+        needs_vision: false,
         preferences: Some(crate::types::request::RoutingPreferences {
             sort: Some(crate::types::request::SortKey::Latency),
             ..Default::default()
@@ -6948,6 +7097,7 @@ fn priced_failing_and_noop() -> GatewayConfig {
             input_per_1k: 0.0,
             output_per_1k: price,
             per_request: None,
+            cached_input_per_1k: None,
         });
     }
     config
@@ -6962,6 +7112,10 @@ fn priced_chain_criteria() -> SelectionCriteria {
         budget: None,
         input_tokens: None,
         input_tokens_pessimistic: None,
+        max_output_tokens: None,
+        needs_structured_output: false,
+        needs_tool_calling: false,
+        needs_vision: false,
         // No `sort` ⇒ the weighted default, the one strategy that produces
         // weights at all.
         preferences: None,

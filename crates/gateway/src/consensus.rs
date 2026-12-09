@@ -75,6 +75,11 @@ pub(crate) fn build_chat_request(
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -83,6 +88,7 @@ pub(crate) fn build_chat_request(
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     }
 }
 
