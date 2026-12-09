@@ -203,20 +203,34 @@ impl<'a> Meter<'a> {
     /// summed `u32` token counts is unreachable, but saturating HIGH pauses the run while
     /// a wrapping `fetch_add` would reset the ledger near zero and let it spend unbounded.
     fn record(&self, tokens: u64) {
-        let _ = self
-            .live
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
-                Some(t.saturating_add(tokens))
-            });
+        add_saturating(self.live, tokens);
     }
 
     /// AG-12: add a completed call's micro-dollars to the in-drive tally. Saturating for
     /// the same reason as [`record`](Self::record).
     fn record_money(&self, micro_usd: u64) {
         if let Some(live) = self.live_money {
-            let _ = live.try_update(Ordering::Relaxed, Ordering::Relaxed, |m| {
-                Some(m.saturating_add(micro_usd))
-            });
+            add_saturating(live, micro_usd);
+        }
+    }
+}
+
+/// Saturating add on an atomic tally — a `fetch_add` that refuses to wrap
+/// (a wrapping tally would reset the ledger near zero and let the run spend
+/// unbounded). `try_update` does this but is unavailable on the 1.91.1 MSRV,
+/// and `fetch_update` is deprecated on current rustc, so this is a small CAS
+/// loop, correct on every supported toolchain.
+fn add_saturating(atomic: &AtomicU64, delta: u64) {
+    let mut current = atomic.load(Ordering::Relaxed);
+    loop {
+        match atomic.compare_exchange_weak(
+            current,
+            current.saturating_add(delta),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
         }
     }
 }

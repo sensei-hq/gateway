@@ -1,7 +1,7 @@
 //! Shared test fixtures — an in-memory [`VaultStore`] used by both the `vault` and `cache`
 //! unit tests, so the `Vault`/`TenantKeyCache` logic is exercised without a database.
-
-#![cfg(test)]
+//!
+//! The module is gated by `#[cfg(test)]` at the `mod` declaration in `lib.rs`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
