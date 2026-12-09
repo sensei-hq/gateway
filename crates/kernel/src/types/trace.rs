@@ -5,7 +5,7 @@ use super::capability::Capability;
 use super::cost::{Cost, CostEstimate, TokenUsage};
 use super::request::RankingSource;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TraceStatus {
     Success,

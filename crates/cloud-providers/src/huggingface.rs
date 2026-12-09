@@ -37,7 +37,7 @@ pub struct HuggingFaceAdapter {
 impl HuggingFaceAdapter {
     pub fn new() -> Result<Self, GatewayError> {
         Ok(Self {
-            client: Client::new(),
+            client: crate::base::default_client()?,
         })
     }
 
@@ -149,6 +149,11 @@ mod tests {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
         let err = a
             .chat(&cfg("http://localhost", None), &req)

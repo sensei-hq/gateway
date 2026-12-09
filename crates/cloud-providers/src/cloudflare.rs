@@ -30,7 +30,7 @@ pub struct CloudflareAdapter {
 impl CloudflareAdapter {
     pub fn new() -> Result<Self, GatewayError> {
         Ok(Self {
-            client: Client::new(),
+            client: crate::base::default_client()?,
             id: "cloudflare".into(),
         })
     }

@@ -4,7 +4,10 @@
 //! at the boundary (see `crate::dispatch`).
 
 use super::cost::TokenUsage;
-use super::request::{AudioFormat, ImageResult, Message, ToolCall, ToolDefinition, VideoResult};
+use super::request::{
+    AudioFormat, ImageResult, Message, ResponseFormat, ToolCall, ToolChoice, ToolDefinition,
+    VideoResult,
+};
 
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
@@ -14,6 +17,16 @@ pub struct ChatRequest {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub tools: Vec<ToolDefinition>,
+    /// Machine-readable output constraint (gh#97).
+    pub response_format: Option<ResponseFormat>,
+    /// Force / forbid / select tool calling this turn (gh#97).
+    pub tool_choice: Option<ToolChoice>,
+    /// Nucleus sampling (gh#97).
+    pub top_p: Option<f32>,
+    /// Stop sequences (gh#97).
+    pub stop: Vec<String>,
+    /// Deterministic seed (gh#97).
+    pub seed: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]

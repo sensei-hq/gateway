@@ -20,6 +20,17 @@ pub struct RouterConfig {
     pub api_key: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Per-router request timeout. `None` ⇒ the adapter client's default
+    /// (`cloud_providers::base::DEFAULT_TIMEOUT_SECS`, 120s) — every client
+    /// is bounded; there is no unbounded path (gh#99).
+    ///
+    /// Per-request deadlines were considered and deferred: a single router
+    /// timeout keeps the config surface to one knob, and the System One /
+    /// async-job paths already bound individually (`request_timeout` /
+    /// `JobConfig`). A per-call `InferenceRequest::timeout_ms` that
+    /// overrides the router timeout per attempt (enforced with a
+    /// `tokio::time::timeout` around the adapter call) is the natural
+    /// follow-up if consumers need mixed deadlines on one router.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
@@ -46,7 +57,9 @@ impl std::fmt::Debug for RouterConfig {
 
 /// What a model costs: USD per 1,000 input / output tokens, plus an optional
 /// flat per-request fee. Attached to a model as [`ModelConfig::pricing`]; absent
-/// (`None`) means **free**, which sorts FIRST under `sort: price`.
+/// (`None`) means **unknown**, which sorts LAST under `sort: price` and fails
+/// a budgeted admission (unpriced is never treated as free, gh#107). Only an
+/// explicit zero (`Some(0.0)`) means free.
 ///
 /// # Validated at the boundary (SP-ROUTE-1.1)
 ///
@@ -57,8 +70,8 @@ impl std::fmt::Debug for RouterConfig {
 /// any path. `Serialize` is untouched, so a valid pricing round-trips unchanged.
 ///
 /// Two values are deliberately **accepted**, stated here so neither reads as an
-/// oversight: an explicit **zero** (a real price, distinct from `None`, and the
-/// two deliberately tie under `sort: price`) and a **large finite** magnitude
+/// oversight: an explicit **zero** (a real price — free, sorts first, distinct
+/// from `None` which is unknown and sorts last) and a **large finite** magnitude
 /// such as `1e300` (any cap would be an invented threshold, and a prohibitive
 /// price is a legitimate way to park a model at the back of a chain).
 ///
@@ -66,8 +79,10 @@ impl std::fmt::Debug for RouterConfig {
 /// `collect_validation_errors` catches it on the checked paths
 /// (`try_new` / `try_update_config` / `GatewayBuilder`), and `Facade::build` —
 /// the production path — **drops** the model and logs at `warn`. It drops rather
-/// than nulling the price because `None` means *free* and free sorts **first**,
-/// so "repairing" a broken price would hand it the cheapest slot.
+/// than nulling the price because `None` means *unknown* and unknown sorts
+/// **last** — "repairing" a broken price would hand it the cheapest slot only
+/// under the old free-first reading. Dropping keeps the model out of
+/// cheapest-first routing entirely.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "ModelPricingRaw")]
 pub struct ModelPricing {
@@ -76,8 +91,16 @@ pub struct ModelPricing {
     /// USD per 1,000 output tokens. Finite and `>= 0`.
     pub output_per_1k: f64,
     /// Optional flat USD fee per request. Finite and `>= 0` when `Some`.
+    /// Included in both the budget estimate and `actual_cost` (gh#107).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_request: Option<f64>,
+    /// Optional USD per 1,000 CACHED input tokens (prompt caching / prefix
+    /// cache). Considered (gh#107) but currently unused: `TokenUsage` reports
+    /// no cache-token count and providers do not consistently separate it, so
+    /// there is nothing to price yet. Carried so the config can be written
+    /// today and priced once usage reporting catches up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_per_1k: Option<f64>,
 }
 
 /// Deserialization shadow for [`ModelPricing`], so [`ModelPricing::validate`]
@@ -90,6 +113,8 @@ struct ModelPricingRaw {
     output_per_1k: f64,
     #[serde(default)]
     per_request: Option<f64>,
+    #[serde(default)]
+    cached_input_per_1k: Option<f64>,
 }
 
 impl TryFrom<ModelPricingRaw> for ModelPricing {
@@ -99,6 +124,7 @@ impl TryFrom<ModelPricingRaw> for ModelPricing {
             input_per_1k: raw.input_per_1k,
             output_per_1k: raw.output_per_1k,
             per_request: raw.per_request,
+            cached_input_per_1k: raw.cached_input_per_1k,
         };
         p.validate()?;
         Ok(p)
@@ -114,7 +140,10 @@ impl ModelPricing {
     /// number that is not a price.
     ///
     /// **Zero is valid**: `Some(0.0)` is an explicit zero, distinct from
-    /// `pricing: None`, and the two deliberately tie.
+    /// `pricing: None` (unknown). An unknown price sorts last under price
+    /// ordering and fails a budgeted admission, so an unpriced model can
+    /// never win cheapest-first routing or pass a budget on the strength of
+    /// being free when it is merely unpriced (gh#107).
     ///
     /// **A large finite value is valid**: any magnitude threshold would be
     /// invented, the routing layer already fences the overflow it can cause,
@@ -133,6 +162,9 @@ impl ModelPricing {
         check("output_per_1k", self.output_per_1k)?;
         if let Some(per_request) = self.per_request {
             check("per_request", per_request)?;
+        }
+        if let Some(cached) = self.cached_input_per_1k {
+            check("cached_input_per_1k", cached)?;
         }
         Ok(())
     }
@@ -250,6 +282,22 @@ pub struct ModelConfig {
     /// deserialize unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<CatalogMeta>,
+    /// Whether the model honors `Payload::Chat::response_format` (gh#97).
+    /// `false` ⇒ the capability gate skips this candidate for a
+    /// schema-constrained request with a recorded reason (never silently
+    /// downgraded). Defaults `true` (backwards compatible: unknown means
+    /// admit — the adapter still returns `Unsupported` when it truly
+    /// cannot, and that falls back after gh#103).
+    #[serde(default = "default_true")]
+    pub supports_structured_output: bool,
+    /// Whether the model honors tool calling (gh#97/#103). `false` ⇒ skip
+    /// for a tool-bearing request. Defaults `true` (see above).
+    #[serde(default = "default_true")]
+    pub supports_tool_calling: bool,
+    /// Whether the model accepts image attachments (gh#103). `false` ⇒
+    /// skip for an image-bearing request. Defaults `true` (see above).
+    #[serde(default = "default_true")]
+    pub supports_vision: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -532,6 +580,9 @@ mod tests {
         };
         let m2 = ModelConfig {
             catalog: Some(meta),
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
             ..m.clone()
         };
         let s = serde_json::to_string(&m2).unwrap();
@@ -574,8 +625,12 @@ mod tests {
                 input_per_1k: 0.003,
                 output_per_1k: 0.015,
                 per_request: None,
+                cached_input_per_1k: None,
             }),
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         };
 
         let json = serde_json::to_string(&config).unwrap();
@@ -810,6 +865,7 @@ mod tests {
             input_per_1k: input,
             output_per_1k: output,
             per_request,
+            cached_input_per_1k: None,
         }
     }
 
@@ -906,6 +962,7 @@ mod tests {
             input_per_1k: f64::INFINITY,
             output_per_1k: 0.004,
             per_request: None,
+            cached_input_per_1k: None,
         };
         assert!(
             bad.validate().is_err(),
@@ -920,6 +977,7 @@ mod tests {
             input_per_1k: 0.0008,
             output_per_1k: 0.004,
             per_request: Some(0.01),
+            cached_input_per_1k: None,
         };
         let json = serde_json::to_string(&p).unwrap();
         let back: ModelPricing = serde_json::from_str(&json).unwrap();

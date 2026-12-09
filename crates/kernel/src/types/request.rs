@@ -276,6 +276,37 @@ impl MediaAttachment {
     }
 }
 
+/// Whether the model must call a tool this turn (gh#97).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    /// Let the model decide (the default when absent).
+    Auto,
+    /// Never call a tool this turn.
+    None,
+    /// Must call some tool this turn.
+    Required,
+    /// Must call this named tool this turn.
+    Specific(String),
+}
+
+/// Machine-readable output constraint for a chat turn (gh#97).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    /// The reply must validate against this JSON Schema document. `name`
+    /// labels the schema on providers that require it; `strict` asks for
+    /// strict validation where the provider supports it.
+    JsonSchema {
+        name: String,
+        schema: serde_json::Value,
+        #[serde(default)]
+        strict: bool,
+    },
+    /// The reply must be a JSON object (no schema).
+    JsonObject,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Payload {
@@ -292,6 +323,21 @@ pub enum Payload {
         /// provider would otherwise advertise tools.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tools: Vec<ToolDefinition>,
+        /// Constrain the reply to a JSON Schema / JSON object (gh#97).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_format: Option<ResponseFormat>,
+        /// Force / forbid / select tool calling this turn (gh#97).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_choice: Option<ToolChoice>,
+        /// Nucleus sampling (gh#97). `None` ⇒ provider default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        top_p: Option<f32>,
+        /// Stop sequences (gh#97). Empty ⇒ none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        stop: Vec<String>,
+        /// Deterministic seed (gh#97). `None` ⇒ provider default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seed: Option<u64>,
     },
     Embed {
         texts: Vec<String>,
@@ -657,6 +703,12 @@ pub struct InferenceRequest {
     /// default strategy; the wire format is byte-identical to before this slice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<RoutingPreferences>,
+    /// Caller-supplied correlation id (gh#106): used verbatim as the
+    /// `ExecutionTrace::request_id` when set, so a gateway call links back to
+    /// the orchestrator run / effect that made it. `None` ⇒ the engine
+    /// generates one per dispatch (tracing still logs it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
 }
 
 /// Custom `Debug` that never prints credential secret values — `credentials`
@@ -675,6 +727,7 @@ impl std::fmt::Debug for InferenceRequest {
             .field("panel", &self.panel)
             .field("consensus", &self.consensus)
             .field("routing", &self.routing)
+            .field("correlation_id", &self.correlation_id)
             .field("allow_fallback", &self.allow_fallback)
             .field(
                 "credentials",
@@ -820,6 +873,15 @@ impl StreamingToolCall {
 pub enum StreamEvent {
     Chunk {
         content: String,
+        /// Tool calls observed in this delta (gh#103). Empty for plain
+        /// text deltas; the streaming adapters fill these in as
+        /// `tool_calls` deltas arrive, with raw `arguments` fragments when
+        /// the provider streams them incrementally.
+        tool_calls: Vec<ToolCall>,
+        /// Provider finish reason for this delta when it carries one
+        /// (`"tool_calls"`, `"stop"`, `"length"`, …). `None` for deltas
+        /// that predate the field or carry no reason.
+        finish_reason: Option<String>,
     },
     ProviderSwitch {
         from_adapter: String,
@@ -869,6 +931,11 @@ mod tests {
                 max_tokens: None,
                 temperature: None,
                 tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: None,
             auth: None,
@@ -877,6 +944,7 @@ mod tests {
             allow_fallback: true,
             credentials: HashMap::new(),
             routing: None,
+            correlation_id: None,
         };
         req.credentials
             .insert("openai".to_string(), "sk-super-secret-value".to_string());
@@ -908,6 +976,11 @@ mod tests {
                 max_tokens: None,
                 temperature: None,
                 tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: None,
             auth: None,
@@ -919,6 +992,7 @@ mod tests {
                 sort: Some(SortKey::Latency),
                 ..Default::default()
             }),
+            correlation_id: None,
         };
         let dbg = format!("{req:?}");
         for field in [
@@ -932,6 +1006,7 @@ mod tests {
             "panel",
             "consensus",
             "routing",
+            "correlation_id",
             "allow_fallback",
             "credentials",
         ] {
@@ -965,6 +1040,11 @@ mod tests {
                 max_tokens: Some(1024),
                 temperature: Some(0.7),
                 tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: Some(1.0),
             auth: None,
@@ -973,6 +1053,7 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1010,6 +1091,7 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1290,6 +1372,11 @@ mod tests {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
         let json = serde_json::to_value(&payload).unwrap();
         assert!(json.get("tools").is_none(), "empty tools should be omitted");
@@ -1307,6 +1394,11 @@ mod tests {
                 description: None,
                 input_schema: serde_json::json!({"type": "object"}),
             }],
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["tools"][0]["name"], "ping");
@@ -1332,6 +1424,7 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1372,6 +1465,7 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1492,6 +1586,7 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1619,6 +1714,7 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1843,9 +1939,11 @@ mod tests {
 
         let event = StreamEvent::Chunk {
             content: "hi".to_string(),
+            tool_calls: Vec::new(),
+            finish_reason: None,
         };
         match event {
-            StreamEvent::Chunk { content } => assert_eq!(content, "hi"),
+            StreamEvent::Chunk { content, .. } => assert_eq!(content, "hi"),
             _ => panic!("wrong variant"),
         }
 
@@ -1974,6 +2072,7 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("\"auth\""));
@@ -2038,6 +2137,11 @@ mod tests {
                 max_tokens: None,
                 temperature: None,
                 tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: None,
             auth: None,
@@ -2046,6 +2150,7 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("routing"), "absent ⇒ no key: {json}");

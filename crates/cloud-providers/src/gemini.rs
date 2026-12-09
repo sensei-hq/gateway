@@ -131,6 +131,29 @@ struct GeminiGenerationConfig {
     max_output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
+    #[serde(rename = "topP", skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
+    #[serde(rename = "stopSequences", skip_serializing_if = "Vec::is_empty")]
+    stop_sequences: Vec<String>,
+    /// `application/json` when structured output is requested (gh#97).
+    #[serde(rename = "responseMimeType", skip_serializing_if = "Option::is_none")]
+    response_mime_type: Option<&'static str>,
+    /// JSON Schema passthrough when structured output is requested.
+    #[serde(rename = "responseSchema", skip_serializing_if = "Option::is_none")]
+    response_schema: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+struct GeminiToolConfig {
+    #[serde(rename = "functionCallingConfig")]
+    function_calling_config: GeminiFunctionCallingConfig,
+}
+
+#[derive(Debug, Serialize)]
+struct GeminiFunctionCallingConfig {
+    mode: &'static str,
+    #[serde(rename = "allowedFunctionNames", skip_serializing_if = "Vec::is_empty")]
+    allowed_function_names: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -145,6 +168,56 @@ struct GeminiChatRequest {
     /// one envelope per request. We always emit a single envelope.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<GeminiTool>,
+    #[serde(rename = "toolConfig", skip_serializing_if = "Option::is_none")]
+    tool_config: Option<GeminiToolConfig>,
+}
+
+/// Gateway `ToolChoice` → Gemini `toolConfig` (gh#97). `ANY` with a single
+/// allowed name covers both `Required` (any) and `Specific(name)`.
+fn to_tool_config(choice: &kernel::types::request::ToolChoice) -> GeminiToolConfig {
+    use kernel::types::request::ToolChoice as C;
+    let (mode, allowed) = match choice {
+        C::Auto => ("AUTO", Vec::new()),
+        C::None => ("NONE", Vec::new()),
+        C::Required => ("ANY", Vec::new()),
+        C::Specific(name) => ("ANY", vec![name.clone()]),
+    };
+    GeminiToolConfig {
+        function_calling_config: GeminiFunctionCallingConfig {
+            mode,
+            allowed_function_names: allowed,
+        },
+    }
+}
+
+/// Build `(generation_config, tool_config)` from a `ChatRequest`, including
+/// structured output and sampling (gh#97).
+fn build_gemini_configs(
+    req: &ChatRequest,
+) -> (Option<GeminiGenerationConfig>, Option<GeminiToolConfig>) {
+    use kernel::types::request::ResponseFormat;
+    let (mime, schema) = match &req.response_format {
+        Some(ResponseFormat::JsonObject) => (Some("application/json"), None),
+        Some(ResponseFormat::JsonSchema { schema, .. }) => {
+            (Some("application/json"), Some(schema.clone()))
+        }
+        None => (None, None),
+    };
+    let needs_gen = req.max_tokens.is_some()
+        || req.temperature.is_some()
+        || req.top_p.is_some()
+        || !req.stop.is_empty()
+        || mime.is_some();
+    let gen_cfg = needs_gen.then(|| GeminiGenerationConfig {
+        max_output_tokens: Some(req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)),
+        temperature: req.temperature,
+        top_p: req.top_p,
+        stop_sequences: req.stop.clone(),
+        response_mime_type: mime,
+        response_schema: schema,
+    });
+    let tool_cfg = req.tool_choice.as_ref().map(to_tool_config);
+    (gen_cfg, tool_cfg)
 }
 
 #[derive(Debug, Serialize)]
@@ -585,7 +658,7 @@ pub struct GeminiAdapter {
 impl GeminiAdapter {
     pub fn new() -> Result<Self, GatewayError> {
         Ok(Self {
-            client: Client::new(),
+            client: crate::base::default_client()?,
         })
     }
 
@@ -632,19 +705,14 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
             model
         );
 
-        let generation_config =
-            (req.max_tokens.is_some() || req.temperature.is_some()).then(|| {
-                GeminiGenerationConfig {
-                    max_output_tokens: Some(req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)),
-                    temperature: req.temperature,
-                }
-            });
+        let (generation_config, tool_config) = build_gemini_configs(req);
 
         let body = GeminiChatRequest {
             contents: build_contents(&req.messages),
             system_instruction: extract_system_instruction(&req.messages, &req.system),
             generation_config,
             tools: build_tools(&req.tools),
+            tool_config,
         };
 
         let resp: GeminiChatResponse =
@@ -681,19 +749,14 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
             model
         );
 
-        let generation_config =
-            (req.max_tokens.is_some() || req.temperature.is_some()).then(|| {
-                GeminiGenerationConfig {
-                    max_output_tokens: Some(req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)),
-                    temperature: req.temperature,
-                }
-            });
+        let (generation_config, tool_config) = build_gemini_configs(req);
 
         let body = GeminiChatRequest {
             contents: build_contents(&req.messages),
             system_instruction: extract_system_instruction(&req.messages, &req.system),
             generation_config,
             tools: build_tools(&req.tools),
+            tool_config,
         };
 
         let mut request = self
@@ -1042,8 +1105,13 @@ mod tests {
             generation_config: Some(GeminiGenerationConfig {
                 max_output_tokens: Some(64),
                 temperature: Some(0.2),
+                top_p: None,
+                stop_sequences: Vec::new(),
+                response_mime_type: None,
+                response_schema: None,
             }),
             tools: Vec::new(),
+            tool_config: None,
         };
         let json = serde_json::to_value(&body).unwrap();
         assert!(json.get("systemInstruction").is_some());

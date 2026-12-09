@@ -163,6 +163,15 @@ impl kernel::adapters::capability::ChatModel for EmbeddedLlamaAdapter {
         _config: &RouterConfig,
         req: &ChatRequest,
     ) -> Result<ChatResponse, GatewayError> {
+        if !req.tools.is_empty()
+            || req.response_format.is_some()
+            || req.messages.iter().any(|m| !m.attachments.is_empty())
+        {
+            return Err(GatewayError::Unsupported {
+                adapter: self.adapter_id.clone(),
+                what: "tools/vision/structured output".into(),
+            });
+        }
         let model_id = req.model.as_deref().ok_or_else(|| {
             self.err("embedded-llama requires request.model (the model id to load)")
         })?;
@@ -188,6 +197,15 @@ impl kernel::adapters::capability::ChatModel for EmbeddedLlamaAdapter {
         req: &ChatRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, GatewayError>> + Send>>, GatewayError>
     {
+        if !req.tools.is_empty()
+            || req.response_format.is_some()
+            || req.messages.iter().any(|m| !m.attachments.is_empty())
+        {
+            return Err(GatewayError::Unsupported {
+                adapter: self.adapter_id.clone(),
+                what: "tools/vision/structured output".into(),
+            });
+        }
         let model_id = req.model.as_deref().ok_or_else(|| {
             self.err("embedded-llama requires request.model (the model id to load)")
         })?;
@@ -277,6 +295,11 @@ mod tests {
             max_tokens: Some(8),
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
         let cfg = RouterConfig {
             url: "embedded://embedded-llama".into(),
@@ -329,6 +352,11 @@ mod tests {
             max_tokens: Some(16),
             temperature: Some(0.0),
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
         let chat_resp = adapter.chat(&cfg, &chat_req).await.expect("chat");
         assert!(chat_resp.content.is_some());

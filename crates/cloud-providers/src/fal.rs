@@ -88,7 +88,7 @@ pub struct FalAdapter {
 impl FalAdapter {
     pub fn new() -> Result<Self, GatewayError> {
         Ok(Self {
-            client: Client::new(),
+            client: crate::base::default_client()?,
         })
     }
 

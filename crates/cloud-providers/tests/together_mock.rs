@@ -50,6 +50,11 @@ fn chat_request() -> ChatRequest {
         max_tokens: Some(128),
         temperature: Some(0.5),
         tools: Vec::new(),
+        response_format: None,
+        tool_choice: None,
+        top_p: None,
+        stop: Vec::new(),
+        seed: None,
     }
 }
 
