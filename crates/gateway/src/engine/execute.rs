@@ -32,6 +32,10 @@ impl super::Gateway {
     /// Execute an inference request, walking the fallback chain on failure.
     ///
     /// Returns `GatewayError::NotConfigured` if no config has been set.
+    ///
+    /// gh#39: the qlty complexity smell here is accepted — the numbered steps
+    /// (select → validate → walk) are the readability. The per-attempt step
+    /// already lives in [`attempt_candidate`](Self::attempt_candidate).
     #[tracing::instrument(
         skip(self, request),
         fields(capability = ?request.capability, chain = ?request.chain)
