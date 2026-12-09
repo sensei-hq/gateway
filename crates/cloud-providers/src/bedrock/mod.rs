@@ -46,7 +46,7 @@ use kernel::types::request::{StreamChunk, StreamingToolCall};
 
 mod convert;
 use convert::{
-    build_messages, build_system, build_tool_config, chunk_from_event, extract_text,
+    build_messages, build_system, build_tool_config_with_choice, chunk_from_event, extract_text,
     extract_tool_calls, map_sdk_error,
 };
 
@@ -194,6 +194,12 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
         // Bedrock auth is SigV4 via the SDK's credential chain, so
         // `cfg.url` / `cfg.api_key` are ignored; `cfg.headers` and
         // `cfg.timeout_ms` are applied to the operation via apply_config.
+        if req.response_format.is_some() {
+            return Err(GatewayError::Unsupported {
+                adapter: "bedrock".into(),
+                what: "response_format".into(),
+            });
+        }
         let model_id = req
             .model
             .clone()
@@ -201,14 +207,20 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
         let bedrock_messages = build_messages(&req.messages)?;
         let system_blocks = build_system(&req.messages, &req.system);
 
-        let inference_cfg = InferenceConfiguration::builder()
+        let mut inference_builder = InferenceConfiguration::builder()
             .max_tokens(
                 req.max_tokens
                     .map(|n| n as i32)
                     .unwrap_or(DEFAULT_MAX_TOKENS),
             )
-            .set_temperature(req.temperature)
-            .build();
+            .set_temperature(req.temperature);
+        if let Some(top_p) = req.top_p {
+            inference_builder = inference_builder.top_p(top_p);
+        }
+        for s in req.stop.clone() {
+            inference_builder = inference_builder.stop_sequences(s);
+        }
+        let inference_cfg = inference_builder.build();
 
         let mut builder = self
             .client
@@ -221,7 +233,8 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
         for s in system_blocks {
             builder = builder.system(s);
         }
-        if let Some(tool_cfg) = build_tool_config(&req.tools) {
+        if let Some(tool_cfg) = build_tool_config_with_choice(&req.tools, req.tool_choice.as_ref())
+        {
             builder = builder.tool_config(tool_cfg);
         }
 
@@ -260,6 +273,12 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
         // Real Converse streaming — mirrors the non-streaming path,
         // reading from the typed `req` instead of Payload::Chat.
         // `cfg.headers` / `cfg.timeout_ms` are applied via apply_config.
+        if req.response_format.is_some() {
+            return Err(GatewayError::Unsupported {
+                adapter: "bedrock".into(),
+                what: "response_format".into(),
+            });
+        }
         let model_id = req
             .model
             .clone()
@@ -267,14 +286,20 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
         let bedrock_messages = build_messages(&req.messages)?;
         let system_blocks = build_system(&req.messages, &req.system);
 
-        let inference_cfg = InferenceConfiguration::builder()
+        let mut inference_builder = InferenceConfiguration::builder()
             .max_tokens(
                 req.max_tokens
                     .map(|n| n as i32)
                     .unwrap_or(DEFAULT_MAX_TOKENS),
             )
-            .set_temperature(req.temperature)
-            .build();
+            .set_temperature(req.temperature);
+        if let Some(top_p) = req.top_p {
+            inference_builder = inference_builder.top_p(top_p);
+        }
+        for s in req.stop.clone() {
+            inference_builder = inference_builder.stop_sequences(s);
+        }
+        let inference_cfg = inference_builder.build();
 
         let mut builder = self
             .client
@@ -287,7 +312,8 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
         for s in system_blocks {
             builder = builder.system(s);
         }
-        if let Some(tool_cfg) = build_tool_config(&req.tools) {
+        if let Some(tool_cfg) = build_tool_config_with_choice(&req.tools, req.tool_choice.as_ref())
+        {
             builder = builder.tool_config(tool_cfg);
         }
 

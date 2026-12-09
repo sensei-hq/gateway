@@ -16,18 +16,19 @@ use crate::dispatch::{
 };
 use crate::pruning::{Availability, ChainWarning};
 use crate::selection::{ModelSelectionService, SelectionCriteria};
-use crate::store::{CallStatus, GatewayStore, InferenceCall, UsageTotals};
+use crate::store::{CallStatus, GatewayStore, InferenceCall, StoredTrace, UsageTotals};
 use crate::types::capability::Capability;
 use crate::types::config::{GatewayConfig, QuotaLimit, Window};
 use crate::types::cost::{Cost, TokenUsage};
 use crate::types::error::GatewayError;
 use crate::types::request::{InferenceRequest, InferenceResponse, StreamEvent};
-use crate::types::trace::{Attempt, AttemptStatus};
+use crate::types::trace::AttemptStatus;
 
 mod consensus;
 mod dispatch;
 mod execute;
 pub(crate) mod exhaustion;
+pub mod observe;
 mod panel;
 mod stream;
 mod util;
@@ -79,6 +80,11 @@ pub struct Gateway {
     /// from Task 7, write side is the `PerformanceRecorder` in `recorders` —
     /// both share this one store, exactly as `cooldown` and `model_lockout` do.
     performance: crate::gates::performance::PerformanceStore,
+    /// Execution-trace observers (gh#106): notified on every recorded
+    /// `ExecutionTrace` (success and failure). Empty ⇒ no notifications;
+    /// the store write in `record_trace` is unchanged. Sink/reporting
+    /// surface for dashboards and alerts — see `ExecutionObserver`.
+    trace_observers: Vec<std::sync::Arc<dyn crate::engine::observe::ExecutionObserver>>,
     /// Randomness for weighted routing, handed to every selection via
     /// [`Self::selection_service`].
     ///
@@ -156,6 +162,7 @@ impl Gateway {
             performance,
             rng: Arc::new(crate::random::SplitMix64::from_entropy()),
             resilience_min_samples: resilience.min_samples,
+            trace_observers: Vec::new(),
         }
     }
 
@@ -188,6 +195,16 @@ impl Gateway {
     /// Attach a [`GatewayStore`] so each terminal call is persisted (enabling
     /// burn-rate/spend queries and, on the AUTH track, quota enforcement).
     /// Builder-style; without it the gateway records nothing.
+    /// Register an [`observe::ExecutionObserver`] notified on every recorded
+    /// `ExecutionTrace` (gh#106). Builder-style; empty by default.
+    pub fn with_execution_observer(
+        mut self,
+        observer: Arc<dyn observe::ExecutionObserver>,
+    ) -> Self {
+        self.trace_observers.push(observer);
+        self
+    }
+
     pub fn with_store(mut self, store: Arc<dyn GatewayStore>) -> Self {
         self.store = Some(store);
         self
@@ -544,6 +561,10 @@ impl Gateway {
                         (Some(a), Some(b)) => Some(a.max(b)),
                         (a, b) => a.or(b),
                     },
+                    cached_input_per_1k: match (w.cached_input_per_1k, p.cached_input_per_1k) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    },
                 },
             });
         }
@@ -577,11 +598,47 @@ impl Gateway {
 
     /// Best-effort persist a recorded call. Metering must never take down the
     /// hot path, so a store error is logged and swallowed. No-op without a store.
-    async fn record_call(&self, call: InferenceCall) {
+    ///
+    /// The call is taken by REFERENCE so the caller can keep it: `execute` writes
+    /// the call's trace after its walk, and the trace names this row
+    /// ([`Self::record_trace`]).
+    async fn record_call(&self, call: &InferenceCall) {
         if let Some(store) = &self.store
-            && let Err(e) = store.insert_inference_call(&call).await
+            && let Err(e) = store.insert_inference_call(call).await
         {
             tracing::warn!(error = %e, "failed to record inference call (metering is best-effort)");
+        }
+    }
+
+    /// Best-effort persist a call's execution trace, linked to its ledger row by
+    /// [`StoredTrace::inference_call_id`].
+    ///
+    /// Same stance as [`Self::record_call`] — a store error is logged and
+    /// swallowed, because observability must not fail the call it describes, and
+    /// no store means no write, so every store-less configuration is unchanged.
+    /// Deliberately without a budget of its own: `record_call` on this path has
+    /// none, and a second timeout policy for the same class of write would be a
+    /// rule nobody asked for. The number to watch is `execution_traces`' size (one
+    /// object per call), not this write's latency.
+    async fn record_trace(&self, trace: StoredTrace) {
+        // Observer surface first (gh#106): sinks for dashboards/alerts see
+        // the trace whether or not a store is configured.
+        for observer in &self.trace_observers {
+            observer.on_trace(&trace.trace);
+        }
+        #[cfg(feature = "metrics")]
+        {
+            metrics::counter!("gateway.calls").increment(1);
+            if trace.trace.status == crate::types::trace::TraceStatus::Success {
+                metrics::counter!("gateway.calls.success").increment(1);
+            } else {
+                metrics::counter!("gateway.calls.failed").increment(1);
+            }
+        }
+        if let Some(store) = &self.store
+            && let Err(e) = store.insert_execution_trace(&trace).await
+        {
+            tracing::warn!(error = %e, "failed to record execution trace (metering is best-effort)");
         }
     }
 
@@ -894,6 +951,9 @@ mod min_window_tests {
             max_output_tokens,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         }
     }
 
@@ -994,6 +1054,7 @@ mod min_window_tests {
             input_per_1k,
             output_per_1k,
             per_request,
+            cached_input_per_1k: None,
         });
         m
     }

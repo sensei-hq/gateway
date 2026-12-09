@@ -15,7 +15,8 @@ use kernel::types::request::{Message, MessageRole, StreamChunk};
 mod convert;
 use convert::{
     AnthropicRequest, AnthropicResponse, AnthropicStreamState, build_messages, build_tools,
-    extract_system, extract_text, extract_tool_calls, process_stream_bytes, usage_from_anthropic,
+    extract_system, extract_text, extract_tool_calls, process_stream_bytes,
+    to_anthropic_tool_choice, usage_from_anthropic,
 };
 
 // ---------------------------------------------------------------------------
@@ -107,7 +108,7 @@ pub struct AnthropicAdapter {
 impl AnthropicAdapter {
     pub fn new() -> Result<Self, GatewayError> {
         Ok(Self {
-            client: Client::new(),
+            client: crate::base::default_client()?,
         })
     }
 
@@ -147,6 +148,15 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             .model
             .clone()
             .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        // Anthropic has no native JSON-schema response mode (gh#97) — reject
+        // explicitly so the caller falls back instead of getting a silently
+        // unstructured reply.
+        if req.response_format.is_some() {
+            return Err(GatewayError::Unsupported {
+                adapter: "anthropic".into(),
+                what: "response_format".into(),
+            });
+        }
         let extracted_system = extract_system(&req.messages, &req.system);
 
         let body = AnthropicRequest {
@@ -155,8 +165,11 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             max_tokens: req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             system: extracted_system,
             temperature: req.temperature,
+            top_p: req.top_p,
+            stop_sequences: req.stop.clone(),
             stream: false,
             tools: build_tools(&req.tools),
+            tool_choice: req.tool_choice.as_ref().map(to_anthropic_tool_choice),
         };
 
         let url = format!("{}/v1/messages", config.url.trim_end_matches('/'));
@@ -210,20 +223,29 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             .model
             .clone()
             .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        if req.response_format.is_some() {
+            return Err(GatewayError::Unsupported {
+                adapter: "anthropic".into(),
+                what: "response_format".into(),
+            });
+        }
         let extracted_system = extract_system(&req.messages, &req.system);
 
+        // Streaming tools are supported (gh#103): the SSE pipeline already
+        // accumulates `input_json_delta` fragments into StreamChunk
+        // tool_calls. Passing `tools: Vec::new()` here previously made every
+        // streamed tool turn answer with plain text and no tool calls.
         let body = AnthropicRequest {
             model,
             messages: build_messages(&req.messages),
             max_tokens: req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             system: extracted_system,
             temperature: req.temperature,
+            top_p: req.top_p,
+            stop_sequences: req.stop.clone(),
             stream: true,
-            // Streaming + tool calling is deferred — Anthropic emits
-            // `input_json_delta` events for tool arguments that need
-            // accumulation in the stream layer. v1 ships tools through
-            // execute() only.
-            tools: Vec::new(),
+            tools: build_tools(&req.tools),
+            tool_choice: req.tool_choice.as_ref().map(to_anthropic_tool_choice),
         };
 
         let url = format!("{}/v1/messages", config.url.trim_end_matches('/'));
@@ -418,6 +440,11 @@ mod tests {
             max_tokens: Some(64),
             temperature: Some(0.3),
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
 
         let response = adapter.chat(&config, &req).await.unwrap();

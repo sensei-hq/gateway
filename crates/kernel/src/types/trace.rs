@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 
 use super::capability::Capability;
 use super::cost::{Cost, CostEstimate, TokenUsage};
+use super::request::RankingSource;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TraceStatus {
     Success,
@@ -57,13 +58,12 @@ pub struct SkippedInfo {
 /// production — two identical requests may legitimately route differently, so
 /// there is nothing to re-run and compare against.
 ///
-/// Delivered on the two artefacts a caller actually holds: on
-/// [`InferenceResponse::routing`] for a unary call, and — since SP-ROUTE-1.2 —
-/// on [`StreamEvent::Done`] for a streamed one, which is the same decision
-/// value rather than a second derivation of it. One gap remains before going
-/// looking for it:
-///
-/// - **[`ExecutionTrace::routing`] is forward provision.** See that field.
+/// Delivered on the three artefacts that carry it: on
+/// [`InferenceResponse::routing`] for a unary call, on [`StreamEvent::Done`] for
+/// a streamed one — since SP-ROUTE-1.2, the same decision value rather than a
+/// second derivation of it — and, since System One §9.6, on
+/// [`ExecutionTrace::routing`], which the engine persists alongside the call
+/// row. The one qualification is a store: no `GatewayStore`, no trace.
 ///
 /// [`InferenceResponse::routing`]: super::request::InferenceResponse::routing
 /// [`StreamEvent::Done`]: super::request::StreamEvent#variant.Done
@@ -90,6 +90,37 @@ pub struct RoutingDecision {
     /// credits) stops the walk where it stands. Read it as the ranking, not as
     /// a record of what was attempted — `attempts` is that record.
     pub order: Vec<RoutedCandidate>,
+    /// The measured order this call was given, when it was given one.
+    ///
+    /// `None` means the caller supplied no [`Ranking`](super::request::Ranking)
+    /// — the sequence is the one the strategy and any authored `order`
+    /// produced, exactly as before this field existed. `Some` says the final
+    /// sequence was permuted by measurement, and why, so "why did this run use
+    /// the 9B model" stays answerable from the trace alone.
+    ///
+    /// `unmatched` is the interesting half in production: an artifact's roster
+    /// drifts from a deployment's availability, so a ref the deployment cannot
+    /// answer is normal and recorded rather than rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranking: Option<RankingApplied>,
+}
+
+/// What a [`Ranking`](super::request::Ranking) did to one selection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RankingApplied {
+    /// Echoed from the ranking — the task category it was measured for.
+    pub category: String,
+    /// Echoed from the ranking: artifact, revision, generation time. Recorded,
+    /// never consulted for ordering.
+    pub source: Option<RankingSource>,
+    /// How many of the ranking's refs an admitted candidate answered.
+    ///
+    /// A COUNT OF REFS, not of candidates: several candidates can match one
+    /// ref (a router-wide ref names them all), and `preferred.len() -
+    /// matched` is the number of refs in `unmatched`.
+    pub matched: usize,
+    /// Refs no admitted candidate answered, in the ranking's own order.
+    pub unmatched: Vec<String>,
 }
 
 /// One candidate's place in a [`RoutingDecision`], and the inputs that put it
@@ -131,14 +162,19 @@ pub struct ExecutionTrace {
     pub actual_cost: Option<Cost>,
     /// Why the candidates came out in this order (SP-ROUTE-1 AC10).
     ///
-    /// **FORWARD PROVISION, not a delivered surface.** The field exists and is
-    /// guarded by persistence round-trip tests, but **nothing in this workspace
-    /// builds an `ExecutionTrace` in production** — the type is constructed in
-    /// exactly one test helper, and `GatewayStore::insert_execution_trace` has no
-    /// production caller at all. Every field of this struct is equally unfilled.
-    /// Do not write "the trace records the routing decision" without that
-    /// qualifier, or a reader goes hunting for a writer that does not exist.
-    /// [`InferenceResponse::routing`] is the delivered surface.
+    /// **Written by the engine since System One §9.6 (2026-10-27).** `Gateway`
+    /// builds the trace beside the call row it records
+    /// (`engine/execute.rs::build_trace`) and persists it best-effort through the
+    /// store it was built with, so this field is a delivered surface — that is
+    /// the writer SP-ROUTE-1 could not find, and both halves of this field's
+    /// earlier "forward provision" note are now false: the type IS constructed in
+    /// production, and `insert_execution_trace` HAS a production caller.
+    ///
+    /// One qualification replaces it, and it is the honest boundary: only a
+    /// gateway built with a store writes one, and the API's own routes persist
+    /// their traces themselves rather than sharing this writer. A store-less
+    /// embedder still reads the decision from [`InferenceResponse::routing`],
+    /// which is what a caller has in hand.
     ///
     /// `default` is belt-and-braces, not load-bearing: serde already resolves a
     /// missing field for an `Option<T>` to `None` via `missing_field`. Stated

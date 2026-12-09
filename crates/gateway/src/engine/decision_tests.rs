@@ -9,7 +9,8 @@ use crate::types::config::{
 };
 use crate::types::decision::{DecisionAnswer, DecisionQuestion, DecisionQuestions};
 use crate::types::io::{DecisionRequest, DecisionResponse};
-use crate::types::request::Payload;
+use crate::types::request::{CandidateRef, Payload, Ranking, RankingSource, RoutingPreferences};
+use crate::types::trace::{AttemptStatus, RoutingDecision, TraceStatus};
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Mutex;
@@ -124,6 +125,9 @@ fn model(id: &str, router: &str, api_model_id: &str, window: u32) -> ModelConfig
         max_output_tokens: 1,
         pricing: None,
         catalog: None,
+        supports_structured_output: true,
+        supports_tool_calling: true,
+        supports_vision: true,
     }
 }
 
@@ -207,6 +211,8 @@ fn decision_request(state: serde_json::Value, questions: DecisionQuestions) -> I
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     }
 }
 
@@ -745,4 +751,433 @@ async fn an_input_rejection_beside_a_hard_failure_stays_retryable() {
         }
         other => panic!("expected AllAttemptsFailed {{ retryable: true }}, got {other:?}"),
     }
+}
+
+// ── the measured ranking (Phase 2 of the System One plan) ─────────────────────
+//
+// A ranking is a caller-supplied ORDER with provenance, applied after the
+// strategy and after any authored `order`. These pin the four things that make
+// it a preference rather than a second admission path: it reorders survivors,
+// it cannot promote a gated candidate, a ref nobody answers is recorded rather
+// than rejected, and carrying both orderings is a caller error.
+
+fn ranked_to(model: &str) -> Option<RoutingPreferences> {
+    Some(RoutingPreferences {
+        ranking: Some(Ranking {
+            category: "planner.select".into(),
+            preferred: vec![CandidateRef {
+                router: None,
+                model: Some(model.into()),
+            }],
+            source: Some(RankingSource {
+                artifact: "torii:catalog.model_rankings".into(),
+                revision: Some(7),
+                generated_at: None,
+            }),
+        }),
+        ..Default::default()
+    })
+}
+
+fn routing(resp: &InferenceResponse) -> &RoutingDecision {
+    resp.routing
+        .as_ref()
+        .expect("selection ran on a chain, so a decision is recorded")
+}
+
+#[tokio::test]
+async fn a_ranking_tries_the_named_model_first_and_records_its_provenance() {
+    let gw = gateway_with(8192);
+    let ollama = Decider::ok("ollama");
+    let openrouter = Decider::ok("openrouter");
+    gw.adapters.register_decision(ollama.clone()).await;
+    gw.adapters.register_decision(openrouter.clone()).await;
+
+    let mut req = decision_request(json!({"ticket": "charged twice"}), questions());
+    req.routing = ranked_to("jev");
+
+    let resp = gw.execute(&req).await.expect("the ranked call succeeds");
+
+    // The chain's authored order is nimble then jev; the ranking reverses it.
+    assert_eq!(
+        (ollama.calls(), openrouter.calls()),
+        (0, 1),
+        "jev is tried first and succeeds, so nimble is never called"
+    );
+    assert_eq!(
+        openrouter.seen.lock().unwrap()[0].model.as_deref(),
+        Some("typesafe/jev-1.13")
+    );
+
+    let decision = routing(&resp);
+    assert_eq!(
+        decision
+            .order
+            .iter()
+            .map(|c| c.endpoint.as_str())
+            .collect::<Vec<_>>(),
+        vec!["openrouter:jev", "ollama:nimble"],
+        "the trace's order is the order the engine actually tried"
+    );
+    let applied = decision.ranking.as_ref().expect("the ranking is recorded");
+    assert_eq!(applied.category, "planner.select");
+    assert_eq!(applied.matched, 1);
+    assert!(applied.unmatched.is_empty());
+    assert_eq!(
+        applied.source.as_ref().and_then(|s| s.revision),
+        Some(7),
+        "a revision that is recorded is a run whose order can be re-derived"
+    );
+}
+
+#[tokio::test]
+async fn a_ranking_cannot_promote_a_candidate_a_gate_skipped() {
+    // A 96-token window is below the minimum decision (the laya-ane case), so
+    // nimble is skipped by the context-window gate before ordering runs at all.
+    let gw = gateway_with(96);
+    let ollama = Decider::ok("ollama");
+    let openrouter = Decider::ok("openrouter");
+    gw.adapters.register_decision(ollama.clone()).await;
+    gw.adapters.register_decision(openrouter.clone()).await;
+
+    let mut req = decision_request(json!({"ticket": "charged twice"}), questions());
+    req.routing = ranked_to("nimble");
+
+    let resp = gw.execute(&req).await.expect("falls through to jev");
+
+    assert_eq!(
+        ollama.calls(),
+        0,
+        "a ranking is a preference over survivors, not a way past a gate"
+    );
+    assert_eq!(openrouter.calls(), 1);
+
+    let applied = routing(&resp).ranking.as_ref().expect("recorded");
+    assert_eq!(applied.matched, 0, "the ref matched no admitted candidate");
+    assert_eq!(applied.unmatched, vec!["*:nimble".to_string()]);
+}
+
+#[tokio::test]
+async fn a_ranking_ref_nobody_answers_is_recorded_and_inert() {
+    let gw = gateway_with(8192);
+    let ollama = Decider::ok("ollama");
+    gw.adapters.register_decision(ollama.clone()).await;
+
+    let mut req = decision_request(json!({"ticket": "charged twice"}), questions());
+    req.routing = ranked_to("ghost");
+
+    let resp = gw
+        .execute(&req)
+        .await
+        .expect("an unmatched ref is not an error");
+
+    assert_eq!(
+        ollama.calls(),
+        1,
+        "an artifact's roster drifts from availability by design; the chain still runs"
+    );
+    let applied = routing(&resp).ranking.as_ref().expect("recorded");
+    assert_eq!(applied.matched, 0);
+    assert_eq!(applied.unmatched, vec!["*:ghost".to_string()]);
+    assert_eq!(
+        routing(&resp)
+            .order
+            .iter()
+            .map(|c| c.endpoint.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ollama:nimble", "openrouter:jev"],
+        "with no ref matched, the strategy's order survives intact"
+    );
+}
+
+#[tokio::test]
+async fn two_orderings_in_one_call_are_rejected_before_any_candidate_runs() {
+    let gw = gateway_with(8192);
+    let ollama = Decider::ok("ollama");
+    gw.adapters.register_decision(ollama.clone()).await;
+
+    let mut req = decision_request(json!({"ticket": "charged twice"}), questions());
+    req.routing = Some(RoutingPreferences {
+        order: Some(vec![CandidateRef {
+            router: None,
+            model: Some("jev".into()),
+        }]),
+        ..ranked_to("nimble").expect("a ranking")
+    });
+
+    let err = gw
+        .execute(&req)
+        .await
+        .expect_err("authored and measured order in one call is a caller bug");
+
+    match err {
+        GatewayError::InvalidRequest { message } => {
+            assert!(
+                message.contains("order"),
+                "names the authored field: {message}"
+            );
+            assert!(
+                message.contains("ranking"),
+                "names the measured field: {message}"
+            );
+        }
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    }
+    assert_eq!(ollama.calls(), 0, "rejected before any dispatch");
+}
+
+#[tokio::test]
+async fn a_request_without_a_ranking_records_none() {
+    let gw = gateway_with(8192);
+    let ollama = Decider::ok("ollama");
+    gw.adapters.register_decision(ollama.clone()).await;
+
+    let resp = gw
+        .execute(&decision_request(
+            json!({"ticket": "charged twice"}),
+            questions(),
+        ))
+        .await
+        .expect("unranked call succeeds");
+
+    assert!(
+        routing(&resp).ranking.is_none(),
+        "no ranking in, no ranking recorded: the pre-feature behaviour"
+    );
+}
+
+// ── the recorded trace (System One §9.6) ──────────────────────────────────────
+//
+// `ExecutionTrace` had no production writer in this workspace, so
+// `ExecutionTrace::routing` was forward provision for three plans and a run's
+// decision call was durable nowhere: the AC's "the trace shows the category and
+// the ranking revision" held only in a boot log. `execute` writes one per call
+// it records now — served or exhausted. These pin what lands on it.
+
+/// The AC, at the writer's boundary: a ranked decision call's persisted trace
+/// names the ranking in force — category AND revision — and both kinds of "not
+/// used": the candidate a gate withheld, and the ranked ref this deployment
+/// cannot answer.
+#[tokio::test]
+async fn a_recorded_trace_carries_the_ranking_revision_and_the_filtered_models() {
+    let store = Arc::new(super::tests::RecordingStore::default());
+    // 96 tokens is below the minimum decision, so `nimble` is withheld by the
+    // context-window gate and `jev` serves. That is the one fixture with BOTH
+    // kinds of rejection on one call, which is why it is this one and not 8192.
+    let gw = gateway_with(96).with_store(store.clone());
+    let ollama = Decider::ok("ollama");
+    let openrouter = Decider::ok("openrouter");
+    gw.adapters.register_decision(ollama.clone()).await;
+    gw.adapters.register_decision(openrouter.clone()).await;
+
+    let mut req = decision_request(json!({"ticket": "charged twice"}), questions());
+    req.routing = ranked_to("nimble");
+    gw.execute(&req).await.expect("falls through to jev");
+    assert_eq!(
+        openrouter.calls(),
+        1,
+        "the ranked ref was gated, jev served"
+    );
+
+    let calls = store.calls_for("openrouter");
+    assert_eq!(calls.len(), 1, "the call this trace describes");
+    let traces = store.traces();
+    assert_eq!(traces.len(), 1, "one successful call, exactly one trace");
+    let stored = &traces[0];
+    let trace = &stored.trace;
+
+    assert_eq!(
+        stored.inference_call_id,
+        Some(calls[0].id),
+        "the trace names the ledger row it describes, so a run's call and its \
+         trace are one join apart"
+    );
+    assert_eq!(trace.capability, Capability::Decision);
+    assert!(
+        matches!(trace.status, TraceStatus::Success),
+        "a served decision is not a failed call: {trace:?}"
+    );
+    assert_eq!(
+        trace.duration_ms, calls[0].duration_ms,
+        "one call cannot have two durations"
+    );
+    assert_eq!(
+        trace.request_id,
+        calls[0].id.to_string(),
+        "same convention as the API's `routes::chat::build_trace`"
+    );
+    assert_eq!(
+        trace.attempts.len(),
+        1,
+        "which model answered, and how long it took, travel with the trace"
+    );
+    assert_eq!(trace.attempts[0].adapter, "openrouter");
+
+    // THE AC. Absent this, the trace records a model and nothing about why.
+    let applied = trace
+        .routing
+        .as_ref()
+        .and_then(|d| d.ranking.as_ref())
+        .expect("the ranking in force is recorded, not just the winner");
+    assert_eq!(applied.category, "planner.select");
+    assert_eq!(
+        applied.source.as_ref().and_then(|s| s.revision),
+        Some(7),
+        "the revision is what makes a past order re-derivable"
+    );
+    assert_eq!(
+        applied.unmatched,
+        vec!["*:nimble".to_string()],
+        "a ranked ref this deployment cannot answer is recorded, not dropped"
+    );
+
+    // The other half of "filtered out": a candidate a GATE withheld, with its
+    // reason — an absence from the candidate list alone would say nothing.
+    let withheld = trace
+        .skipped
+        .iter()
+        .find(|s| s.model == "nimble")
+        .expect("the window gate withheld nimble");
+    assert_eq!(withheld.router, "ollama");
+    assert!(
+        withheld.reason.contains("context window"),
+        "the reason travels with the name: {}",
+        withheld.reason
+    );
+
+    // The two halves of the trace describe the same order. A trace whose
+    // candidate list and stated order disagreed would be worse than either.
+    assert_eq!(
+        trace
+            .candidates
+            .iter()
+            .map(|c| format!("{}:{}", c.router, c.model))
+            .collect::<Vec<_>>(),
+        trace
+            .routing
+            .as_ref()
+            .expect("a chain ran, so a decision exists")
+            .order
+            .iter()
+            .map(|c| c.endpoint.clone())
+            .collect::<Vec<_>>(),
+        "`candidates` is the order the engine would have tried"
+    );
+}
+
+/// The other half of the writer: an exhausted walk is a call too.
+///
+/// Before this, only a served candidate produced a trace, so a failed run's call
+/// read as "no trace recorded" — the one case where the question is hardest to
+/// answer, because the ledger row names only the last error and the walk's order
+/// and withheld models were durable nowhere. Asserted here at the writer's
+/// boundary: the attempts, the order it was handed, and the measurement that order
+/// obeyed all land on a `failed` trace, and the fields that describe a served call
+/// are absent rather than faked.
+#[tokio::test]
+async fn an_exhausted_walk_records_its_attempts_and_the_order_it_was_handed() {
+    let store = Arc::new(super::tests::RecordingStore::default());
+    let gw = gateway_with(8192).with_store(store.clone());
+    let ollama = Decider::failing("ollama", 500);
+    let openrouter = Decider::failing("openrouter", 503);
+    gw.adapters.register_decision(ollama.clone()).await;
+    gw.adapters.register_decision(openrouter.clone()).await;
+
+    let mut req = decision_request(json!({"ticket": "charged twice"}), questions());
+    // A measured order, to pin that the ranking travels with a FAILED call too —
+    // "which order was this walk given" is not a claim about its outcome.
+    req.routing = ranked_to("jev");
+    let err = gw
+        .execute(&req)
+        .await
+        .expect_err("every candidate refused the call");
+
+    // The row and its trace name each other. The row is attributed to the LAST
+    // attempted candidate — the ranking put jev first, so nimble failed last.
+    let calls = store.calls_for("ollama");
+    assert_eq!(calls.len(), 1, "the failed terminal call is still recorded");
+    assert_eq!(calls[0].status, CallStatus::Failed);
+    let traces = store.traces();
+    assert_eq!(traces.len(), 1, "and a failed call keeps its trace");
+    let stored = &traces[0];
+    assert_eq!(
+        stored.inference_call_id,
+        Some(calls[0].id),
+        "one join from the failed ledger row to its explanation"
+    );
+
+    let trace = &stored.trace;
+    assert!(
+        matches!(trace.status, TraceStatus::Failed),
+        "the trace states the outcome rather than leaving it to the attempts: {trace:?}"
+    );
+    assert_eq!(trace.request_id, calls[0].id.to_string());
+    assert_eq!(
+        trace.duration_ms, calls[0].duration_ms,
+        "the trace and the row it describes cannot disagree about the call"
+    );
+    assert_eq!(trace.attempts.len(), 2, "every step of the walk, in order");
+    assert!(
+        trace
+            .attempts
+            .iter()
+            .all(|a| matches!(a.status, AttemptStatus::Failed)),
+        "a failed trace has no winner among its attempts: {:?}",
+        trace.attempts
+    );
+    assert_eq!(trace.attempts[0].adapter, "openrouter", "the ranked order");
+    assert!(
+        trace.attempts[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("not supported")),
+        "the provider's own refusal travels: {:?}",
+        trace.attempts[0].error
+    );
+
+    // THE REQUEST: the order it was handed, readable on a failed call exactly as on
+    // a served one. Absent this, the screen could only list failures.
+    let routing = trace
+        .routing
+        .as_ref()
+        .expect("a chain ran, so an order was handed to the walk");
+    assert_eq!(routing.strategy, "grouped_weighted");
+    assert_eq!(
+        routing
+            .order
+            .iter()
+            .map(|c| c.endpoint.clone())
+            .collect::<Vec<_>>(),
+        vec!["openrouter:jev".to_string(), "ollama:nimble".to_string()],
+        "the measured ranking still leads the order it was handed"
+    );
+
+    // And the measurement itself, so "which ranking was in force" is answerable
+    // from a failed call — a ranking is a claim about the order, not the outcome.
+    let applied = routing
+        .ranking
+        .as_ref()
+        .expect("the measured ranking was in force for this walk");
+    assert_eq!(applied.category, "planner.select");
+    assert_eq!(
+        applied.source.as_ref().and_then(|s| s.revision),
+        Some(7),
+        "the revision is what lets a past failed order be re-derived"
+    );
+
+    // Nothing was served, so there is no cost to claim. A zero would read as
+    // "the failed call was free", which is a different and wrong statement.
+    assert!(
+        trace.actual_cost.is_none() && trace.estimated_cost.is_none(),
+        "an exhausted walk reports no cost: {trace:?}"
+    );
+    // 8192 admits both candidates, so nothing was withheld — an empty list is the
+    // honest answer here, and the field is written rather than omitted.
+    assert!(trace.skipped.is_empty());
+
+    // Tracing did not change what the caller hears.
+    assert!(
+        matches!(err, GatewayError::AllAttemptsFailed { attempts: 2, .. }),
+        "got {err:?}"
+    );
 }

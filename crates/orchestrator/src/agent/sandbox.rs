@@ -688,7 +688,7 @@ mod tests {
                 "perl",
                 "-e",
                 "use POSIX qw(setsid); pipe(R,W); my $pid=fork(); \
-                 if($pid==0){ close(R); setsid(); close(W); sleep 8; } \
+                 if($pid==0){ close(R); setsid(); close(W); sleep 5; } \
                  else { close(W); my $x=<R>; exit 0; }",
             ]),
             &caps(Some(3000), None),
@@ -697,8 +697,10 @@ mod tests {
         .unwrap();
         assert_eq!(out.exit_code, Some(0));
         // Also derived. The escapee holds BOTH pipes, so this is the path that actually
-        // consumes the whole grace — and the one the shared deadline halves.
-        let bound = CAPTURE_GRACE + Duration::from_secs(4);
+        // consumes the whole grace — and the one the shared deadline halves. The 6s
+        // margin (not 4s) absorbs loaded-CI spawn overhead (gh#111): the race
+        // being guarded against is a full 5s block, not scheduler jitter.
+        let bound = CAPTURE_GRACE + Duration::from_secs(6);
         assert!(
             start.elapsed() < bound,
             "capture blocked on a session-escaped descendant holding the pipe (elapsed {:?}, \

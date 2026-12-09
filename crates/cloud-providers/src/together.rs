@@ -74,7 +74,7 @@ pub struct TogetherAdapter {
 impl TogetherAdapter {
     pub fn new() -> Result<Self, GatewayError> {
         Ok(Self {
-            client: Client::new(),
+            client: crate::base::default_client()?,
         })
     }
 
@@ -287,6 +287,11 @@ mod tests {
             max_tokens: Some(64),
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
 
         let result = adapter.chat(&config, &req).await;

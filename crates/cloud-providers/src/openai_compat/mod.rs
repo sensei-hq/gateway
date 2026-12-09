@@ -31,8 +31,8 @@ use kernel::types::request::{StreamChunk, ToolCall};
 mod convert;
 use convert::{
     ChatCompletionRequest, ChatCompletionResponse, EmbedRequest, EmbedResponse, OpenAiStreamState,
-    build_chat_messages, build_tools, from_openai_tool_call, process_stream_bytes,
-    usage_from_response,
+    StreamOptions, build_chat_messages, build_tools, from_openai_tool_call, process_stream_bytes,
+    to_response_format, to_tool_choice, usage_from_response,
 };
 
 /// Boxed streaming type shared by the capability traits.
@@ -72,8 +72,14 @@ pub(crate) async fn chat(
         messages: build_chat_messages(&req.messages, &req.system),
         max_tokens: req.max_tokens,
         temperature: req.temperature,
+        top_p: req.top_p,
+        stop: req.stop.clone(),
+        seed: req.seed,
         stream: false,
+        stream_options: None,
         tools: build_tools(&req.tools),
+        tool_choice: req.tool_choice.as_ref().map(to_tool_choice),
+        response_format: req.response_format.as_ref().map(to_response_format),
     };
 
     let resp: ChatCompletionResponse = http_json(
@@ -127,8 +133,17 @@ pub(crate) async fn chat_stream(
         messages: build_chat_messages(&req.messages, &req.system),
         max_tokens: req.max_tokens,
         temperature: req.temperature,
+        top_p: req.top_p,
+        stop: req.stop.clone(),
+        seed: req.seed,
         stream: true,
+        // Terminal streamed usage rides the last chunk (gh#103).
+        stream_options: Some(StreamOptions {
+            include_usage: true,
+        }),
         tools: build_tools(&req.tools),
+        tool_choice: req.tool_choice.as_ref().map(to_tool_choice),
+        response_format: req.response_format.as_ref().map(to_response_format),
     };
 
     let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));

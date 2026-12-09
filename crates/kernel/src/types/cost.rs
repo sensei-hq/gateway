@@ -32,6 +32,17 @@ impl Cost {
     }
 
     pub fn from_usage(usage: &TokenUsage, input_per_1k: f64, output_per_1k: f64) -> Self {
+        Self::from_usage_with_fee(usage, input_per_1k, output_per_1k, 0.0)
+    }
+
+    /// `from_usage` plus the model's flat per-request fee (gh#107):
+    /// `total_cost = input_cost + output_cost + per_request_fee`.
+    pub fn from_usage_with_fee(
+        usage: &TokenUsage,
+        input_per_1k: f64,
+        output_per_1k: f64,
+        per_request_fee: f64,
+    ) -> Self {
         let input_cost = (usage.input_tokens as f64 / 1000.0) * input_per_1k;
         let output_cost = (usage.output_tokens as f64 / 1000.0) * output_per_1k;
         Self {
@@ -40,7 +51,7 @@ impl Cost {
             total_tokens: usage.total_tokens,
             input_cost,
             output_cost,
-            total_cost: input_cost + output_cost,
+            total_cost: input_cost + output_cost + per_request_fee,
             currency: "USD".to_string(),
         }
     }

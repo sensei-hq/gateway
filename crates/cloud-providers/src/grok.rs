@@ -60,7 +60,7 @@ pub struct GrokAdapter {
 impl GrokAdapter {
     pub fn new() -> Result<Self, GatewayError> {
         Ok(Self {
-            client: Client::new(),
+            client: crate::base::default_client()?,
         })
     }
 
@@ -297,6 +297,11 @@ mod tests {
             max_tokens: Some(64),
             temperature: Some(0.3),
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
 
         let response = adapter.chat(&config, &req).await.unwrap();
@@ -327,6 +332,11 @@ mod tests {
             max_tokens: Some(64),
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
 
         // The typed chat path resolves the API key before any network call, so a

@@ -276,6 +276,37 @@ impl MediaAttachment {
     }
 }
 
+/// Whether the model must call a tool this turn (gh#97).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    /// Let the model decide (the default when absent).
+    Auto,
+    /// Never call a tool this turn.
+    None,
+    /// Must call some tool this turn.
+    Required,
+    /// Must call this named tool this turn.
+    Specific(String),
+}
+
+/// Machine-readable output constraint for a chat turn (gh#97).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    /// The reply must validate against this JSON Schema document. `name`
+    /// labels the schema on providers that require it; `strict` asks for
+    /// strict validation where the provider supports it.
+    JsonSchema {
+        name: String,
+        schema: serde_json::Value,
+        #[serde(default)]
+        strict: bool,
+    },
+    /// The reply must be a JSON object (no schema).
+    JsonObject,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Payload {
@@ -292,6 +323,21 @@ pub enum Payload {
         /// provider would otherwise advertise tools.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tools: Vec<ToolDefinition>,
+        /// Constrain the reply to a JSON Schema / JSON object (gh#97).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_format: Option<ResponseFormat>,
+        /// Force / forbid / select tool calling this turn (gh#97).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_choice: Option<ToolChoice>,
+        /// Nucleus sampling (gh#97). `None` ⇒ provider default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        top_p: Option<f32>,
+        /// Stop sequences (gh#97). Empty ⇒ none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        stop: Vec<String>,
+        /// Deterministic seed (gh#97). `None` ⇒ provider default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seed: Option<u64>,
     },
     Embed {
         texts: Vec<String>,
@@ -458,6 +504,65 @@ pub struct RoutingPreferences {
     /// does not promote charlie.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<Vec<CandidateRef>>,
+    /// A **measured** try-order, supplied by the caller from evidence the gateway
+    /// does not hold: which model scores best on this kind of task.
+    ///
+    /// The gateway never invents one, never stores one and never fills a default
+    /// in: `None` is the whole of the previous behaviour, byte for byte. When it
+    /// is present it is applied by the SAME stable re-rank `order` uses, after
+    /// the strategy has ordered the admitted candidates — so it is a preference
+    /// over survivors, not an admission rule.
+    ///
+    /// # Why it is not just `order`
+    ///
+    /// `order` is an operator's authored sequence. A ranking is a *claim* with
+    /// provenance: the category it was measured for, the artifact revision, when
+    /// it was generated. Keeping them apart means the trace can say whether a
+    /// call's sequence was authored or measured, and means a caller cannot pass
+    /// two orderings and have one silently win — the pair is rejected (see
+    /// `Gateway`'s entry points).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranking: Option<Ranking>,
+}
+
+/// A caller-supplied, measured preference over the candidates that survive
+/// admission (see [`RoutingPreferences::ranking`]).
+///
+/// **It never filters and never resurrects.** `only`, `ignore` and the gates
+/// decide who is admitted; a ranking only permutes them. A candidate skipped for
+/// a closed breaker, a cooldown, a lockout, an exhausted budget or a context
+/// window stays skipped however highly it is ranked — otherwise a ranking would
+/// be a way to bypass every gate in the pipeline by simply naming a dead model.
+///
+/// **Unmatched refs are inert.** An artifact's roster drifts from a tenant's
+/// availability by design, so a ref naming a model this deployment does not have
+/// is recorded in the trace and otherwise ignored, never an error.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct Ranking {
+    /// What this order was measured for, e.g. `"planner.select"`. Free-form:
+    /// the gateway only records it.
+    pub category: String,
+    /// Best first. The same [`CandidateRef`] grammar and first-match-wins rule
+    /// as [`RoutingPreferences::order`].
+    pub preferred: Vec<CandidateRef>,
+    /// Where it came from. Recorded, never consulted for ordering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<RankingSource>,
+}
+
+/// Provenance for a [`Ranking`]: enough to re-derive where an order came from
+/// after the fact, and nothing the ordering itself reads.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct RankingSource {
+    /// The artifact or table the rows live in, e.g.
+    /// `"torii:catalog.model_rankings"`.
+    pub artifact: String,
+    /// The artifact's monotonic revision, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// Unix seconds the artifact was generated, when it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_at: Option<i64>,
 }
 
 /// Which deterministic ordering replaces the weighted default
@@ -598,6 +703,23 @@ pub struct InferenceRequest {
     /// default strategy; the wire format is byte-identical to before this slice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<RoutingPreferences>,
+    /// Caller-supplied correlation id (gh#106): used verbatim as the
+    /// `ExecutionTrace::request_id` when set, so a gateway call links back to
+    /// the orchestrator run / effect that made it. `None` ⇒ the engine
+    /// generates one per dispatch (tracing still logs it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    /// Per-request deadline (gh#96), in milliseconds. When `Some(d)`, the
+    /// engine bounds each candidate attempt on the non-streaming `execute`
+    /// path with `tokio::time::timeout(d)` — an attempt that overruns ends
+    /// as [`crate::types::error::GatewayError::Timeout`] and walks the fallback chain like any
+    /// other timeout. `None` ⇒ no per-request bound; the router's
+    /// `timeout_ms` (and the adapter client's default) still apply inside
+    /// the adapter. This is how one router serves mixed deadlines — e.g. a
+    /// slow local model on a long call alongside fast chains on the same
+    /// router. Streaming attempts are not bounded by this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Custom `Debug` that never prints credential secret values — `credentials`
@@ -616,6 +738,8 @@ impl std::fmt::Debug for InferenceRequest {
             .field("panel", &self.panel)
             .field("consensus", &self.consensus)
             .field("routing", &self.routing)
+            .field("correlation_id", &self.correlation_id)
+            .field("timeout_ms", &self.timeout_ms)
             .field("allow_fallback", &self.allow_fallback)
             .field(
                 "credentials",
@@ -672,10 +796,12 @@ pub struct InferenceResponse {
     /// caller ASKED for, this one is what the router actually did with it. `None`
     /// when no strategy ran — a direct router+model request orders nothing.
     ///
-    /// Carried on the response rather than only on an [`ExecutionTrace`]
-    /// because nothing in this workspace builds an `ExecutionTrace` in
-    /// production today; the response is the one artefact a caller reporting
-    /// "why did it pick the expensive one" actually has in hand.
+    /// Carried on the response AND on the [`ExecutionTrace`] the engine
+    /// persists beside the call row (System One §9.6), because the two are read
+    /// by different audiences: a store-less embedder has only the response in
+    /// hand, while a recorded trace is where the explanation is durable per call
+    /// — and, for a run, the only place its category and ranking revision can be
+    /// read back at all.
     ///
     /// **Not available on the streaming path.** `Gateway::execute_stream`
     /// selects with the full preferences — `only`/`ignore` filtering and every
@@ -759,6 +885,15 @@ impl StreamingToolCall {
 pub enum StreamEvent {
     Chunk {
         content: String,
+        /// Tool calls observed in this delta (gh#103). Empty for plain
+        /// text deltas; the streaming adapters fill these in as
+        /// `tool_calls` deltas arrive, with raw `arguments` fragments when
+        /// the provider streams them incrementally.
+        tool_calls: Vec<ToolCall>,
+        /// Provider finish reason for this delta when it carries one
+        /// (`"tool_calls"`, `"stop"`, `"length"`, …). `None` for deltas
+        /// that predate the field or carry no reason.
+        finish_reason: Option<String>,
     },
     ProviderSwitch {
         from_adapter: String,
@@ -808,6 +943,11 @@ mod tests {
                 max_tokens: None,
                 temperature: None,
                 tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: None,
             auth: None,
@@ -816,6 +956,8 @@ mod tests {
             allow_fallback: true,
             credentials: HashMap::new(),
             routing: None,
+            correlation_id: None,
+            timeout_ms: None,
         };
         req.credentials
             .insert("openai".to_string(), "sk-super-secret-value".to_string());
@@ -847,6 +989,11 @@ mod tests {
                 max_tokens: None,
                 temperature: None,
                 tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: None,
             auth: None,
@@ -858,6 +1005,8 @@ mod tests {
                 sort: Some(SortKey::Latency),
                 ..Default::default()
             }),
+            correlation_id: None,
+            timeout_ms: None,
         };
         let dbg = format!("{req:?}");
         for field in [
@@ -871,6 +1020,7 @@ mod tests {
             "panel",
             "consensus",
             "routing",
+            "correlation_id",
             "allow_fallback",
             "credentials",
         ] {
@@ -904,6 +1054,11 @@ mod tests {
                 max_tokens: Some(1024),
                 temperature: Some(0.7),
                 tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: Some(1.0),
             auth: None,
@@ -912,6 +1067,8 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
+            timeout_ms: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -949,6 +1106,8 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
+            timeout_ms: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1009,6 +1168,7 @@ mod tests {
         let decision = RoutingDecision {
             strategy: "grouped_weighted".to_string(),
             degraded: false,
+            ranking: None,
             order: vec![
                 RoutedCandidate {
                     endpoint: "anthropic:claude-haiku".to_string(),
@@ -1228,6 +1388,11 @@ mod tests {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
         let json = serde_json::to_value(&payload).unwrap();
         assert!(json.get("tools").is_none(), "empty tools should be omitted");
@@ -1245,6 +1410,11 @@ mod tests {
                 description: None,
                 input_schema: serde_json::json!({"type": "object"}),
             }],
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["tools"][0]["name"], "ping");
@@ -1270,6 +1440,8 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
+            timeout_ms: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1310,6 +1482,8 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
+            timeout_ms: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1430,6 +1604,8 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
+            timeout_ms: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1557,6 +1733,8 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
+            timeout_ms: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1781,9 +1959,11 @@ mod tests {
 
         let event = StreamEvent::Chunk {
             content: "hi".to_string(),
+            tool_calls: Vec::new(),
+            finish_reason: None,
         };
         match event {
-            StreamEvent::Chunk { content } => assert_eq!(content, "hi"),
+            StreamEvent::Chunk { content, .. } => assert_eq!(content, "hi"),
             _ => panic!("wrong variant"),
         }
 
@@ -1912,6 +2092,8 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
+            timeout_ms: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("\"auth\""));
@@ -1932,6 +2114,7 @@ mod tests {
                 router: Some("ollama".into()),
                 model: None,
             }]),
+            ranking: None,
         };
         let json = serde_json::to_string(&prefs).unwrap();
         assert_eq!(
@@ -1975,6 +2158,11 @@ mod tests {
                 max_tokens: None,
                 temperature: None,
                 tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: None,
             auth: None,
@@ -1983,6 +2171,8 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
+            timeout_ms: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("routing"), "absent ⇒ no key: {json}");

@@ -13,9 +13,72 @@ use crate::types::config::{
     ChainEntry, FallbackChainConfig, GatewayConfig, ModelConfig, RouterConfig,
 };
 use crate::types::cost::CostEstimate;
-use crate::types::request::RoutingPreferences;
-use crate::types::trace::{RoutedCandidate, RoutingDecision};
+use crate::types::request::{CandidateRef, RoutingPreferences};
+use crate::types::trace::{RankingApplied, RoutedCandidate, RoutingDecision};
 use std::time::Instant;
+
+/// Stable re-rank of the ADMITTED candidates by matched-ref index, shared by
+/// `RoutingPreferences::order` (authored) and `Ranking::preferred` (measured) so
+/// the two cannot drift into two subtly different orderings.
+///
+/// **First matching ref wins**: `[{model: charlie}, {router: north}]` reads
+/// "charlie, then the rest of north", so a candidate matching both takes the
+/// earlier rank. `rposition` would give charlie the LATER one, tying it with the
+/// rest of north and losing its lead. Candidates matching no ref keep their
+/// relative order after the ranked ones, as fallbacks.
+///
+/// The key is `(rank, position-in-the-strategy's-output)`, and the index is what
+/// makes it correct rather than correct-today: keyed on `rank` alone the answer
+/// holds only while the sort is stable, which is how `sort_by_key` →
+/// `sort_unstable_by_key` once silently scrambled an operator's sequence. With
+/// the index every key is distinct, so any correct sort produces the specified
+/// order.
+///
+/// Returns the INDICES of the refs some candidate answered, so a caller can
+/// report what it could not apply. Several candidates can answer one ref (a
+/// router-wide ref names them all), so this is a count of refs, not of
+/// candidates.
+fn reorder_by_refs(candidates: &mut Vec<SelectedModel>, refs: &[CandidateRef]) -> Vec<usize> {
+    let mut answered = vec![false; refs.len()];
+    let mut ranked: Vec<(usize, usize, SelectedModel)> = std::mem::take(candidates)
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let rank = refs
+                .iter()
+                .position(|r| {
+                    r.router.as_deref().is_none_or(|x| x == m.router)
+                        && r.model.as_deref().is_none_or(|x| x == m.model)
+                })
+                .unwrap_or(usize::MAX);
+            if rank != usize::MAX {
+                answered[rank] = true;
+            }
+            (rank, i, m)
+        })
+        .collect();
+    ranked.sort_by_key(|(rank, i, _)| (*rank, *i));
+    *candidates = ranked.into_iter().map(|(_, _, m)| m).collect();
+    answered
+        .iter()
+        .enumerate()
+        .filter_map(|(i, hit)| hit.then_some(i))
+        .collect()
+}
+
+/// A [`CandidateRef`] as a trace names it: `router:model`, `router:*`, `*:model`
+/// or `*` for the all-wildcard ref.
+///
+/// A trace field, not a grammar: it exists so an unmatched ref in a trace is
+/// readable, and it deliberately does not round-trip back into a `CandidateRef`.
+fn describe_ref(r: &CandidateRef) -> String {
+    match (r.router.as_deref(), r.model.as_deref()) {
+        (Some(router), Some(model)) => format!("{router}:{model}"),
+        (Some(router), None) => format!("{router}:*"),
+        (None, Some(model)) => format!("*:{model}"),
+        (None, None) => "*".to_string(),
+    }
+}
 
 /// Criteria used to resolve which model(s) to try.
 #[derive(Debug, Clone)]
@@ -36,6 +99,14 @@ pub struct SelectionCriteria {
     /// candidate — a caller that reaches selection without an estimate is not making a
     /// claim about size, and refusing it would be a filter on missing data.
     pub input_tokens_pessimistic: Option<u32>,
+    /// The request's output-token cap (`Payload::Chat::max_tokens`), when set.
+    /// `None` ⇒ price the model's own `max_output_tokens` ceiling (gh#107).
+    pub max_output_tokens: Option<u32>,
+    /// Request feature needs (gh#97/#103): the capability gate skips
+    /// candidates that cannot honor them.
+    pub needs_structured_output: bool,
+    pub needs_tool_calling: bool,
+    pub needs_vision: bool,
     /// Per-request routing preferences (SP-ROUTE-1). `None` ⇒ default routing.
     pub preferences: Option<RoutingPreferences>,
 }
@@ -300,16 +371,21 @@ impl<'a> ModelSelectionService<'a> {
     ) -> Option<CostEstimate> {
         let pricing = model_config.pricing.as_ref()?;
         let input_tokens = criteria.input_tokens.unwrap_or(0);
-        let max_output_tokens = model_config.max_output_tokens;
+        // Price the output the caller will actually buy: the request's
+        // `max_tokens` cap when set, else the model's ceiling (gh#107).
+        let max_output_tokens = criteria
+            .max_output_tokens
+            .unwrap_or(model_config.max_output_tokens);
 
         let input_cost = input_tokens as f64 * pricing.input_per_1k / 1000.0;
         let output_cost = max_output_tokens as f64 * pricing.output_per_1k / 1000.0;
-        let estimated = input_cost + output_cost;
+        let per_request = pricing.per_request.unwrap_or(0.0);
+        let estimated = input_cost + output_cost + per_request;
 
         Some(CostEstimate {
             estimated,
-            minimum: input_cost, // minimum: only input, no output
-            maximum: estimated,  // maximum: full output budget used
+            minimum: input_cost + per_request, // minimum: input + fee, no output
+            maximum: estimated,                // maximum: full output budget used
             currency: "USD".to_string(),
             model: model_config.id.clone(),
         })
@@ -331,6 +407,10 @@ impl<'a> ModelSelectionService<'a> {
             budget: criteria.budget,
             input_tokens: criteria.input_tokens,
             input_tokens_pessimistic: criteria.input_tokens_pessimistic,
+            max_output_tokens: criteria.max_output_tokens,
+            needs_structured_output: criteria.needs_structured_output,
+            needs_tool_calling: criteria.needs_tool_calling,
+            needs_vision: criteria.needs_vision,
             health: self.health,
             now: Instant::now(),
             config: self.config,
@@ -519,27 +599,41 @@ impl<'a> ModelSelectionService<'a> {
         // could change between two comparisons, and `sort_by` detects the
         // resulting intransitivity and panics inside model selection.
         if let Some(refs) = criteria.preferences.as_ref().and_then(|p| p.order.as_ref()) {
-            // FIRST match wins: `[{model: charlie}, {router: north}]` reads
-            // "charlie, then the rest of north", so a candidate matching both
-            // takes the earlier rank. `rposition` would give charlie the LATER
-            // one, tying it with the rest of north and losing its lead.
-            let rank_of = |m: &SelectedModel| {
-                refs.iter()
-                    .position(|r| {
-                        r.router.as_deref().is_none_or(|x| x == m.router)
-                            && r.model.as_deref().is_none_or(|x| x == m.model)
-                    })
-                    .unwrap_or(usize::MAX)
-            };
-            let mut ranked: Vec<(usize, usize, SelectedModel)> =
-                std::mem::take(&mut all_candidates)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, m)| (rank_of(&m), i, m))
-                    .collect();
-            ranked.sort_by_key(|(rank, i, _)| (*rank, *i));
-            all_candidates = ranked.into_iter().map(|(_, _, m)| m).collect();
+            reorder_by_refs(&mut all_candidates, refs);
         }
+
+        // A MEASURED order, layered the same way and for the same reason: the
+        // caller (torii) holds evidence the gateway does not — which model scores
+        // best on this kind of task — and sends it as refs. It runs AFTER `order`
+        // and after the strategy, so it permutes survivors and nothing else; a
+        // candidate an admission gate skipped is not in `all_candidates` to be
+        // promoted, which is what makes "a ranking cannot bypass a gate" true by
+        // construction rather than by a check that could be forgotten.
+        //
+        // The empty case is inert on purpose: no refs means every candidate ranks
+        // last in its current order, i.e. unchanged. A caller that has no ranking
+        // should send `None`; an empty one is tolerated because a resolved,
+        // filtered-to-nothing ranking is a real intermediate state.
+        let ranking = criteria
+            .preferences
+            .as_ref()
+            .and_then(|p| p.ranking.as_ref())
+            .filter(|r| !r.preferred.is_empty())
+            .map(|r| {
+                let answered = reorder_by_refs(&mut all_candidates, &r.preferred);
+                RankingApplied {
+                    category: r.category.clone(),
+                    source: r.source.clone(),
+                    matched: answered.len(),
+                    unmatched: r
+                        .preferred
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !answered.contains(i))
+                        .map(|(_, c)| describe_ref(c))
+                        .collect(),
+                }
+            });
 
         // AC10 — record WHY the candidates came out in this order.
         //
@@ -559,6 +653,7 @@ impl<'a> ModelSelectionService<'a> {
         let decision = RoutingDecision {
             strategy: strategy.name().to_string(),
             degraded: report.degraded,
+            ranking,
             order: all_candidates
                 .iter()
                 .map(|m| {
@@ -746,6 +841,9 @@ mod tests {
                 max_output_tokens: 8192,
                 pricing: None,
                 catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
             },
         );
         models.insert(
@@ -760,6 +858,9 @@ mod tests {
                 max_output_tokens: 0,
                 pricing: None,
                 catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
             },
         );
         models.insert(
@@ -776,8 +877,12 @@ mod tests {
                     input_per_1k: 0.0008,
                     output_per_1k: 0.004,
                     per_request: None,
+                    cached_input_per_1k: None,
                 }),
                 catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
             },
         );
 
@@ -849,6 +954,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -874,6 +983,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -901,6 +1014,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -928,6 +1045,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -970,6 +1091,10 @@ mod tests {
                 budget: None,
                 input_tokens: None,
                 input_tokens_pessimistic: None,
+                max_output_tokens: None,
+                needs_structured_output: false,
+                needs_tool_calling: false,
+                needs_vision: false,
                 preferences: None,
             });
             assert_eq!(result.chain.as_ref().unwrap().id, "aaa_chain");
@@ -993,6 +1118,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -1023,6 +1152,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -1059,6 +1192,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -1090,18 +1227,21 @@ mod tests {
             budget: Some(0.001),
             input_tokens: Some(1000),
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
-        // gemma3:27b has no pricing -> passes budget (free)
+        // gemma3:27b has no pricing -> unpriced is unknown, not free: with
+        // a budget it skips (gh#107) rather than passing as $0.
         // claude-haiku has pricing -> estimate = 0.0008 + 0.004*8192/1000 = 0.0008 + 32.768 ≈ 33.5488
         // which is way over budget 0.001
-        assert!(
-            result
-                .all_candidates
-                .iter()
-                .any(|c| c.model == "gemma3:27b")
-        );
+        assert!(result.all_candidates.is_empty());
+        assert!(result.skipped.iter().any(
+            |s| s.model == "gemma3:27b" && matches!(s.reason, SkipReason::UnpricedModel { .. })
+        ));
         assert!(result.skipped.iter().any(
             |s| s.model == "claude-haiku" && matches!(s.reason, SkipReason::OverBudget { .. })
         ));
@@ -1123,6 +1263,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -1147,6 +1291,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -1170,6 +1318,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -1194,6 +1346,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -1222,6 +1378,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -1258,6 +1418,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -1286,6 +1450,10 @@ mod tests {
             budget: Some(0.0001),
             input_tokens: Some(1000),
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -1314,6 +1482,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -1343,6 +1515,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -1390,6 +1566,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -1442,6 +1622,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
 
@@ -1472,6 +1656,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
         // Current behavior: direct validates the router first.
@@ -1496,6 +1684,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         });
         // Direct does NOT provider-fallback today → empty router → "router not found".
@@ -1552,6 +1744,9 @@ mod tests {
                     // the only gate that can separate these two is the window one.
                     pricing: None,
                     catalog: None,
+                    supports_structured_output: true,
+                    supports_tool_calling: true,
+                    supports_vision: true,
                 },
             );
         }
@@ -1605,6 +1800,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: est,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         }
     }
@@ -1760,6 +1959,7 @@ mod tests {
                 input_per_1k: 1.0,
                 output_per_1k: 1.0,
                 per_request: None,
+                cached_input_per_1k: None,
             });
         }
         let cb = test_cb();
@@ -1852,6 +2052,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: Some(crate::types::request::RoutingPreferences {
                 ignore: Some(crate::types::request::CandidateSet {
                     routers: vec!["ollama".to_string()],
@@ -1907,6 +2111,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: Some(crate::types::request::RoutingPreferences {
                 only: Some(crate::types::request::CandidateSet {
                     routers: vec!["nonexistent".to_string()],
@@ -2003,6 +2211,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         };
 
@@ -2052,10 +2264,10 @@ mod tests {
     ///
     /// A TIED group is the only shape that can observe the swap. This one is
     /// deterministic rather than RNG-dependent: `gemma3:27b` has no pricing, so
-    /// its `cost_estimate` is `None` and it is classified free, which leads its
-    /// group ahead of any priced candidate on every possible draw. The chain
-    /// lists the PRICED model first, so a stable `PriorityStrategy` — equal
-    /// keys, input order preserved — would leave `claude-haiku` in front.
+    /// its `cost_estimate` is `None` and it is classified unknown, which goes
+    /// last in its group (gh#107) on every possible draw. The chain lists the
+    /// UNPRICED model first, so a stable `PriorityStrategy` — equal keys,
+    /// input order preserved — would leave `gemma3:27b` in front.
     #[test]
     fn the_registered_default_weights_a_tied_group() {
         let mut config = test_config();
@@ -2065,16 +2277,17 @@ mod tests {
                 id: "tied_chain".to_string(),
                 capability: Capability::TextChat,
                 models: vec![
-                    // Priced, and listed FIRST: PriorityStrategy would keep it here.
+                    // Unpriced, and listed FIRST: PriorityStrategy would keep it here.
                     ChainEntry {
-                        model: "claude-haiku".to_string(),
+                        model: "gemma3:27b".to_string(),
                         router: None,
                         api_model_id: None,
                         priority: 1,
                     },
-                    // `pricing: None` ⇒ free ⇒ leads its tie group, every draw.
+                    // Priced ⇒ goes last in its tie group (gh#107 never
+                    // leads for unknown), i.e. ahead of the unpriced one.
                     ChainEntry {
-                        model: "gemma3:27b".to_string(),
+                        model: "claude-haiku".to_string(),
                         router: None,
                         api_model_id: None,
                         priority: 1,
@@ -2095,6 +2308,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         };
 
@@ -2109,8 +2326,8 @@ mod tests {
 
         assert_eq!(
             got,
-            vec!["gemma3:27b".to_string(), "claude-haiku".to_string()],
-            "the free candidate leads its tie group — PriorityStrategy would \
+            vec!["claude-haiku".to_string(), "gemma3:27b".to_string()],
+            "the unpriced candidate goes last in its tie group — PriorityStrategy would \
              keep the chain's declared order, so this fails if `new()` registers it"
         );
     }
@@ -2194,6 +2411,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: None,
         };
         let _ = svc.select_all(&criteria);
@@ -2318,8 +2539,12 @@ mod tests {
                         input_per_1k: 0.0,
                         output_per_1k: price,
                         per_request: None,
+                        cached_input_per_1k: None,
                     }),
                     catalog: None,
+                    supports_structured_output: true,
+                    supports_tool_calling: true,
+                    supports_vision: true,
                 },
             );
             entries.push(ChainEntry {
@@ -2388,6 +2613,10 @@ mod tests {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: prefs,
         }
     }
@@ -2753,6 +2982,9 @@ mod tests {
                     max_output_tokens: 1_000,
                     pricing: None,
                     catalog: None,
+                    supports_structured_output: true,
+                    supports_tool_calling: true,
+                    supports_vision: true,
                 },
             );
             entries.push(ChainEntry {
@@ -2798,6 +3030,10 @@ mod tests {
                 budget: None,
                 input_tokens: None,
                 input_tokens_pessimistic: None,
+                max_output_tokens: None,
+                needs_structured_output: false,
+                needs_tool_calling: false,
+                needs_vision: false,
                 preferences: Some(RoutingPreferences {
                     order: Some(vec![router_ref("named")]),
                     ..Default::default()
@@ -3043,6 +3279,10 @@ mod tests {
                 budget: None,
                 input_tokens: None,
                 input_tokens_pessimistic: None,
+                max_output_tokens: None,
+                needs_structured_output: false,
+                needs_tool_calling: false,
+                needs_vision: false,
                 preferences: None,
             })
         };

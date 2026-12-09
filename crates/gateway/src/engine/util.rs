@@ -4,7 +4,31 @@ use crate::store::UsageTotals;
 use crate::types::config::{MeterUnit, Window};
 use crate::types::decision::{DecisionContent, DecisionQuestion, DecisionQuestions};
 use crate::types::error::GatewayError;
-use crate::types::request::{MediaAttachment, Payload};
+use crate::types::request::{MediaAttachment, Payload, RoutingPreferences};
+
+/// Refuse a request that carries TWO orderings.
+///
+/// `order` is the operator's authored sequence and `ranking` is a caller's
+/// measured one; a call carrying both is a caller bug, not a tie to break. Any
+/// silent rule (order wins, ranking wins, interleave) invents an ordering the
+/// caller did not ask for, and the one thing a caller can then no longer do is
+/// tell which of its own instructions ran.
+///
+/// Checked at BOTH entry points (`execute`, `execute_stream`) rather than in
+/// selection, which cannot return an error: rejecting the pair on one path only
+/// would be the same defect as a preference reaching one entry point and not the
+/// other.
+pub(super) fn validate_routing(routing: Option<&RoutingPreferences>) -> Result<(), GatewayError> {
+    let both = routing.is_some_and(|p| p.order.is_some() && p.ranking.is_some());
+    if both {
+        return Err(GatewayError::InvalidRequest {
+            message: "routing carries both `order` (authored) and `ranking` \
+                      (measured); send exactly one ordering"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
 
 /// Map a [`GatewayError`] to a short, stable `code` string for a
 /// [`StreamEvent::Error`]. `ProviderError` reports its HTTP status when
@@ -70,15 +94,33 @@ pub(super) fn call_estimate(unit: MeterUnit, input_tokens: u32) -> u64 {
 
 /// Estimate input token count from the request payload.
 ///
-/// Rough heuristic: 1 token ~ 4 characters.
+/// Rough heuristic: 1 token ~ 4 characters. Tool schemas and attachments
+/// are counted too (gh#107): tool definitions ride every request, and image
+/// bytes are billed as vision tokens — ignoring either under-prices a
+/// tool-heavy or image request against the budget.
 pub(super) fn estimate_input_tokens(payload: &Payload) -> u32 {
     match payload {
         Payload::Chat {
-            messages, system, ..
+            messages,
+            system,
+            tools,
+            ..
         } => {
             let msg_chars: usize = messages.iter().map(|m| m.as_text().len()).sum();
             let sys_chars: usize = system.as_ref().map(|s| s.len()).unwrap_or(0);
-            ((msg_chars + sys_chars) / 4) as u32
+            let tool_chars: usize = tools
+                .iter()
+                .map(|t| {
+                    t.name.len()
+                        + t.description.as_ref().map(|d| d.len()).unwrap_or(0)
+                        + t.input_schema.to_string().len()
+                })
+                .sum();
+            let attachment_tokens: usize = messages
+                .iter()
+                .map(|m| m.attachments.len() * MAX_TOKENS_PER_ATTACHMENT as usize)
+                .sum();
+            ((msg_chars + sys_chars + tool_chars) / 4) as u32 + attachment_tokens as u32
         }
         Payload::Embed { texts } => {
             let total_chars: usize = texts.iter().map(|t| t.len()).sum();
@@ -560,6 +602,11 @@ mod tests {
             max_tokens: None,
             temperature: None,
             tools,
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         }
     }
 
@@ -573,6 +620,11 @@ mod tests {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         }
     }
 
@@ -835,6 +887,9 @@ mod tests {
             max_output_tokens: 4096,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         }
     }
 
@@ -872,6 +927,10 @@ mod tests {
                 // read the wrong one would admit everything and redden these tests.
                 input_tokens: None,
                 input_tokens_pessimistic: Some(estimate_input_tokens_pessimistic(payload)),
+                max_output_tokens: None,
+                needs_structured_output: false,
+                needs_tool_calling: false,
+                needs_vision: false,
                 health: &health,
                 now: std::time::Instant::now(),
                 config: &cfg,
@@ -917,6 +976,11 @@ mod tests {
             max_tokens: None,
             temperature: None,
             tools,
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
         let prose_bytes = "write the file".len() + "you are a helpful assistant".len();
         assert!(
@@ -1138,16 +1202,16 @@ mod tests {
             estimate_input_tokens_pessimistic(&no_tools)
         );
 
-        // And the cost estimator is genuinely blind to them: this is the asymmetry that
-        // makes a second function necessary rather than a nicety. If this ever stops
-        // holding, `estimate_input_tokens` grew a tools term and §4's argument for two
-        // estimates needs re-reading, not this assertion deleting.
-        assert_eq!(
-            estimate_input_tokens(&with_tools),
-            estimate_input_tokens(&no_tools),
-            "the COST estimate must still ignore tool schemas — widening it silently \
-             makes every BudgetGate decision more conservative, which is a different \
-             slice's call"
+        // Since gh#107 the COST estimator counts tool schemas too. The
+        // asymmetry that still makes two functions necessary is the rest:
+        // pessimistic divides by 3 and counts tool_calls history.
+        assert!(
+            estimate_input_tokens_pessimistic(&with_tools) >= estimate_input_tokens(&with_tools),
+            "pessimistic must still never undercut cost with tools present"
+        );
+        assert!(
+            estimate_input_tokens(&with_tools) > estimate_input_tokens(&no_tools),
+            "cost now counts tool schemas too (gh#107)"
         );
     }
 
@@ -1284,6 +1348,11 @@ mod tests {
             max_tokens: None,
             temperature: None,
             tools: vec![tool],
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
         assert_eq!(
             estimate_input_tokens_pessimistic(&payload),
@@ -1321,6 +1390,11 @@ mod tests {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
         assert_eq!(
             estimate_input_tokens_pessimistic(&payload),
@@ -1338,6 +1412,11 @@ mod tests {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
         assert_eq!(
             estimate_input_tokens_pessimistic(&both),

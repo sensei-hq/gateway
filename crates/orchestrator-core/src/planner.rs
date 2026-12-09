@@ -44,6 +44,13 @@ pub const RESERVED_SELECT_ID: &str = "__select__";
 /// crate (see [`TokenUsage`](crate::budget::TokenUsage), mirrored locally for the same
 /// reason), so the port speaks text in and text out. The implementor owns building the
 /// request, gating, charging and journaling.
+///
+/// **Two shapes, one accounting rule.** [`complete`](Self::complete) is a text
+/// completion; [`choose`](Self::choose) is a System One **decision** — typed questions
+/// answered with probabilities instead of prose (gh#72). Both route through the same
+/// implementor chokepoint, so a decision call is gated, charged, journaled and replayed
+/// exactly like a completion. A selector picks whichever shape its chain serves; neither
+/// is privileged here.
 #[async_trait]
 pub trait ModelDispatch: Send + Sync {
     /// Run one metered text completion and return the model's text.
@@ -57,6 +64,134 @@ pub trait ModelDispatch: Send + Sync {
         user: &str,
         chain: Option<&str>,
     ) -> Result<String, OrchestratorError>;
+
+    /// Run one metered System One **choice** decision: pick one of
+    /// [`ChoiceQuestion::options`] for a shared `state`.
+    ///
+    /// The same contract as [`complete`](Self::complete) — `Err` is terminal, a budget
+    /// refusal arrives already journaled, and the implementor owns building, gating,
+    /// charging and journaling. Unlike `complete` the answer is not text: it is the
+    /// chosen option's key plus a confidence, so a caller gets a value it can match on
+    /// instead of prose to parse. It must still check that the key is one it offered —
+    /// a provider can invent one, and redaction can change one.
+    ///
+    /// **Only the `choice` question shape is exposed, and only because a consumer
+    /// exists.** System One also serves `noul` (a probability) and `score` (an ordered
+    /// level); neither has a consumer in this crate yet, and a port that speaks shapes
+    /// nobody asks for is a surface with no test behind it. The implementor maps this
+    /// onto the full typed question set; extending the port is additive when a consumer
+    /// needs another shape.
+    /// `order` is the caller's **measured** preference over the models this call may run
+    /// on — which model answers this kind of question best (see [`ChoiceOrder`]). An
+    /// implementor must APPLY it or fail: answering without it would silently discard the
+    /// caller's evidence, which is a routing decision the caller did not make. `None` is
+    /// the whole of the previous behaviour, byte for byte.
+    async fn choose(
+        &self,
+        question: &ChoiceQuestion,
+        chain: Option<&str>,
+        order: Option<&ChoiceOrder>,
+    ) -> Result<ChoiceAnswer, OrchestratorError>;
+}
+
+/// One option a [`ChoiceQuestion`] offers: a stable key the caller can match on, and an
+/// optional human-readable description the model sees beside it.
+///
+/// The key IS the answer contract — it is what comes back in [`ChoiceAnswer::choice`] —
+/// so callers should not have to reinterpret a description, and the implementor must
+/// pass both through unaltered (the description only helps the model choose).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChoiceOption {
+    pub key: String,
+    pub description: Option<String>,
+}
+
+/// A System One `choice` decision: one shared `state`, one instruction, and the menu of
+/// options to choose from.
+///
+/// `state` is deliberately a `serde_json::Value` rather than a string so a caller can
+/// pass structured evidence (a goal, a finding, a diff) without flattening it first;
+/// the implementor is responsible for handing it to the provider in a form the provider
+/// accepts.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ChoiceQuestion {
+    pub state: serde_json::Value,
+    pub instructions: String,
+    pub options: Vec<ChoiceOption>,
+}
+
+/// The answer to a [`ChoiceQuestion`]: the winning option's key and the probability mass
+/// concentrated on it.
+///
+/// `confidence` is **concentration, not correctness** — it is uncalibrated, a confident
+/// answer can be wrong, and nothing should treat it as accuracy or gate on it as if it
+/// were (the gateway's `DecisionAnswer::Choice` carries the same warning).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ChoiceAnswer {
+    pub choice: String,
+    pub confidence: f64,
+}
+
+/// What a [`ChoiceOrder`] IS: a measured claim, or a rule somebody chose.
+///
+/// The gateway keeps the two apart on the wire — `routing.ranking` is a claim with
+/// provenance, `routing.order` is an authored sequence, and a call sending both is refused
+/// — so an implementor must say which one it holds rather than dressing a tie-break up as
+/// evidence. A `Policy` order is what a tie gets: nothing measured an order, so nothing in
+/// the trace should say one was measured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ChoiceOrderKind {
+    /// From measurement, with the artifact/revision that produced it.
+    #[default]
+    Measured,
+    /// From a deterministic rule (e.g. local models first), with no measurement behind it.
+    Policy,
+}
+
+/// One position in a [`ChoiceOrder`]: a model reference.
+///
+/// A ref matches a candidate iff every PRESENT field equals the candidate's; an absent
+/// field is a wildcard, so `ChoiceRef { model: Some("x".into()), .. }` means "x, on
+/// whichever router serves it". This mirrors the gateway's own candidate-ref grammar
+/// for the same reason [`TokenUsage`](crate::budget::TokenUsage) is mirrored here: this
+/// crate depends on no gateway type, so the port speaks the shape and the implementor
+/// translates it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChoiceRef {
+    pub router: Option<String>,
+    pub model: Option<String>,
+}
+
+/// A caller-supplied, **measured** preference over the models a decision may run on:
+/// which one answers this kind of question best, best first.
+///
+/// **It orders survivors; it never admits or resurrects.** Whatever the implementor's
+/// gates skipped — a closed breaker, a cooldown, an exhausted budget, a window too small
+/// — stays skipped however highly it is ranked. A ref naming a model the deployment does
+/// not serve is inert: a measurement's roster drifts from a tenant's availability by
+/// design, and refusing the call over the difference would make the ranking unusable
+/// wherever it is most useful.
+///
+/// It carries provenance because an order without one cannot be explained after the
+/// fact: a run's trace should be able to say which category's measurement, from which
+/// artifact revision, produced this sequence. Nothing in the ordering reads those fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChoiceOrder {
+    /// Evidence or policy (see [`ChoiceOrderKind`]). Defaults to `Measured`.
+    #[serde(default)]
+    pub kind: ChoiceOrderKind,
+    /// What this order was measured for, e.g. `"planner.select"`. Free-form here — the
+    /// implementor records it and never matches on it.
+    pub category: String,
+    /// Best first.
+    pub preferred: Vec<ChoiceRef>,
+    /// The artifact the rows came from, e.g. `"catalog.model_rankings"`. `None` means the
+    /// caller does not know, and that is reported as unknown rather than invented.
+    pub artifact: Option<String>,
+    /// The artifact's monotonic revision, when it has one.
+    pub revision: Option<u64>,
+    /// Unix seconds the artifact was generated, when it says.
+    pub generated_at: Option<i64>,
 }
 
 /// Picks WHICH planner agent runs for a goal, from the candidate library (agents
@@ -133,6 +268,14 @@ mod selector_tests {
             _chain: Option<&str>,
         ) -> Result<String, OrchestratorError> {
             panic!("RulePlannerSelector is pure — it must never dispatch a model call")
+        }
+        async fn choose(
+            &self,
+            _question: &ChoiceQuestion,
+            _chain: Option<&str>,
+            _order: Option<&ChoiceOrder>,
+        ) -> Result<ChoiceAnswer, OrchestratorError> {
+            panic!("RulePlannerSelector is pure — it must never dispatch a decision call")
         }
     }
 

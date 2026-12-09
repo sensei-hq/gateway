@@ -183,6 +183,9 @@ mod tests {
             max_output_tokens: 8192,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         }
     }
 
@@ -225,6 +228,10 @@ mod tests {
             // Not a window test — `None` admits, so this fixture is unaffected by
             // `ContextWindowGate`.
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             health: &endpoint_health,
             now,
             config: &gateway_config,

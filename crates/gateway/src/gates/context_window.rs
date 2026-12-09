@@ -144,6 +144,9 @@ mod tests {
             max_output_tokens: 4096,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         }
     }
 
@@ -182,6 +185,10 @@ mod tests {
             budget: None,
             input_tokens,
             input_tokens_pessimistic,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             health,
             now: Instant::now(),
             config: cfg,
@@ -249,6 +256,11 @@ mod tests {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
         let prose = "x".repeat(300); // 100 tokens of text
         let text_only = chat(vec![Message::text(MessageRole::User, &prose)]);

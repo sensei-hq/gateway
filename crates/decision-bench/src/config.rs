@@ -85,6 +85,9 @@ impl BenchConfig {
             max_output_tokens: 1,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         };
         let chain = FallbackChainConfig {
             id: chain_id(m),

@@ -88,7 +88,7 @@ pub struct LumaAdapter {
 impl LumaAdapter {
     pub fn new() -> Result<Self, GatewayError> {
         Ok(Self {
-            client: Client::new(),
+            client: crate::base::default_client()?,
         })
     }
 

@@ -39,6 +39,9 @@ fn model(id: &str, provider: &str, window: u32) -> ModelConfig {
         max_output_tokens: 1,
         pricing: None,
         catalog: None,
+        supports_structured_output: true,
+        supports_tool_calling: true,
+        supports_vision: true,
     }
 }
 
@@ -133,6 +136,8 @@ async fn truncated_laya_falls_back(fallback_triggers: Vec<FallbackTrigger>) {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     };
 
     let resp = gw.execute(&req).await.expect("falls back to llamacpp");

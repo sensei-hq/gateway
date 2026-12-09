@@ -310,6 +310,11 @@ mod tests {
             max_tokens: Some(64),
             temperature: Some(0.3),
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
 
         let response = adapter.chat(&config, &req).await.unwrap();

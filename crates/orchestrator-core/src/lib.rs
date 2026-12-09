@@ -44,6 +44,7 @@ pub use plan::{
     NodeNeeds, NodePlan, PlanError, PlannedGraph, RESERVED_PLAN_ID, feasible, parse_plan,
 };
 pub use planner::{
+    ChoiceAnswer, ChoiceOption, ChoiceOrder, ChoiceOrderKind, ChoiceQuestion, ChoiceRef,
     ModelDispatch, PLANNER_AREA, Planner, PlannerSelector, RESERVED_SELECT_ID, RulePlannerSelector,
 };
 pub use reconcile::{ReconcileOutcome, ReconcileProvider, idempotency_key};
@@ -51,7 +52,7 @@ pub use redact::{PatternRedactor, Redactor};
 pub use registry::{
     Activation, AgentBacking, AgentDefinition, AgentRef, ChainBinding, ConfigSource, ConfigStore,
     NetworkPolicy, Permissions, Registry, RegistryConfig, RegistryHandle, ResourceCaps, SkillDef,
-    ToolSpec,
+    ToolSpec, validate_args_against_schema,
 };
 pub use scheduler::{
     RunLock, RunStatus, ScheduledRun, SchedulerStore, UncontendedRunLock, WakeAttempt,

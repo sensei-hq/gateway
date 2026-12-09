@@ -107,7 +107,9 @@ pub enum GatewayError {
     ModelUnavailable { adapter: String, model: String },
 
     /// The adapter exists for this capability but cannot perform the
-    /// requested sub-operation (e.g. a chat adapter that has no streaming).
+    /// requested sub-operation (e.g. a chat adapter that has no streaming,
+    /// or structured output). Falls back like `InputRejected` (gh#103):
+    /// the next candidate may support what this one does not.
     #[error("adapter '{adapter}' does not support {what}")]
     Unsupported { adapter: String, what: String },
 
@@ -237,10 +239,35 @@ pub enum GatewayError {
     InvalidConfig(String),
 
     #[error("network error: {0}")]
-    Network(#[from] reqwest::Error),
+    Network(reqwest::Error),
 
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
+}
+
+/// `reqwest::Error` → [`GatewayError`]. A timeout (`is_timeout()`) maps to
+/// [`GatewayError::Timeout`] so `should_trigger_fallback` can fall over to the
+/// next candidate (gh#99); every other transport fault stays
+/// [`GatewayError::Network`], which never triggers fallback.
+///
+/// Best-effort adapter/model: the transport error carries neither, so the
+/// adapter is `"http"` and the model `"(unknown)"`. Callers that know both
+/// should use `cloud_providers::base::map_reqwest_error` for a precise
+/// variant instead — this `From` is the safety net for direct `?` sites.
+/// `duration_ms` is `0` (unknown) for the same reason: reqwest does not
+/// expose the elapsed time on the error.
+impl From<reqwest::Error> for GatewayError {
+    fn from(e: reqwest::Error) -> Self {
+        if e.is_timeout() {
+            GatewayError::Timeout {
+                adapter: "http".into(),
+                model: "(unknown)".into(),
+                duration_ms: 0,
+            }
+        } else {
+            GatewayError::Network(e)
+        }
+    }
 }
 
 impl GatewayError {
@@ -271,6 +298,14 @@ impl GatewayError {
         if matches!(self, GatewayError::InputRejected { .. }) {
             return true;
         }
+        // gh#103: an adapter that cannot serve the requested capability
+        // (streaming, structured output, vision/tools) falls back like an
+        // input rejection — the next candidate may support what this one
+        // does not. Never match this on a bare `Unsupported` string elsewhere:
+        // it now means "this candidate can't, try the next".
+        if matches!(self, GatewayError::Unsupported { .. }) {
+            return true;
+        }
 
         if triggers.is_empty() {
             return false;
@@ -288,9 +323,11 @@ impl GatewayError {
             GatewayError::BudgetExceeded { .. } => {
                 triggers.contains(&FallbackTrigger::BudgetExceeded)
             }
-            // Auth, Unsupported, AllAttemptsFailed, Quota (a per-subject hard
-            // stop, not a provider fault), and ModelNotReady (a still-provisioning
-            // model, not a provider fault) never trigger fallback.
+            // Auth, Unsupported (handled by the early return above; kept
+            // here for exhaustiveness), AllAttemptsFailed, Quota (a
+            // per-subject hard stop, not a provider fault), and
+            // ModelNotReady (a still-provisioning model, not a provider
+            // fault) never trigger fallback.
             GatewayError::Authentication { .. }
             | GatewayError::Unsupported { .. }
             | GatewayError::AllAttemptsFailed { .. }
@@ -709,19 +746,15 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_error_never_triggers_fallback_and_is_not_retryable() {
-        let all_triggers = vec![
-            FallbackTrigger::RateLimit,
-            FallbackTrigger::Timeout,
-            FallbackTrigger::ProviderError,
-            FallbackTrigger::ModelUnavailable,
-            FallbackTrigger::BudgetExceeded,
-        ];
+    fn unsupported_error_triggers_fallback_and_is_not_retryable() {
+        // gh#103: Unsupported means "this candidate can't, try the next"
+        // (streaming, structured output, vision/tools) — it falls back even
+        // with no triggers configured, like InputRejected.
         let e = GatewayError::Unsupported {
             adapter: "a".into(),
             what: "streaming".into(),
         };
-        assert!(!e.should_trigger_fallback(&all_triggers));
+        assert!(e.should_trigger_fallback(&[]));
         assert!(!e.is_retryable());
     }
 

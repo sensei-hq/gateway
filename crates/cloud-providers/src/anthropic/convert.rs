@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use kernel::types::cost::TokenUsage;
 use kernel::types::request::{
-    MediaAttachment, MediaSource, MessageContent, StreamingToolCall, ToolCall, ToolDefinition,
+    MediaAttachment, MediaSource, MessageContent, StreamingToolCall, ToolCall, ToolChoice,
+    ToolDefinition,
 };
 
 // ---------------------------------------------------------------------------
@@ -31,12 +32,31 @@ pub(super) struct AnthropicRequest {
     pub(super) system: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) stop_sequences: Vec<String>,
     pub(super) stream: bool,
     /// Tool definitions the model may call. Anthropic uses the same
     /// JSON Schema shape as OpenAI but at the top level — no
     /// `{type: "function"}` envelope.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) tools: Vec<AnthropicTool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) tool_choice: Option<serde_json::Value>,
+}
+
+/// Gateway `ToolChoice` → Anthropic `tool_choice` wire value (gh#97):
+/// `auto` / `none` / `any` / `{type: "tool", name}`.
+pub(super) fn to_anthropic_tool_choice(c: &ToolChoice) -> serde_json::Value {
+    match c {
+        ToolChoice::Auto => serde_json::json!({"type": "auto"}),
+        ToolChoice::None => serde_json::json!({"type": "none"}),
+        ToolChoice::Required => serde_json::json!({"type": "any"}),
+        ToolChoice::Specific(name) => {
+            serde_json::json!({"type": "tool", "name": name})
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -544,6 +564,11 @@ mod tests {
                 description: None,
                 input_schema: serde_json::json!({"type": "object"}),
             }],
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
 
         let model = req
@@ -556,8 +581,11 @@ mod tests {
             max_tokens: req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             system: extract_system(&req.messages, &req.system),
             temperature: req.temperature,
+            top_p: req.top_p,
+            stop_sequences: req.stop.clone(),
             stream: false,
             tools: build_tools(&req.tools),
+            tool_choice: req.tool_choice.as_ref().map(to_anthropic_tool_choice),
         };
 
         let json = serde_json::to_value(&body).unwrap();
@@ -582,8 +610,11 @@ mod tests {
             max_tokens: 1024,
             system: None,
             temperature: Some(0.7),
+            top_p: None,
+            stop_sequences: Vec::new(),
             stream: false,
             tools: Vec::new(),
+            tool_choice: None,
         };
 
         let json = serde_json::to_value(&body).unwrap();
@@ -618,8 +649,11 @@ mod tests {
             max_tokens: 512,
             system: extracted,
             temperature: None,
+            top_p: None,
+            stop_sequences: Vec::new(),
             stream: false,
             tools: Vec::new(),
+            tool_choice: None,
         };
 
         let json = serde_json::to_value(&body).unwrap();

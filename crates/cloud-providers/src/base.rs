@@ -5,17 +5,67 @@ use reqwest::Client;
 use kernel::types::config::RouterConfig;
 use kernel::types::error::GatewayError;
 
-/// Build a reqwest Client for a router config with optional timeout.
-pub fn build_client(config: &RouterConfig) -> Result<Client, GatewayError> {
-    let mut builder = Client::builder();
-    if let Some(timeout_ms) = config.timeout_ms {
-        builder = builder.timeout(std::time::Duration::from_millis(timeout_ms));
+/// Default per-request timeout when a router has no explicit `timeout_ms`
+/// (gh#99). A bare `reqwest::Client` has NO timeout, so a wedged endpoint
+/// (accepted but never answered) hangs the caller forever. 120s matches
+/// Ollama's long-standing default and gives slow local models room to answer.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+
+/// Effective timeout for `config`: the operator's `timeout_ms` when set,
+/// otherwise [`DEFAULT_TIMEOUT_SECS`]. Exposed so the default is testable
+/// without waiting out a real timeout.
+pub fn resolve_timeout(config: &RouterConfig) -> std::time::Duration {
+    match config.timeout_ms {
+        Some(timeout_ms) => std::time::Duration::from_millis(timeout_ms),
+        None => std::time::Duration::from_secs(DEFAULT_TIMEOUT_SECS),
     }
-    builder.build().map_err(|e| GatewayError::ProviderError {
-        adapter: "http".into(),
-        message: e.to_string(),
-        status: None,
-    })
+}
+
+/// Build a reqwest Client for a router config. Always sets a timeout —
+/// the configured `timeout_ms` or the [`DEFAULT_TIMEOUT_SECS`] default
+/// (gh#99) — so no adapter path ever runs unbounded.
+pub fn build_client(config: &RouterConfig) -> Result<Client, GatewayError> {
+    Client::builder()
+        .timeout(resolve_timeout(config))
+        .build()
+        .map_err(|e| GatewayError::ProviderError {
+            adapter: "http".into(),
+            message: e.to_string(),
+            status: None,
+        })
+}
+
+/// Build a reqwest Client with the default timeout, for adapters constructed
+/// without config (`new()`). Replaces the former `Client::new()` (no timeout)
+/// so every construction path is bounded (gh#99).
+pub fn default_client() -> Result<Client, GatewayError> {
+    Client::builder()
+        .timeout(std::time::Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| GatewayError::ProviderError {
+            adapter: "http".into(),
+            message: e.to_string(),
+            status: None,
+        })
+}
+
+/// Map a `reqwest::Error` to a [`GatewayError`], tagged with the caller's
+/// `adapter`/`model`. A timeout becomes [`GatewayError::Timeout`] so fallback
+/// triggers (gh#99); every other transport fault stays
+/// [`GatewayError::Network`]. `duration_ms` is `0` (unknown): reqwest does
+/// not expose the elapsed time on the error. Prefer this over `?` at call
+/// sites that know their adapter; the blanket `From<reqwest::Error>` is the
+/// safety net elsewhere.
+pub fn map_reqwest_error(adapter: &str, model: &str, e: reqwest::Error) -> GatewayError {
+    if e.is_timeout() {
+        GatewayError::Timeout {
+            adapter: adapter.into(),
+            model: model.into(),
+            duration_ms: 0,
+        }
+    } else {
+        GatewayError::Network(e)
+    }
 }
 
 /// Resolve an API key for an adapter request.
@@ -214,7 +264,8 @@ where
         .json(body)
         .bearer_auth(api_key)
         .send()
-        .await?;
+        .await
+        .map_err(|e| map_reqwest_error(adapter, "(unknown)", e))?;
     let status = resp.status();
     if !status.is_success() {
         let body_text = resp.text().await.unwrap_or_default();
@@ -248,7 +299,12 @@ pub async fn get_json_bearer<R>(
 where
     R: serde::de::DeserializeOwned,
 {
-    let resp = client.get(url).bearer_auth(api_key).send().await?;
+    let resp = client
+        .get(url)
+        .bearer_auth(api_key)
+        .send()
+        .await
+        .map_err(|e| map_reqwest_error(adapter, "(unknown)", e))?;
     if !resp.status().is_success() {
         let body_text = resp.text().await.unwrap_or_default();
         return Err(GatewayError::ProviderError {

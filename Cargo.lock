@@ -1284,7 +1284,7 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 
 [[package]]
 name = "decision-bench"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2600,6 +2600,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88904434abc2901f197fe8cc55f0445e7ded921dba5911dad2e2b39b48e663c4"
 
 [[package]]
+name = "metrics"
+version = "0.24.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3349,6 +3359,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rapidhash"
+version = "4.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5da7e78a036ce858e8d55b7e7dc8ba3a88b78350fd2155d3591bbd966b58589e"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "rawpointer"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3736,7 +3755,7 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "sensei-cloud-providers"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -3755,13 +3774,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sensei-eval-harness"
+version = "0.14.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "sensei-gateway"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "async-stream",
  "async-trait",
  "chrono",
  "futures",
+ "metrics",
  "pin-project-lite",
  "sensei-cloud-providers",
  "sensei-kernel",
@@ -3777,7 +3806,7 @@ dependencies = [
 
 [[package]]
 name = "sensei-kernel"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3794,7 +3823,7 @@ dependencies = [
 
 [[package]]
 name = "sensei-kokoro"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "ort",
  "serde_json",
@@ -3803,7 +3832,7 @@ dependencies = [
 
 [[package]]
 name = "sensei-local-engine"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -3823,7 +3852,7 @@ dependencies = [
 
 [[package]]
 name = "sensei-local-providers"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -3844,8 +3873,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sensei-mcp-client"
+version = "0.14.0"
+dependencies = [
+ "sensei-orchestrator",
+ "sensei-orchestrator-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "sensei-orchestrator"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3870,7 +3911,7 @@ dependencies = [
 
 [[package]]
 name = "sensei-orchestrator-core"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3886,7 +3927,7 @@ dependencies = [
 
 [[package]]
 name = "sensei-orchestrator-store"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3899,7 +3940,7 @@ dependencies = [
 
 [[package]]
 name = "sensei-orchestrator-testkit"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3913,7 +3954,7 @@ dependencies = [
 
 [[package]]
 name = "sensei-vault"
-version = "0.12.0"
+version = "0.14.0"
 dependencies = [
  "aes-gcm",
  "async-trait",

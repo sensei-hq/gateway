@@ -32,14 +32,14 @@ traces its claims to source, with a **Notes** section for quirks.
 | [catalog](catalog/README.md) | Partial | model registry · configuration · **+ free-tier catalog · tiers & chains · catalog refresh · config versioning** (SP-CAT) |
 | [inference](inference/README.md) | Implemented | providers · capabilities & adapters · streaming · tool-calling |
 | [governance](governance/README.md) | Partial | budget & cost · subscription quota · **+ usage metering · expiration tracking · predicted lockout** |
-| [local](local/README.md) | Implemented | embedded inference (llama.cpp / ONNX / FastEmbed) |
+| [local](local/README.md) | Implemented | embedded inference (llama.cpp / ONNX; FastEmbed deferred, gh#7) |
 | [observability](observability/README.md) | Implemented | tracing & attempts · persistence store (`GatewayStore`) |
 | [vault](vault/README.md) | Implemented | BYOK envelope-encrypted credential vault (`crates/vault`) |
 
 ### Orchestrator (Phase 3 — planned)
 | Module | Status | Covers |
 |---|---|---|
-| [orchestrator](orchestrator/README.md) | Planned | execution graph · durable journal · agents/skills/tools · shared context · hooks |
+| [orchestrator](orchestrator/README.md) | Implemented | execution graph · durable journal · agents/skills/tools · shared context · hooks |
 
 ### Data-tier (superseded — torii owns persistence, DECISIONS §11)
 | Module | Status | Covers |

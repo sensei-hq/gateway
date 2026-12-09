@@ -75,6 +75,7 @@ mod tests {
             input_per_1k: 0.0008,
             output_per_1k: 0.004,
             per_request: None,
+            cached_input_per_1k: None,
         }
     }
 
@@ -83,6 +84,7 @@ mod tests {
             input_per_1k: 0.003,
             output_per_1k: 0.015,
             per_request: None,
+            cached_input_per_1k: None,
         }
     }
 

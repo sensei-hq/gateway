@@ -652,6 +652,11 @@ pub(crate) fn build_request(chain: &str, payload: &serde_json::Value) -> Inferen
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -660,6 +665,8 @@ pub(crate) fn build_request(chain: &str, payload: &serde_json::Value) -> Inferen
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     }
 }
 
@@ -681,6 +688,19 @@ pub(crate) fn build_chat_request(
     messages: Vec<Message>,
     tools: Vec<ToolDefinition>,
 ) -> InferenceRequest {
+    build_chat_request_with_correlation(chain, system, messages, tools, None)
+}
+
+/// Same as [`build_chat_request`] with a caller correlation id (gh#106):
+/// the orchestrator passes its effect id, so the gateway trace links back
+/// to the exact journaled effect.
+pub(crate) fn build_chat_request_with_correlation(
+    chain: &str,
+    system: &str,
+    messages: Vec<Message>,
+    tools: Vec<ToolDefinition>,
+    correlation_id: Option<String>,
+) -> InferenceRequest {
     InferenceRequest {
         capability: Capability::TextChat,
         model: None,
@@ -692,6 +712,11 @@ pub(crate) fn build_chat_request(
             max_tokens: None,
             temperature: None,
             tools,
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -700,6 +725,8 @@ pub(crate) fn build_chat_request(
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id,
+        timeout_ms: None,
     }
 }
 

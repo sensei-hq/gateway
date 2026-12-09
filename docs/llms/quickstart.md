@@ -6,7 +6,7 @@ in the environment.
 ## Dependencies
 
 ```toml
-gateway = { git = "https://github.com/sensei-hq/gateway", tag = "v0.3.0" }
+gateway = { package = "sensei-gateway", git = "https://github.com/sensei-hq/gateway", tag = "v0.14.0" }
 tokio   = { version = "1", features = ["full"] }
 ```
 

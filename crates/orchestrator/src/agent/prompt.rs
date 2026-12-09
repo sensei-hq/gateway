@@ -948,7 +948,93 @@ pub fn transcript_estimate(messages: &[kernel::types::request::Message]) -> u32 
         max_tokens: None,
         temperature: None,
         tools: Vec::new(),
+        response_format: None,
+        tool_choice: None,
+        top_p: None,
+        stop: Vec::new(),
+        seed: None,
     })
+}
+
+/// What one [`compact_transcript`] pass did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compaction {
+    /// How many messages were dropped.
+    pub dropped_messages: usize,
+    /// Retained message count after the pass (marker included when present).
+    pub retained_messages: usize,
+}
+
+/// Compact a ReAct transcript before it busts the window (gh#102).
+///
+/// The transcript is journaled turns replayed into `messages`: index 0 is the
+/// initial query, and every later assistant turn + its tool results form one
+/// indivisible unit. This keeps the query plus the last `keep_recent` units,
+/// drops the stale middle, and inserts a marker recording what went. Rules:
+///
+/// - never split a tool-call / tool-result pair,
+/// - never drop the query or the last `keep_recent` units,
+/// - pure function of the message list (journal-derived) — no clock/env.
+///
+/// When nothing needs dropping, returns `None` (the caller sends as-is).
+/// When anything is dropped, inserts a `User` marker message at position 1.
+pub fn compact_transcript(
+    messages: &[kernel::types::request::Message],
+    keep_recent: usize,
+) -> Option<(Vec<kernel::types::request::Message>, Compaction)> {
+    use kernel::types::request::{MessageContent, MessageRole};
+    if messages.len() <= 2 {
+        return None;
+    }
+    // Group into units: assistant tool-call turns + following tool results.
+    // A tool result belongs to the preceding assistant message.
+    let mut units: Vec<Vec<usize>> = Vec::new(); // message indices per unit
+    let mut i = 0;
+    while i < messages.len() {
+        if i == 0 {
+            units.push(vec![0]);
+            i += 1;
+            continue;
+        }
+        // Assistant turn (may carry tool_calls) + following tool results.
+        let mut unit = vec![i];
+        i += 1;
+        while i < messages.len()
+            && matches!(&messages[i].content, MessageContent::ToolResult { .. })
+        {
+            unit.push(i);
+            i += 1;
+        }
+        units.push(unit);
+    }
+    // Units: [0]=query, [1..]=turns. Keep query + last `keep_recent` turns.
+    let keep_from = units.len().saturating_sub(keep_recent.max(1));
+    if keep_from <= 1 {
+        return None;
+    }
+    let mut kept: Vec<kernel::types::request::Message> = vec![messages[0].clone()];
+    let dropped: usize = units[1..keep_from].iter().map(|u| u.len()).sum();
+    kept.push(kernel::types::request::Message {
+        role: MessageRole::User,
+        content: MessageContent::Text {
+            text: format!("[compaction: dropped {dropped} stale messages]"),
+        },
+        tool_calls: Vec::new(),
+        attachments: Vec::new(),
+    });
+    for unit in &units[keep_from..] {
+        for &idx in unit {
+            kept.push(messages[idx].clone());
+        }
+    }
+    let retained = kept.len();
+    Some((
+        kept,
+        Compaction {
+            dropped_messages: dropped,
+            retained_messages: retained,
+        },
+    ))
 }
 
 /// The minimum retained body bytes for a turn to be worth dispatching.
@@ -1025,6 +1111,7 @@ mod tests {
                 permissions: Permissions::default(),
                 activation: Activation::default(),
                 credentials: vec![],
+                llm_retry_on_failure: false,
             });
         (reg, agent)
     }
@@ -1099,6 +1186,7 @@ mod tests {
             permissions: Permissions::default(),
             activation: Activation::OnKeywords(vec!["query".into()]),
             credentials: vec![],
+            llm_retry_on_failure: false,
         });
         agent.tools.push("sql".into());
 
@@ -1876,6 +1964,11 @@ mod tests {
             max_tokens: None,
             temperature: None,
             tools: vec![tool],
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
         let spare_tokens = window
             - u32::try_from(orchestrator_core::MIN_OUTPUT_TOKENS).expect("the reserve is small")
@@ -1914,6 +2007,11 @@ mod tests {
             max_tokens: None,
             temperature: None,
             tools: vec![tool],
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
         assert_eq!(
             gateway::estimate_input_tokens_pessimistic(&payload),
@@ -2335,5 +2433,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// gh#102: compaction never splits a tool-call / tool-result pair,
+    /// always keeps the query and the last turns, and is deterministic.
+    #[test]
+    fn compaction_preserves_pairs_and_recent_turns() {
+        use kernel::types::request::{MessageRole, ToolCall};
+        let mut msgs = vec![kernel::types::request::Message::text(
+            MessageRole::User,
+            "query",
+        )];
+        for i in 0..5 {
+            msgs.push(kernel::types::request::Message {
+                role: MessageRole::Assistant,
+                content: kernel::types::request::MessageContent::Text {
+                    text: format!("turn {i}"),
+                },
+                tool_calls: vec![ToolCall {
+                    id: format!("c{i}"),
+                    name: "ping".into(),
+                    arguments: "{}".into(),
+                }],
+                attachments: Vec::new(),
+            });
+            msgs.push(kernel::types::request::Message::tool_result(
+                format!("c{i}"),
+                format!("result {i}"),
+            ));
+        }
+        let (compacted, info) = compact_transcript(&msgs, 2).expect("must compact");
+        // Query + marker + last 2 units (2 msgs each) = 6 messages.
+        assert_eq!(compacted.len(), 6);
+        assert_eq!(info.dropped_messages, 6);
+        assert_eq!(info.retained_messages, 6);
+        // Query first, marker second, recent pairs intact.
+        assert_eq!(compacted[0].as_text(), "query");
+        assert!(compacted[1].as_text().contains("compaction"));
+        assert!(compacted[2].as_text().contains("turn 3"));
+        assert_eq!(compacted[3].as_text(), "result 3");
+        // Deterministic: same input, same output.
+        let (again, _) = compact_transcript(&msgs, 2).unwrap();
+        assert_eq!(again.len(), compacted.len());
+        // Small transcript untouched.
+        assert!(compact_transcript(&msgs[..2], 6).is_none());
     }
 }

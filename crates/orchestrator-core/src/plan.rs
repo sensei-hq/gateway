@@ -581,6 +581,7 @@ mod tests {
             permissions: Permissions::default(),
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
 

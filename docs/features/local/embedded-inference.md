@@ -62,6 +62,10 @@ WAV`, with the per-language grapheme-to-phoneme frontend behind a `G2p` trait
 (the phoneme vocab is shared across languages; English today).
 
 - **Enable**: `local-kokoro` on `sensei-gateway` (or `kokoro` on `local-providers`).
+- **G2P licensing (gh#23 gate):** the default build is GPL-free — espeak-ng
+  (GPLv3) is deliberately not linked or required. G2P is the crate's own
+  English frontend (`crates/kokoro/src/g2p/en.rs`) over the misaki lexicon,
+  so redistributing the MIT crates stays clean.
 - **Provision** (`HfKokoro` plan): pulls `onnx/model_q8f16.onnx` + a `voices/*.bin`
   from `onnx-community/Kokoro-82M-v1.0-ONNX`. The misaki `us_gold.json` lexicon is
   **GitHub-only** (not on the model repo), so it's supplied as an operator sibling;

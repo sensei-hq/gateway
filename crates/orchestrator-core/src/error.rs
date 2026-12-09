@@ -48,6 +48,13 @@ pub enum OrchestratorError {
         "agent {agent:?} references tool {tool:?} without a grant covering its declared permissions"
     )]
     PermissionNotGranted { agent: String, tool: String },
+    /// A tool call's arguments do not satisfy the tool's `input_schema`
+    /// (gh#100). Raised BEFORE the tool runs; `detail` names the missing
+    /// or mistyped fields so the caller (the model's correction loop) can
+    /// fix them and retry — the same validate → error → re-prompt loop the
+    /// planner uses for JSON plan repair (gh#97).
+    #[error("tool {tool:?} arguments are invalid: {detail} — correct them and call again")]
+    ToolArgValidation { tool: String, detail: String },
     #[error("payload serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
     /// A durable store (CAS/context) backend/transport failure — loud, never swallowed. Distinct

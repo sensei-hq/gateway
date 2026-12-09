@@ -25,8 +25,12 @@ env:
 # prevent supply-chain repointing. The trailing comment records the human tag.
 jobs:
   test:
-    name: build · test
-    runs-on: ubuntu-latest
+    name: build · test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+      fail-fast: false
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -64,6 +68,15 @@ jobs:
       # read as though they execute. This is the only step in CI that runs them.
       - name: Test non-default features
         run: cargo test -p sensei-gateway --features local --locked
+
+      # Feature matrix (gh#111): the default `cloud` feature is on everywhere
+      # above; these two steps exercise the legs nothing else touches — no
+      # cloud (gateway-only) and the cloud leg already pinned by `local`.
+      - name: Build no-default-features
+        run: cargo build -p sensei-gateway --no-default-features --locked
+
+      - name: Test no-default-features
+        run: cargo test -p sensei-gateway --no-default-features --locked
 
       - name: Test
         run: cargo test --workspace --locked
@@ -116,6 +129,28 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
+
+  # MSRV (gh#111): the workspace must build on the pinned toolchain in
+  # `rust-toolchain.toml`. Separate job so a version bump failure is not
+  # confused with a test failure.
+  msrv:
+    name: msrv (1.91.1)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain (pinned)
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: "1.91.1"
+
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+
+      - name: Build on MSRV
+        run: cargo build --workspace --locked
 
   # Audits the committed Cargo.lock against the RustSec advisory database (#56). This
   # could not run at all before the lockfile was committed — `cargo audit` audits a

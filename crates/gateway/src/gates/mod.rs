@@ -48,6 +48,16 @@ pub struct SelectionCtx<'a> {
     /// other — see `engine::util::estimate_input_tokens_pessimistic`), and collapsing
     /// them to one number is exactly what that reasoning rules out.
     pub input_tokens_pessimistic: Option<u32>,
+    /// The request's output-token cap (`Payload::Chat::max_tokens`), when the
+    /// caller set one. The budget estimate prices the output the caller will
+    /// actually buy; without it, the model's `max_output_tokens` ceiling
+    /// over-prices a caller-capped request (gh#107). `None` ⇒ price the
+    /// model's own ceiling.
+    pub max_output_tokens: Option<u32>,
+    /// Request feature needs (gh#97/#103).
+    pub needs_structured_output: bool,
+    pub needs_tool_calling: bool,
+    pub needs_vision: bool,
     pub health: &'a dyn EndpointHealthRead,
     pub now: Instant,
     pub config: &'a GatewayConfig,

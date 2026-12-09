@@ -406,6 +406,7 @@ fn facade_from(config: GatewayConfig) -> FacadeBuilder {
         threshold: usize::MAX,
         timeout: Duration::from_secs(1),
         half_open_max_requests: 1,
+        ..Default::default()
     })
 }
 
@@ -482,6 +483,8 @@ pub fn request_for(case: &Case, m: &ModelSpec) -> InferenceRequest {
         allow_fallback: false,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     }
 }
 
@@ -1503,8 +1506,8 @@ mod tests {
     }
 
     /// A1: a case that runs out the router timeout was sent and the server
-    /// was working on it, so it reached the server — although the kernel
-    /// renders the timeout with the same text as a refused connection.
+    /// was working on it, so it reached the server — the kernel renders it
+    /// as a distinct `GatewayError::Timeout` (not the network-send marker).
     #[tokio::test]
     async fn a_case_that_times_out_reached_the_server() {
         let server = MockServer::start().await;
@@ -1523,7 +1526,7 @@ mod tests {
         let row = row_for_model(&case, &m, &result, 300, timeout);
         assert_eq!(row.outcome, Outcome::Error, "{row:?}");
         assert!(
-            row.detail.as_deref().unwrap().contains(NETWORK_SEND_MARKER),
+            row.detail.as_deref().unwrap().contains("timeout"),
             "{row:?}"
         );
         assert!(row.reached_server, "{row:?}");

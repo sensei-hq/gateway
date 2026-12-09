@@ -19,6 +19,14 @@ pub enum SkipReason {
     RouterNotFound,
     RouterDisabled,
     UnsupportedCapability(Capability),
+    /// The request needs a feature this candidate does not honor (gh#97/#103):
+    /// structured output, tool calling, or vision. Carries the feature name
+    /// (`"structured output"`, `"tool calling"`, `"vision"`) that gated it.
+    /// Structural like `UnsupportedCapability` — the candidate is well
+    /// configured, it just cannot honor this request.
+    FeatureUnsupported {
+        feature: &'static str,
+    },
     /// The request's own `only`/`ignore` preferences excluded this candidate.
     ///
     /// Deliberately carries NO detail. The caller already knows what it asked
@@ -27,6 +35,15 @@ pub enum SkipReason {
     ExcludedByPolicy,
     OverBudget {
         estimated: f64,
+        budget: f64,
+    },
+    /// The caller set a budget but the candidate has no pricing, so the
+    /// estimate cannot prove the call fits (gh#107). Unpriced is unknown, not
+    /// free: the candidate is skipped with this reason rather than admitted
+    /// as a zero-cost model that then wins price ordering. Terminal like
+    /// `OverBudget` — no waiting prices an unpriced model; the remedy is a
+    /// budget change or a priced candidate.
+    UnpricedModel {
         budget: f64,
     },
     /// The candidate's context window cannot hold this request's estimated input.
@@ -65,11 +82,20 @@ impl std::fmt::Display for SkipReason {
             SkipReason::RouterNotFound => write!(f, "router not found"),
             SkipReason::RouterDisabled => write!(f, "router disabled"),
             SkipReason::UnsupportedCapability(c) => write!(f, "does not support {c:?}"),
+            SkipReason::FeatureUnsupported { feature } => {
+                write!(f, "does not support {feature}")
+            }
             SkipReason::ExcludedByPolicy => write!(f, "excluded by request routing preferences"),
             SkipReason::OverBudget { estimated, budget } => {
                 write!(
                     f,
                     "over budget (estimated {estimated:.4}, budget {budget:.4})"
+                )
+            }
+            SkipReason::UnpricedModel { budget } => {
+                write!(
+                    f,
+                    "model has no pricing; cannot prove it fits budget {budget:.4}"
                 )
             }
             SkipReason::OverContextWindow { estimated, window } => {
@@ -102,7 +128,9 @@ impl SkipReason {
                 crate::gates::lockout::LockReason::CreditsExhausted => HumanAction::TopUpCredits,
                 _ => HumanAction::RotateCredential, // Auth (terminal); rate/quota are never terminal (until is Some)
             }),
-            SkipReason::OverBudget { .. } => GateStatus::Terminal(HumanAction::RaiseBudget),
+            SkipReason::OverBudget { .. } | SkipReason::UnpricedModel { .. } => {
+                GateStatus::Terminal(HumanAction::RaiseBudget)
+            }
             // Terminal, not Timed: no deadline passes that makes a model's window
             // bigger. And not Structural either — the candidate is well configured, it
             // is this REQUEST that does not fit it. Structural skips contribute nothing
@@ -135,7 +163,8 @@ impl SkipReason {
             | SkipReason::RouterNotFound
             | SkipReason::RouterDisabled
             | SkipReason::ExcludedByPolicy
-            | SkipReason::UnsupportedCapability(_) => GateStatus::Structural,
+            | SkipReason::UnsupportedCapability(_)
+            | SkipReason::FeatureUnsupported { .. } => GateStatus::Structural,
         }
     }
 }

@@ -222,6 +222,9 @@ mod tests {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         }
     }
 
@@ -348,6 +351,11 @@ mod tests {
                     max_tokens: None,
                     temperature: None,
                     tools: Vec::new(),
+                    response_format: None,
+                    tool_choice: None,
+                    top_p: None,
+                    stop: Vec::new(),
+                    seed: None,
                 },
                 budget: None,
                 auth: None,
@@ -356,6 +364,8 @@ mod tests {
                 allow_fallback: true,
                 credentials: Default::default(),
                 routing: None,
+                correlation_id: None,
+                timeout_ms: None,
             }
         }
         fn system_of(req: &InferenceRequest) -> Option<String> {

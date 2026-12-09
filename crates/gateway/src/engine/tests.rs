@@ -42,6 +42,9 @@ fn test_config_with_noop() -> GatewayConfig {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
 
@@ -85,6 +88,11 @@ fn chat_request() -> InferenceRequest {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -93,6 +101,8 @@ fn chat_request() -> InferenceRequest {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     }
 }
 
@@ -127,8 +137,12 @@ fn priced_gateway_config() -> GatewayConfig {
                 input_per_1k: 0.0008,
                 output_per_1k: 0.004,
                 per_request: None,
+                cached_input_per_1k: None,
             }),
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     GatewayConfig {
@@ -154,6 +168,11 @@ fn priced_chat_request() -> InferenceRequest {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -162,6 +181,8 @@ fn priced_chat_request() -> InferenceRequest {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     }
 }
 
@@ -255,6 +276,9 @@ async fn chain_selection_injects_resolved_api_model_id() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     let mut chains = HashMap::new();
@@ -301,6 +325,11 @@ async fn chain_selection_injects_resolved_api_model_id() {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -309,6 +338,8 @@ async fn chain_selection_injects_resolved_api_model_id() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     };
     gw.execute(&request).await.unwrap();
 
@@ -544,6 +575,9 @@ async fn reserved_capability_returns_unsupported_not_no_adapter() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     let config = GatewayConfig {
@@ -578,6 +612,8 @@ async fn reserved_capability_returns_unsupported_not_no_adapter() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     };
     let msg = gw.execute(&request).await.unwrap_err().to_string();
     assert!(
@@ -636,6 +672,11 @@ async fn execute_no_candidates_errors() {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -644,6 +685,8 @@ async fn execute_no_candidates_errors() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     };
 
     let result = gw.execute(&request).await;
@@ -756,6 +799,11 @@ async fn execute_with_direct_model() {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -764,6 +812,8 @@ async fn execute_with_direct_model() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     };
 
     let response = gw.execute(&request).await.unwrap();
@@ -1141,6 +1191,35 @@ impl crate::adapters::capability::ChatModel for FailingAdapter {
     }
 }
 
+/// An adapter that answers correctly but slowly (400ms) — the fixture for
+/// the per-request timeout (gh#96): a 50ms deadline must cut it off, no
+/// deadline lets it through.
+struct SlowAdapter;
+
+impl crate::adapters::capability::Model for SlowAdapter {
+    fn id(&self) -> &str {
+        "failing"
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::adapters::capability::ChatModel for SlowAdapter {
+    async fn chat(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        Ok(crate::types::io::ChatResponse {
+            content: Some("slow but answered".to_string()),
+            tool_calls: Vec::new(),
+            usage: None,
+            model: None,
+            degraded: false,
+        })
+    }
+}
+
 /// Config with a failing adapter as primary and noop as fallback.
 fn test_config_with_failing_and_noop() -> GatewayConfig {
     let mut routers = HashMap::new();
@@ -1180,6 +1259,9 @@ fn test_config_with_failing_and_noop() -> GatewayConfig {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     models.insert(
@@ -1194,6 +1276,9 @@ fn test_config_with_failing_and_noop() -> GatewayConfig {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
 
@@ -1422,6 +1507,42 @@ async fn timeout_cools_router_and_next_selection_skips_it() {
     assert_eq!(response2.model, Some("noop".to_string()));
     assert_eq!(response2.attempts.len(), 1);
     assert_eq!(response2.attempts[0].adapter, "noop");
+}
+
+#[tokio::test]
+async fn a_request_timeout_falls_back_to_the_next_candidate() {
+    // A `timeout_ms` on the request bounds each attempt (gh#96): the 400ms
+    // slow adapter overruns a 50ms deadline, ends as GatewayError::Timeout,
+    // and the chain falls over to noop.
+    let gw = test_gateway_with_chain();
+    gw.adapters.register_chat(Arc::new(SlowAdapter)).await;
+    register_noop(&gw).await;
+
+    let mut req = chat_request();
+    req.timeout_ms = Some(50);
+    let response = gw.execute(&req).await.unwrap();
+    assert_eq!(response.model, Some("noop".to_string()));
+    assert_eq!(response.attempts.len(), 2);
+    assert_eq!(response.attempts[0].adapter, "failing");
+    assert!(
+        response.attempts[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("timeout"),
+        "{:?}",
+        response.attempts[0].error
+    );
+
+    // Without the deadline, the same slow attempt answers — proving the
+    // deadline, not the adapter, caused the fallback. Fresh gateway: the
+    // timeout above cooled router "failing".
+    let gw = test_gateway_with_chain();
+    gw.adapters.register_chat(Arc::new(SlowAdapter)).await;
+    register_noop(&gw).await;
+    let response2 = gw.execute(&chat_request()).await.unwrap();
+    assert_eq!(response2.attempts.len(), 1);
+    assert_eq!(response2.attempts[0].adapter, "failing");
 }
 
 #[tokio::test]
@@ -1878,6 +1999,9 @@ fn cap_config() -> GatewayConfig {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     let mut chains = HashMap::new();
@@ -2076,6 +2200,9 @@ async fn execute_all_fail_returns_error() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
 
@@ -2166,6 +2293,9 @@ async fn execute_adapter_not_found() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     models.insert(
@@ -2180,6 +2310,9 @@ async fn execute_adapter_not_found() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
 
@@ -2267,6 +2400,9 @@ async fn execute_all_fail_populates_attempts_detail() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     models.insert(
@@ -2281,6 +2417,9 @@ async fn execute_all_fail_populates_attempts_detail() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
 
@@ -2919,8 +3058,12 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
                 input_per_1k: 0.0008,
                 output_per_1k: 0.004,
                 per_request: None,
+                cached_input_per_1k: None,
             }),
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     let config = GatewayConfig {
@@ -2950,6 +3093,11 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -2958,17 +3106,19 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     };
 
     let events = collect_stream(&gw, &request).await;
 
     assert_eq!(events.len(), 3, "two chunks + one done, got {events:?}");
     match &events[0] {
-        StreamEvent::Chunk { content } => assert_eq!(content, "Hello, "),
+        StreamEvent::Chunk { content, .. } => assert_eq!(content, "Hello, "),
         other => panic!("expected first Chunk, got {other:?}"),
     }
     match &events[1] {
-        StreamEvent::Chunk { content } => assert_eq!(content, "world!"),
+        StreamEvent::Chunk { content, .. } => assert_eq!(content, "world!"),
         other => panic!("expected second Chunk, got {other:?}"),
     }
     match &events[2] {
@@ -3020,6 +3170,9 @@ async fn execute_stream_falls_back_before_first_byte() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     models.insert(
@@ -3034,6 +3187,9 @@ async fn execute_stream_falls_back_before_first_byte() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     let mut chains = HashMap::new();
@@ -3140,6 +3296,8 @@ async fn execute_stream_non_chat_capability_errors_up_front() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     };
 
     match gw.execute_stream(&request).await {
@@ -3518,6 +3676,9 @@ fn chat_model(id: &str, provider: &str, family: &str) -> ModelConfig {
         max_output_tokens: 1024,
         pricing: None,
         catalog: None,
+        supports_structured_output: true,
+        supports_tool_calling: true,
+        supports_vision: true,
     }
 }
 
@@ -4619,6 +4780,9 @@ fn ab_chain_config_priced(
                 max_output_tokens: 1024,
                 pricing: pricing.clone(),
                 catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
             },
         );
     }
@@ -4971,6 +5135,7 @@ async fn all_over_budget_returns_allgated_raise_budget() {
             input_per_1k: 0.0008,
             output_per_1k: 0.004,
             per_request: None,
+            cached_input_per_1k: None,
         }),
     );
     let gw = ab_gateway(config);
@@ -5034,6 +5199,7 @@ fn seed_request_call(subject: Uuid) -> crate::store::InferenceCall {
         recorded_at: Utc::now(),
         subject_id: Some(subject),
         tier: Some("free".to_string()),
+        run_id: None,
     }
 }
 
@@ -5234,6 +5400,9 @@ fn window_chain_config(big: u32, small: u32) -> GatewayConfig {
                 max_output_tokens: 1024,
                 pricing: None,
                 catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
             },
         );
     }
@@ -5283,7 +5452,11 @@ fn window_chain_config(big: u32, small: u32) -> GatewayConfig {
 fn schema_heavy_chat_payload() -> Payload {
     use crate::types::request::ToolDefinition;
 
-    let tools: Vec<ToolDefinition> = (0..80)
+    // 60 tools (was 80): the cost estimate now counts tool schemas too
+    // (gh#107), so 80 pushes cost over 8192 and the fixture stops
+    // discriminating the two estimators. 60 keeps cost < 8192 < pessimistic
+    // (the /3 vs /4 gap still separates them).
+    let tools: Vec<ToolDefinition> = (0..60)
         .map(|i| ToolDefinition {
             name: format!("tool_{i}"),
             description: Some("does a thing".into()),
@@ -5304,6 +5477,11 @@ fn schema_heavy_chat_payload() -> Payload {
         max_tokens: None,
         temperature: None,
         tools,
+        response_format: None,
+        tool_choice: None,
+        top_p: None,
+        stop: Vec::new(),
+        seed: None,
     };
     assert!(
         estimate_input_tokens(&payload) < 8_192,
@@ -5332,6 +5510,11 @@ fn chat_request_of_length(bytes: usize) -> InferenceRequest {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         ..chat_request()
     }
@@ -5687,6 +5870,9 @@ async fn a_mid_stream_failure_is_recorded_as_a_failure() {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     let config = GatewayConfig {
@@ -5716,6 +5902,11 @@ async fn a_mid_stream_failure_is_recorded_as_a_failure() {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -5724,6 +5915,8 @@ async fn a_mid_stream_failure_is_recorded_as_a_failure() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     };
 
     let events = collect_stream(&gw, &request).await;
@@ -5779,8 +5972,12 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
                 input_per_1k: 0.0008,
                 output_per_1k: 0.004,
                 per_request: None,
+                cached_input_per_1k: None,
             }),
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     let config = GatewayConfig {
@@ -5813,6 +6010,11 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -5821,6 +6023,8 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     };
 
     let events = collect_stream(&gw, &request).await;
@@ -5937,6 +6141,9 @@ fn single_endpoint_config(id: &str) -> GatewayConfig {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     GatewayConfig {
@@ -6048,13 +6255,14 @@ async fn the_same_generation_rate_reports_the_same_throughput_streaming_or_not()
 /// The reads are `unimplemented!()` rather than empty so a future test that
 /// leans on one fails loudly instead of silently asserting over nothing.
 #[derive(Default)]
-struct RecordingStore {
+pub(super) struct RecordingStore {
     calls: std::sync::Mutex<Vec<crate::store::InferenceCall>>,
+    traces: std::sync::Mutex<Vec<crate::store::StoredTrace>>,
 }
 
 impl RecordingStore {
     /// The rows persisted for `adapter`, in insertion order.
-    fn calls_for(&self, adapter: &str) -> Vec<crate::store::InferenceCall> {
+    pub(super) fn calls_for(&self, adapter: &str) -> Vec<crate::store::InferenceCall> {
         self.calls
             .lock()
             .unwrap()
@@ -6062,6 +6270,14 @@ impl RecordingStore {
             .filter(|c| c.adapter == adapter)
             .cloned()
             .collect()
+    }
+
+    /// Every trace persisted, in insertion order. Recorded rather than
+    /// `unimplemented!()` because `execute` writes one per call it records — served
+    /// or exhausted — so an unrecorded write would be a panic in every test that
+    /// attaches this store.
+    pub(super) fn traces(&self) -> Vec<crate::store::StoredTrace> {
+        self.traces.lock().unwrap().clone()
     }
 }
 
@@ -6103,9 +6319,10 @@ impl crate::store::GatewayStore for RecordingStore {
 
     async fn insert_execution_trace(
         &self,
-        _trace: &crate::store::StoredTrace,
+        trace: &crate::store::StoredTrace,
     ) -> Result<Uuid, GatewayError> {
-        unimplemented!("RecordingStore records inference calls only")
+        self.traces.lock().unwrap().push(trace.clone());
+        Ok(trace.id)
     }
 
     async fn get_execution_trace(
@@ -6244,6 +6461,9 @@ fn mid_gateway_config() -> GatewayConfig {
             max_output_tokens: 1024,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
     GatewayConfig {
@@ -6269,6 +6489,11 @@ fn mid_chat_request() -> InferenceRequest {
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -6277,6 +6502,8 @@ fn mid_chat_request() -> InferenceRequest {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     }
 }
 
@@ -6327,6 +6554,7 @@ async fn a_streaming_success_casts_one_breaker_vote_not_two() {
         threshold: 1,
         timeout: std::time::Duration::from_millis(0),
         half_open_max_requests: 3,
+        ..Default::default()
     });
     // Drive "mid:mid" into HalfOpen directly: one failure to Open, then one
     // `can_execute` (timeout already expired) for the Open -> HalfOpen
@@ -6335,7 +6563,7 @@ async fn a_streaming_success_casts_one_breaker_vote_not_two() {
     cb.record_failure("mid:mid");
     assert!(cb.can_execute("mid:mid"), "expired Open must admit");
     match cb.get_state("mid:mid") {
-        BreakerState::HalfOpen { success_count } => assert_eq!(success_count, 0),
+        BreakerState::HalfOpen { success_count, .. } => assert_eq!(success_count, 0),
         other => panic!(
             "expected HalfOpen{{success_count:0}} before the attempt, got {}",
             other.name()
@@ -6352,7 +6580,7 @@ async fn a_streaming_success_casts_one_breaker_vote_not_two() {
     let _ = collect_stream(&gw, &mid_chat_request()).await;
 
     match cb.get_state("mid:mid") {
-        BreakerState::HalfOpen { success_count } => assert_eq!(
+        BreakerState::HalfOpen { success_count, .. } => assert_eq!(
             success_count, 1,
             "one successful streaming attempt must cast exactly one breaker vote"
         ),
@@ -6766,6 +6994,10 @@ fn latency_route(gw: &Gateway, config: &GatewayConfig) -> Vec<String> {
             budget: None,
             input_tokens: None,
             input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
             preferences: Some(crate::types::request::RoutingPreferences {
                 sort: Some(crate::types::request::SortKey::Latency),
                 ..Default::default()
@@ -6859,6 +7091,10 @@ fn production_selection_reads_the_gateways_live_performance_store() {
         budget: None,
         input_tokens: None,
         input_tokens_pessimistic: None,
+        max_output_tokens: None,
+        needs_structured_output: false,
+        needs_tool_calling: false,
+        needs_vision: false,
         preferences: Some(crate::types::request::RoutingPreferences {
             sort: Some(crate::types::request::SortKey::Latency),
             ..Default::default()
@@ -6937,6 +7173,7 @@ fn priced_failing_and_noop() -> GatewayConfig {
             input_per_1k: 0.0,
             output_per_1k: price,
             per_request: None,
+            cached_input_per_1k: None,
         });
     }
     config
@@ -6951,6 +7188,10 @@ fn priced_chain_criteria() -> SelectionCriteria {
         budget: None,
         input_tokens: None,
         input_tokens_pessimistic: None,
+        max_output_tokens: None,
+        needs_structured_output: false,
+        needs_tool_calling: false,
+        needs_vision: false,
         // No `sort` ⇒ the weighted default, the one strategy that produces
         // weights at all.
         preferences: None,
@@ -7748,5 +7989,108 @@ async fn a_direct_streamed_request_carries_no_routing_decision() {
         done_routing(&events).is_none(),
         "a direct router+model request orders nothing, so there is no decision \
          to report — reporting an empty one would claim a strategy ran"
+    );
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// §9.6 of the System One plan — the execution-trace writer
+// ───────────────────────────────────────────────────────────────────────────
+
+/// A store that takes the ledger row and REFUSES every trace — the shape the real
+/// one produces when Postgres is unhappy (torii's `db_err`: `GatewayError` has no
+/// Storage variant).
+struct TraceFailingStore {
+    calls: std::sync::Mutex<Vec<crate::store::InferenceCall>>,
+}
+
+#[async_trait::async_trait]
+impl crate::store::GatewayStore for TraceFailingStore {
+    async fn insert_inference_call(
+        &self,
+        call: &crate::store::InferenceCall,
+    ) -> Result<Uuid, GatewayError> {
+        self.calls.lock().unwrap().push(call.clone());
+        Ok(call.id)
+    }
+
+    async fn insert_execution_trace(
+        &self,
+        _trace: &crate::store::StoredTrace,
+    ) -> Result<Uuid, GatewayError> {
+        Err(GatewayError::ProviderError {
+            adapter: "postgres".into(),
+            message: "the trace table is unreachable".into(),
+            status: None,
+        })
+    }
+
+    async fn get_inference_calls_by_session(
+        &self,
+        _session_id: Uuid,
+    ) -> Result<Vec<crate::store::InferenceCall>, GatewayError> {
+        unimplemented!("TraceFailingStore exists to refuse a trace write")
+    }
+
+    async fn get_spend_since(&self, _since: chrono::DateTime<Utc>) -> Result<f64, GatewayError> {
+        unimplemented!("TraceFailingStore exists to refuse a trace write")
+    }
+
+    async fn get_spend_by_model_since(
+        &self,
+        _since: chrono::DateTime<Utc>,
+    ) -> Result<Vec<(String, f64)>, GatewayError> {
+        unimplemented!("TraceFailingStore exists to refuse a trace write")
+    }
+
+    async fn get_usage_since(
+        &self,
+        _subject_id: Uuid,
+        _since: chrono::DateTime<Utc>,
+    ) -> Result<crate::store::UsageTotals, GatewayError> {
+        unimplemented!("TraceFailingStore exists to refuse a trace write")
+    }
+
+    async fn get_execution_trace(
+        &self,
+        _id: Uuid,
+    ) -> Result<Option<crate::store::StoredTrace>, GatewayError> {
+        unimplemented!("TraceFailingStore exists to refuse a trace write")
+    }
+
+    async fn get_traces_by_call(
+        &self,
+        _inference_call_id: Uuid,
+    ) -> Result<Vec<crate::store::StoredTrace>, GatewayError> {
+        unimplemented!("TraceFailingStore exists to refuse a trace write")
+    }
+}
+
+/// A trace is observability, so a store that cannot take one must not fail the
+/// call it describes.
+///
+/// The sibling `record_call` has had this property for as long as it has
+/// existed, and `the_persisted_duration_excludes_a_failed_candidates_span`'s
+/// doc records what happens when a metering write is treated as a precondition.
+/// The trace write is a SECOND round trip on the same hot path — the one place a
+/// `?` would turn an observability outage into an inference outage — so it is
+/// pinned rather than assumed.
+#[tokio::test]
+async fn a_failing_trace_write_cannot_fail_the_call() {
+    let store = Arc::new(TraceFailingStore {
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let gw = test_gateway().with_store(store.clone());
+    register_noop(&gw).await;
+
+    let resp = gw
+        .execute(&chat_request())
+        .await
+        .expect("a refused trace write must not fail the call");
+
+    assert_eq!(resp.attempts.len(), 1, "the call ran and returned");
+    assert_eq!(
+        store.calls.lock().unwrap().len(),
+        1,
+        "and the ledger row lands: the two writes are independent"
     );
 }

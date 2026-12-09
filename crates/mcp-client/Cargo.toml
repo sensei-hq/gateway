@@ -1,0 +1,22 @@
+[package]
+name = "sensei-mcp-client"
+version = "0.14.0"
+edition = "2024"
+description = "MCP client (stdio JSON-RPC) for the sensei orchestrator — connects, lists tools, and calls them"
+license = "MIT"
+
+[lib]
+name = "mcp_client"
+
+[dependencies]
+orchestrator-core = { package = "sensei-orchestrator-core", path = "../orchestrator-core" }
+orchestrator = { package = "sensei-orchestrator", path = "../orchestrator" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+[[bin]]
+name = "mcp-mock-server"
+path = "src/bin/mcp-mock-server.rs"

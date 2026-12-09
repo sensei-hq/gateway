@@ -33,6 +33,12 @@ pub struct ToolContext {
     /// The per-call sandbox handle (SP-4 s4), policy-fixed by the executor from the grant, or
     /// `None` when no sandbox is wired (⇒ the `shell` tool refuses loud). Ephemeral.
     pub sandbox: Option<std::sync::Arc<crate::agent::sandbox::BoundSandbox>>,
+    /// Per-call execution budget (gh#101): the async runner abandons the call
+    /// after this long. `None` ⇒ no timeout.
+    pub timeout_secs: Option<u64>,
+    /// Cooperative cancellation (gh#101): set to `true` to ask in-flight
+    /// tools to stop. `None` when no run-level cancel is wired.
+    pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl ToolContext {
@@ -68,6 +74,28 @@ pub trait Tool: Send + Sync {
         _ctx: &ToolContext,
     ) -> Result<serde_json::Value, OrchestratorError> {
         self.call(args)
+    }
+
+    /// Async entry point (gh#101) for tools doing async I/O (e.g. `reqwest`).
+    /// Default runs the sync [`call_ctx`](Self::call_ctx) on a blocking thread,
+    /// so a blocking tool never stalls the executor. Override in a tool that
+    /// already has an async implementation. Boxed (not `async fn`) so the
+    /// trait stays dyn-compatible.
+    fn call_async<'a>(
+        &'a self,
+        args: serde_json::Value,
+        ctx: &'a ToolContext,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<serde_json::Value, OrchestratorError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        // Default: run the sync path inline. The registry wraps this future in
+        // a timeout; tools with genuinely blocking bodies should override
+        // with a `spawn_blocking` implementation.
+        Box::pin(async move { self.call_ctx(args, ctx) })
     }
 
     /// Author-supplied idempotency key for THIS call. Default `None` ⇒ the executor uses
@@ -122,12 +150,30 @@ impl ToolRegistry {
     /// executor dispatches every effect through `execute_ctx`; a production caller
     /// reaching for this shorter form would silently skip idempotency/dedup, so it is
     /// gated out of non-test builds entirely.
+    /// Validate `args` against the named tool's `input_schema` BEFORE any
+    /// execution (gh#100). Returns `Ok(())` when valid, `Err` with an
+    /// actionable [`OrchestratorError::ToolArgValidation`] otherwise.
+    /// Unknown tool → `UnknownTool`.
+    pub fn validate(&self, name: &str, args: &serde_json::Value) -> Result<(), OrchestratorError> {
+        let tool = self
+            .tools
+            .get(name)
+            .ok_or_else(|| OrchestratorError::UnknownTool(name.to_string()))?;
+        tool.spec()
+            .validate_args(args)
+            .map_err(|detail| OrchestratorError::ToolArgValidation {
+                tool: name.to_string(),
+                detail,
+            })
+    }
+
     #[cfg(test)]
     pub fn execute(
         &self,
         name: &str,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, OrchestratorError> {
+        self.validate(name, &args)?;
         let tool = self
             .tools
             .get(name)
@@ -136,17 +182,74 @@ impl ToolRegistry {
     }
 
     /// Execute a tool with its per-call context (SP-4 s5). Unknown → loud `UnknownTool`.
+    /// Arguments are validated first (gh#100): an invalid call never reaches the tool.
     pub fn execute_ctx(
         &self,
         name: &str,
         args: serde_json::Value,
         ctx: &ToolContext,
     ) -> Result<serde_json::Value, OrchestratorError> {
+        self.validate(name, &args)?;
         let tool = self
             .tools
             .get(name)
             .ok_or_else(|| OrchestratorError::UnknownTool(name.to_string()))?;
         tool.call_ctx(args, ctx)
+    }
+
+    /// Async execution with timeout + cooperative cancellation (gh#101):
+    /// validates, then runs [`Tool::call_async`] under `ctx.timeout_secs`.
+    /// Cancellation is cooperative — `ctx.cancel` is checked before start;
+    /// a flagged run fails fast with a clear error instead of running.
+    pub async fn execute_ctx_async(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        ctx: &ToolContext,
+    ) -> Result<serde_json::Value, OrchestratorError> {
+        self.validate(name, &args)?;
+        if let Some(rx) = &ctx.cancel
+            && *rx.borrow()
+        {
+            return Err(OrchestratorError::Store(format!(
+                "tool {name:?} cancelled before start"
+            )));
+        }
+        let tool = self
+            .tools
+            .get(name)
+            .ok_or_else(|| OrchestratorError::UnknownTool(name.to_string()))?;
+        let fut = tool.call_async(args, ctx);
+        match ctx.timeout_secs {
+            Some(secs) => tokio::time::timeout(std::time::Duration::from_secs(secs), fut)
+                .await
+                .map_err(|_| {
+                    OrchestratorError::Store(format!("tool {name:?} timed out after {secs}s"))
+                })?,
+            None => fut.await,
+        }
+    }
+
+    /// Execute with bounded correction (gh#100): validate, and on a
+    /// validation failure retry ONCE with `repair` applied (the caller's
+    /// correction loop — e.g. re-prompting the model with the validation
+    /// error). Tool-runtime failures are never retried here; this is only
+    /// the validate-error loop. Bounded inside the same cap as the planner's
+    /// repair pass (gh#97).
+    pub fn execute_ctx_with_repair(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        ctx: &ToolContext,
+        repair: impl FnOnce(&OrchestratorError, serde_json::Value) -> serde_json::Value,
+    ) -> Result<serde_json::Value, OrchestratorError> {
+        match self.validate(name, &args) {
+            Ok(()) => self.execute_ctx(name, args, ctx),
+            Err(e) => {
+                let repaired = repair(&e, args);
+                self.execute_ctx(name, repaired, ctx)
+            }
+        }
     }
 
     /// The author-supplied idempotency key for a call, if the tool overrides it (else None
@@ -233,6 +336,7 @@ impl Tool for Calc {
             permissions: Permissions::default(),
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
 
@@ -288,6 +392,7 @@ impl Tool for Search {
             permissions: Permissions::default(),
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
 
@@ -336,6 +441,7 @@ impl Tool for RecordNote {
             permissions: Permissions::default(),
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
 
@@ -430,6 +536,7 @@ impl Tool for ScopedWriter {
             },
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
 
@@ -478,6 +585,7 @@ impl Tool for FsWriteTool {
             permissions: Permissions::default(),
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
 
@@ -599,6 +707,7 @@ impl Tool for FsReadTool {
             permissions: Permissions::default(),
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
 
@@ -674,6 +783,7 @@ impl Tool for ShellTool {
             permissions: Permissions::default(),
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
 
@@ -767,6 +877,7 @@ impl Tool for ListAgents {
             permissions: Permissions::default(),
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
     fn call(&self, _args: serde_json::Value) -> Result<serde_json::Value, OrchestratorError> {
@@ -794,6 +905,7 @@ impl Tool for ListSkills {
             permissions: Permissions::default(),
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
     fn call(&self, _args: serde_json::Value) -> Result<serde_json::Value, OrchestratorError> {
@@ -821,6 +933,7 @@ impl Tool for ListTools {
             permissions: Permissions::default(),
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
     fn call(&self, _args: serde_json::Value) -> Result<serde_json::Value, OrchestratorError> {
@@ -850,6 +963,7 @@ impl Tool for ListChains {
             permissions: Permissions::default(),
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
     fn call(&self, _args: serde_json::Value) -> Result<serde_json::Value, OrchestratorError> {
@@ -874,6 +988,7 @@ impl Tool for ValidatePlan {
             permissions: Permissions::default(),
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
     fn call(&self, args: serde_json::Value) -> Result<serde_json::Value, OrchestratorError> {
@@ -959,6 +1074,7 @@ mod tests {
                     permissions: Permissions::default(),
                     activation: Activation::default(),
                     credentials: vec![],
+                    llm_retry_on_failure: false,
                 }
             }
             fn call(&self, _a: serde_json::Value) -> Result<serde_json::Value, OrchestratorError> {
@@ -1069,6 +1185,7 @@ mod tests {
                 },
                 activation: Activation::default(),
                 credentials: vec![],
+                llm_retry_on_failure: false,
             }
         }
         fn call(&self, _args: serde_json::Value) -> Result<serde_json::Value, OrchestratorError> {
@@ -1118,6 +1235,7 @@ mod tests {
                     permissions: Permissions::default(),
                     activation: Activation::default(),
                     credentials: vec![],
+                    llm_retry_on_failure: false,
                 }
             }
             fn call(&self, _a: serde_json::Value) -> Result<serde_json::Value, OrchestratorError> {
@@ -1142,6 +1260,8 @@ mod tests {
             credentials: Default::default(),
             workspace_root: None,
             sandbox: None,
+            timeout_secs: None,
+            cancel: None,
         };
         let via_ctx = reg
             .execute_ctx(
@@ -1197,6 +1317,8 @@ mod tests {
             credentials: std::sync::Arc::new(creds),
             workspace_root: None,
             sandbox: None,
+            timeout_secs: None,
+            cancel: None,
         };
         assert_eq!(ctx.exposed_secret_values(), vec!["s3cret"]);
 
@@ -1215,6 +1337,8 @@ mod tests {
             credentials: std::sync::Arc::new(std::collections::HashMap::new()),
             workspace_root: Some(std::sync::Arc::new(root.to_path_buf())),
             sandbox: None,
+            timeout_secs: None,
+            cancel: None,
         }
     }
 
@@ -1288,6 +1412,8 @@ mod tests {
             credentials: std::sync::Arc::new(std::collections::HashMap::new()),
             workspace_root: None,
             sandbox: None,
+            timeout_secs: None,
+            cancel: None,
         };
         let err = FsWriteTool
             .call_ctx(
@@ -1346,6 +1472,8 @@ mod tests {
             credentials: std::sync::Arc::new(std::collections::HashMap::new()),
             workspace_root: None,
             sandbox,
+            timeout_secs: None,
+            cancel: None,
         }
     }
 

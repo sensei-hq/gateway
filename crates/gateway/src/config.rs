@@ -274,6 +274,9 @@ mod tests {
             max_output_tokens: 8192,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         }
     }
 
@@ -507,6 +510,7 @@ mod tests {
             input_per_1k: 0.0008,
             output_per_1k: 0.004,
             per_request: Some(0.0),
+            cached_input_per_1k: None,
         });
 
         let mut config = GatewayBuilder::new()
@@ -524,6 +528,7 @@ mod tests {
             input_per_1k: -0.001,
             output_per_1k: 0.004,
             per_request: None,
+            cached_input_per_1k: None,
         });
 
         match validate_config(&config) {

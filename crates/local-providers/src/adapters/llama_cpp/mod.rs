@@ -543,6 +543,18 @@ impl kernel::adapters::capability::ChatModel for LlamaCppAdapter {
         _cfg: &RouterConfig,
         req: &ChatRequest,
     ) -> Result<ChatResponse, GatewayError> {
+        // Tools, vision, and structured output are not representable in the
+        // text-only template path (gh#103) — reject explicitly so the
+        // caller falls back instead of getting a silently text-only reply.
+        if !req.tools.is_empty()
+            || req.response_format.is_some()
+            || req.messages.iter().any(|m| !m.attachments.is_empty())
+        {
+            return Err(GatewayError::Unsupported {
+                adapter: self.config.adapter_id.clone(),
+                what: "tools/vision/structured output".into(),
+            });
+        }
         super::reject_model_mismatch(
             &self.config.adapter_id,
             &self.config.model_id,
@@ -573,6 +585,15 @@ impl kernel::adapters::capability::ChatModel for LlamaCppAdapter {
         req: &ChatRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, GatewayError>> + Send>>, GatewayError>
     {
+        if !req.tools.is_empty()
+            || req.response_format.is_some()
+            || req.messages.iter().any(|m| !m.attachments.is_empty())
+        {
+            return Err(GatewayError::Unsupported {
+                adapter: self.config.adapter_id.clone(),
+                what: "tools/vision/structured output".into(),
+            });
+        }
         super::reject_model_mismatch(
             &self.config.adapter_id,
             &self.config.model_id,
@@ -909,6 +930,11 @@ mod tests {
             max_tokens: Some(16),
             temperature: Some(0.0),
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
 
         let router_cfg = RouterConfig {
@@ -1002,6 +1028,11 @@ mod tests {
             max_tokens: Some(16),
             temperature: Some(0.0),
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         }
     }
 

@@ -535,7 +535,7 @@ impl SystemOneAdapter {
     /// router id.
     pub fn with_id(id: impl Into<String>) -> Result<Self, GatewayError> {
         Ok(Self {
-            client: Client::new(),
+            client: crate::base::default_client()?,
             id: id.into(),
         })
     }

@@ -161,6 +161,121 @@ pub struct ToolSpec {
     /// (ephemeral). Empty ⇒ the tool needs no credentials.
     #[serde(default)]
     pub credentials: Vec<String>,
+    /// When `true`, an argument-validation failure is fed back to the model
+    /// as a tool result so it can correct itself and retry (gh#100/#101),
+    /// instead of ending the node. Default `false` (fail loud).
+    #[serde(default)]
+    pub llm_retry_on_failure: bool,
+}
+
+impl ToolSpec {
+    /// Validate call `args` against `input_schema` (gh#100): `args` must be
+    /// an object, every `required` field must be present, and every present
+    /// property with a declared `type` must have it (plus `enum` membership).
+    /// A minimal JSON-Schema subset — deliberately small so it never
+    /// rejects a call the tool itself would accept. Returns `Err(detail)`
+    /// naming the exact fields, for the caller's correction loop.
+    pub fn validate_args(&self, args: &serde_json::Value) -> Result<(), String> {
+        validate_args_against_schema(self.name(), &self.input_schema, args)
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Shared validator (see [`ToolSpec::validate_args`]).
+pub fn validate_args_against_schema(
+    tool: &str,
+    schema: &serde_json::Value,
+    args: &serde_json::Value,
+) -> Result<(), String> {
+    let obj = args.as_object().ok_or_else(|| {
+        format!(
+            "{tool}: arguments must be a JSON object, got {}",
+            json_type_name(args)
+        )
+    })?;
+    let schema_obj = schema.as_object();
+    let properties = schema_obj
+        .and_then(|s| s.get("properties"))
+        .and_then(|p| p.as_object());
+    let required: Vec<&str> = schema_obj
+        .and_then(|s| s.get("required"))
+        .and_then(|r| r.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let mut problems: Vec<String> = Vec::new();
+    for field in &required {
+        if !obj.contains_key(*field) {
+            problems.push(format!("missing required field '{field}'"));
+        }
+    }
+    if let Some(props) = properties {
+        for (field, value) in obj {
+            let Some(prop_schema) = props.get(field) else {
+                continue;
+            };
+            if let Some(err) = check_value(field, value, prop_schema) {
+                problems.push(err);
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+fn json_type_name(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+fn check_value(
+    field: &str,
+    value: &serde_json::Value,
+    schema: &serde_json::Value,
+) -> Option<String> {
+    let schema_obj = schema.as_object()?;
+    if let Some(allowed) = schema_obj.get("enum").and_then(|e| e.as_array())
+        && !allowed.contains(value)
+    {
+        return Some(format!(
+            "field '{field}' must be one of {}, got {value}",
+            allowed
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let expected = schema_obj.get("type").and_then(|t| t.as_str())?;
+    let ok = match expected {
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.is_number() && value.as_i64().is_some(),
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "null" => value.is_null(),
+        _ => true, // unknown type name: do not reject (never stricter than the tool)
+    };
+    if ok {
+        None
+    } else {
+        Some(format!(
+            "field '{field}' must be a {expected}, got {}",
+            json_type_name(value)
+        ))
+    }
 }
 
 /// A capability declaration — used BOTH as a tool's required needs
@@ -1920,6 +2035,7 @@ mod tests {
             permissions: Permissions::default(),
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
 
@@ -2064,6 +2180,7 @@ mod tests {
             permissions: need,
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
 

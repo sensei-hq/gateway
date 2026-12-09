@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use kernel::types::cost::TokenUsage;
 use kernel::types::request::{
-    MediaAttachment, MediaSource, Message, MessageContent, MessageRole, StreamingToolCall,
-    ToolDefinition,
+    MediaAttachment, MediaSource, Message, MessageContent, MessageRole, ResponseFormat,
+    StreamingToolCall, ToolChoice, ToolDefinition,
 };
 
 // ---------------------------------------------------------------------------
@@ -31,12 +31,85 @@ pub(super) struct ChatCompletionRequest {
     pub(super) max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) stop: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) seed: Option<u64>,
     pub(super) stream: bool,
+    /// `{include_usage: true}` on streams so the terminal chunk carries
+    /// usage (gh#103) — without it `calculate_cost` / budget watches
+    /// under-count. Omitted for non-stream requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) stream_options: Option<StreamOptions>,
     /// Tool / function definitions the model may call. Wrapped in
     /// `{type: "function", function: {…}}` per OpenAI's wire shape;
     /// omitted entirely when no tools are configured for this turn.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) tools: Vec<ChatTool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) tool_choice: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) response_format: Option<ResponseFormatWire>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct StreamOptions {
+    pub(super) include_usage: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(super) enum ResponseFormatWire {
+    JsonObject {
+        #[serde(rename = "type")]
+        ty: &'static str,
+    },
+    JsonSchema {
+        #[serde(rename = "type")]
+        ty: &'static str,
+        json_schema: JsonSchemaBody,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct JsonSchemaBody {
+    name: String,
+    schema: serde_json::Value,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    strict: bool,
+}
+
+/// Gateway `ResponseFormat` → OpenAI `response_format` wire value.
+pub(super) fn to_response_format(f: &ResponseFormat) -> ResponseFormatWire {
+    match f {
+        ResponseFormat::JsonObject => ResponseFormatWire::JsonObject { ty: "json_object" },
+        ResponseFormat::JsonSchema {
+            name,
+            schema,
+            strict,
+        } => ResponseFormatWire::JsonSchema {
+            ty: "json_schema",
+            json_schema: JsonSchemaBody {
+                name: name.clone(),
+                schema: schema.clone(),
+                strict: *strict,
+            },
+        },
+    }
+}
+
+/// Gateway `ToolChoice` → OpenAI `tool_choice` wire value (gh#97).
+pub(super) fn to_tool_choice(c: &ToolChoice) -> serde_json::Value {
+    match c {
+        ToolChoice::Auto => serde_json::json!("auto"),
+        ToolChoice::None => serde_json::json!("none"),
+        ToolChoice::Required => serde_json::json!("required"),
+        ToolChoice::Specific(name) => {
+            serde_json::json!({"type": "function", "function": {"name": name}})
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -515,8 +588,14 @@ mod tests {
             messages: chat_messages,
             max_tokens: Some(1024),
             temperature: Some(0.7),
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
             stream: false,
+            stream_options: None,
             tools: Vec::new(),
+            tool_choice: None,
+            response_format: None,
         };
 
         let json = serde_json::to_value(&body).unwrap();
@@ -700,8 +779,14 @@ mod tests {
             messages: build_chat_messages(&messages, &None),
             max_tokens: None,
             temperature: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
             stream: false,
+            stream_options: None,
             tools: build_tools(&tools),
+            tool_choice: None,
+            response_format: None,
         };
         let json = serde_json::to_value(&body).unwrap();
         let arr = json["tools"].as_array().unwrap();

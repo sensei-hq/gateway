@@ -281,7 +281,15 @@ fn order_group(
     let mut pool: Vec<(f64, SelectedModel)> = Vec::new();
 
     for m in group {
-        let cost = m.cost_estimate.as_ref().map(|c| c.estimated).unwrap_or(0.0);
+        // `None` (unpriced) is UNKNOWN, not free (gh#107): it never enters
+        // the weighted draw. An explicit zero price IS free; an absent price
+        // is not a price at all and goes last (Weight::Zero) like a dead
+        // endpoint. Non-finite estimates are fenced the same way.
+        let unpriced = m.cost_estimate.is_none();
+        let cost = match m.cost_estimate.as_ref() {
+            Some(c) if c.estimated.is_finite() => c.estimated,
+            _ => f64::INFINITY,
+        };
         // Bound once and reused for both the port lookup and the record, so the
         // recorded endpoint is by construction the key the reading was taken
         // under — and so a selection does not allocate the same string twice.
@@ -321,7 +329,12 @@ fn order_group(
             .filter(|s| s.verdict_samples >= ctx.min_samples)
             .map(|s| s.success_rate);
         let reliability = measured.unwrap_or(1.0);
-        let classified = classify(cost, reliability);
+        // Unpriced never draws (gh#107): Weight::Zero regardless of cost.
+        let classified = if unpriced {
+            Weight::Zero
+        } else {
+            classify(cost, reliability)
+        };
         weights.push(CandidateWeight {
             endpoint,
             reliability: measured,
@@ -386,8 +399,9 @@ fn order_group(
 /// group. That is the documented meaning of an explicit `sort`: load balancing
 /// switches off and the router tries candidates strictly in the named order.
 ///
-/// `cost_estimate: None` is treated as free, matching `BudgetGate`'s reading
-/// that an unpriced model costs nothing.
+/// `cost_estimate: None` (unpriced) sorts LAST, matching `BudgetGate`'s
+/// reading that unpriced is unknown, not free (gh#107): a misconfigured or
+/// unpriced model must never win the cheapest slot.
 pub struct PriceStrategy;
 
 /// The sort key for one candidate.
@@ -400,12 +414,15 @@ pub struct PriceStrategy;
 /// which the `.then(priority)` tiebreak does NOT rescue, since equal priorities
 /// are exactly the load-balancing case an explicit `sort` permits.
 ///
-/// `+inf` rather than `0.0` deliberately: `None` is free, but an unusable price
-/// is not a price at all, and treating it as free would let a broken price win
-/// the CHEAPEST slot — a budget hazard rather than a neutral default.
+/// `+inf` rather than `0.0` deliberately: an unusable or ABSENT price is
+/// not a price at all, and treating it as free would let a broken or
+/// unpriced model win the CHEAPEST slot — a budget hazard rather than a
+/// neutral default (gh#107).
 fn price_key(m: &SelectedModel) -> f64 {
-    let c = m.cost_estimate.as_ref().map(|c| c.estimated).unwrap_or(0.0);
-    if c.is_finite() { c } else { f64::INFINITY }
+    match m.cost_estimate.as_ref() {
+        Some(c) if c.estimated.is_finite() => c.estimated,
+        _ => f64::INFINITY,
+    }
 }
 
 impl RoutingStrategy for PriceStrategy {
@@ -590,6 +607,9 @@ mod tests {
             max_output_tokens: 0,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         };
         SelectedModel {
             model: model.to_string(),
@@ -804,7 +824,9 @@ mod tests {
         for seed in 0..256u64 {
             for free_first in [false, true] {
                 let priced = sm_cost("priced", 1, Some(0.000_001));
-                let free = sm_cost("free", 1, None);
+                // Explicit-zero is free; `None` (unpriced) is unknown and
+                // goes last now (gh#107) — so this fixture uses Some(0.0).
+                let free = sm_cost("free", 1, Some(0.0));
                 let mut v = if free_first {
                     vec![free, priced]
                 } else {
@@ -813,6 +835,30 @@ mod tests {
                 let rng = SplitMix64::seeded(seed);
                 GroupedWeightedStrategy.order(&mut v, &test_ctx(&NoPerformance, &rng));
                 assert_eq!(v[0].model, "free", "seed {seed}, free_first {free_first}");
+            }
+        }
+    }
+
+    /// gh#107: an UNPRICED candidate never leads a price-weighted group —
+    /// unknown is not free, so it goes last where a priced one would lead.
+    #[test]
+    fn an_unpriced_candidate_never_leads_its_group() {
+        for seed in [0u64, 7, 42, 255] {
+            for unpriced_first in [false, true] {
+                let priced = sm_cost("priced", 1, Some(0.000_001));
+                let unpriced = sm_cost("unpriced", 1, None);
+                let mut v = if unpriced_first {
+                    vec![unpriced, priced]
+                } else {
+                    vec![priced, unpriced]
+                };
+                let rng = SplitMix64::seeded(seed);
+                GroupedWeightedStrategy.order(&mut v, &test_ctx(&NoPerformance, &rng));
+                assert_eq!(
+                    v[0].model, "priced",
+                    "seed {seed}, unpriced_first {unpriced_first}: unpriced must not lead"
+                );
+                assert_eq!(v[1].model, "unpriced");
             }
         }
     }
@@ -1148,7 +1194,8 @@ mod tests {
         let mut v = vec![
             sm_cost("dear_but_first", 1, Some(10.0)),
             sm_cost("cheap_but_last", 9, Some(0.1)),
-            sm_cost("free_but_middle", 5, None),
+            // Explicit zero is free (leads); `None` would now sort last.
+            sm_cost("free_but_middle", 5, Some(0.0)),
         ];
         PriceStrategy.order(&mut v, &test_ctx(&NoPerformance, &rng));
         assert_eq!(
@@ -1170,12 +1217,12 @@ mod tests {
         assert_eq!(names(&v), vec!["first", "second"]);
     }
 
-    /// An unpriced candidate is FREE, matching `BudgetGate`'s reading and
-    /// `GroupedWeightedStrategy`'s. Asserted in BOTH input orders so no
-    /// fixed-index or stable-sort coincidence can satisfy it — that exact
-    /// coincidence hid a broken free-first classification in Task 7.
+    /// gh#107: an unpriced candidate sorts LAST, matching `BudgetGate`'s
+    /// reading and `GroupedWeightedStrategy`'s — unknown is not cheap.
+    /// Asserted in BOTH input orders so no fixed-index or stable-sort
+    /// coincidence can satisfy it.
     #[test]
-    fn price_sort_puts_an_unpriced_candidate_first_in_both_input_orders() {
+    fn price_sort_puts_an_unpriced_candidate_last_in_both_input_orders() {
         for unpriced_first in [true, false] {
             let rng = SplitMix64::seeded(7);
             let mut v = if unpriced_first {
@@ -1192,8 +1239,8 @@ mod tests {
             PriceStrategy.order(&mut v, &test_ctx(&NoPerformance, &rng));
             assert_eq!(
                 names(&v),
-                vec!["unpriced", "cheap"],
-                "unpriced_first {unpriced_first}: an unpriced candidate costs nothing and leads"
+                vec!["cheap", "unpriced"],
+                "unpriced_first {unpriced_first}: an unpriced candidate is unknown and sorts last"
             );
         }
     }
@@ -1771,14 +1818,15 @@ mod tests {
         );
     }
 
-    /// Mi1 — `None` means free, i.e. EQUAL to an explicit `Some(0.0)` with
-    /// priority deciding between them. Every earlier fixture pitted `None`
-    /// against a POSITIVE price, so `unwrap_or(-1.0)` — "unpriced beats even
-    /// free" — passed them all.
+    /// gh#107 — `None` (unknown) is NOT equal to an explicit `Some(0.0)`
+    /// (free): the explicit zero sorts first and the unpriced sort last,
+    /// ordered by authored priority among themselves. Every earlier
+    /// fixture pitted `None` against a POSITIVE price, so
+    /// `unwrap_or(-1.0)` — "unpriced beats even free" — passed them all.
     ///
     /// Two unpriced candidates, so their relative order is pinned too.
     #[test]
-    fn unpriced_ties_with_an_explicit_zero_price() {
+    fn unpriced_sorts_after_an_explicit_zero_price() {
         for unpriced_first in [true, false] {
             let rng = SplitMix64::seeded(7);
             let mut v = if unpriced_first {
@@ -1798,9 +1846,8 @@ mod tests {
             assert_eq!(
                 names(&v),
                 vec!["explicit_zero_early", "unpriced_mid", "unpriced_late"],
-                "unpriced_first {unpriced_first}: unpriced is free, so it TIES \
-                 an explicit 0.0 and authored priority decides — it does not \
-                 outrank it"
+                "unpriced_first {unpriced_first}: explicit 0.0 is free and leads; \
+                 unpriced is unknown and sorts last by priority"
             );
         }
     }

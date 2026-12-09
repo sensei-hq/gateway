@@ -11,6 +11,31 @@ pub struct CircuitBreakerConfig {
     pub timeout: Duration,
     /// Number of consecutive successes in HalfOpen before closing the circuit.
     pub half_open_max_requests: usize,
+    /// Max concurrent probes admitted while HalfOpen (gh#108). Without a
+    /// bound, every concurrent request probes at once after a timeout
+    /// (a probe stampede against a just-recovering endpoint). Each
+    /// admitted probe holds one slot until it records success or failure.
+    pub max_half_open_probes: usize,
+    /// Max tracked endpoints; over it, idle `Closed` entries are evicted on
+    /// the write path (gh#108), matching the cooldown/lockout stores'
+    /// `DEFAULT_EVICTION_CAP`. Active (Open/HalfOpen or counting failures)
+    /// entries are never evicted.
+    ///
+    /// # Scoped decisions (gh#108)
+    ///
+    /// One global config for all endpoints is retained. Per-endpoint/per-
+    /// router overrides were considered: endpoint keys are
+    /// `"router:model"` strings that do not exist until selection, so a
+    /// per-endpoint table would key on a post-selection identity — the
+    /// natural key is router, and router-scoped breaker config is a
+    /// follow-up, not something to invent here.
+    ///
+    /// Same-endpoint bounded retry for transient errors and revisiting
+    /// terminal-error chain behaviour per-credential (auth/credit stopping
+    /// the whole chain walk even when later candidates use different
+    /// credentials) are likewise deferred as separate scoped decisions —
+    /// both change engine walk semantics and need their own slices.
+    pub eviction_cap: usize,
 }
 
 impl Default for CircuitBreakerConfig {
@@ -19,6 +44,8 @@ impl Default for CircuitBreakerConfig {
             threshold: 5,
             timeout: Duration::from_secs(300),
             half_open_max_requests: 3,
+            max_half_open_probes: 3,
+            eviction_cap: crate::resilience::DEFAULT_EVICTION_CAP,
         }
     }
 }
@@ -26,9 +53,18 @@ impl Default for CircuitBreakerConfig {
 /// The three states of a circuit breaker.
 #[derive(Debug)]
 pub enum BreakerState {
-    Closed { failure_count: usize },
-    Open { next_retry: Instant },
-    HalfOpen { success_count: usize },
+    Closed {
+        failure_count: usize,
+    },
+    Open {
+        next_retry: Instant,
+    },
+    HalfOpen {
+        success_count: usize,
+        /// Probes admitted and awaiting their verdict (gh#108). Bounded by
+        /// `max_half_open_probes` so a recovering endpoint is not stampeded.
+        in_flight: usize,
+    },
 }
 
 impl BreakerState {
@@ -62,14 +98,32 @@ impl CircuitBreakerManager {
         }
     }
 
+    /// Evict idle `Closed { failure_count: 0 }` entries when over
+    /// `eviction_cap` (gh#108), matching the other health stores. Active
+    /// state (Open, HalfOpen, or counting failures) is never evicted.
+    fn evict_over_cap(states: &mut HashMap<String, BreakerState>, cap: usize) {
+        if states.len() <= cap {
+            return;
+        }
+        states.retain(|_, s| match s {
+            BreakerState::Closed { failure_count } => *failure_count > 0,
+            _ => true,
+        });
+    }
+
     /// Check whether a request to `endpoint` is allowed.
     ///
     /// - **Closed** — always returns `true`.
     /// - **Open** — returns `false` unless the timeout has expired, in which
     ///   case the state transitions to HalfOpen and returns `true`.
-    /// - **HalfOpen** — returns `true` (probe requests are allowed).
+    /// - **HalfOpen** — returns `true` while a probe slot remains
+    ///   (`in_flight < max_half_open_probes`), taking a slot; `false` once
+    ///   the probe budget is full — the caller waits for a probe verdict
+    ///   rather than stampeding (gh#108). Each admitted probe releases its
+    ///   slot in `record_success` / `record_failure`.
     pub fn can_execute(&self, endpoint: &str) -> bool {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        Self::evict_over_cap(&mut states, self.config.eviction_cap);
         let state = states
             .entry(endpoint.to_string())
             .or_insert(BreakerState::Closed { failure_count: 0 });
@@ -78,13 +132,23 @@ impl CircuitBreakerManager {
             BreakerState::Closed { .. } => true,
             BreakerState::Open { next_retry } => {
                 if Instant::now() >= *next_retry {
-                    *state = BreakerState::HalfOpen { success_count: 0 };
+                    *state = BreakerState::HalfOpen {
+                        success_count: 0,
+                        in_flight: 1,
+                    };
                     true
                 } else {
                     false
                 }
             }
-            BreakerState::HalfOpen { .. } => true,
+            BreakerState::HalfOpen { in_flight, .. } => {
+                if *in_flight < self.config.max_half_open_probes {
+                    *in_flight += 1;
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -104,7 +168,11 @@ impl CircuitBreakerManager {
             BreakerState::Closed { failure_count } => {
                 *failure_count = 0;
             }
-            BreakerState::HalfOpen { success_count } => {
+            BreakerState::HalfOpen {
+                success_count,
+                in_flight,
+            } => {
+                *in_flight = in_flight.saturating_sub(1);
                 *success_count += 1;
                 if *success_count >= self.config.half_open_max_requests {
                     *state = BreakerState::Closed { failure_count: 0 };
@@ -135,7 +203,8 @@ impl CircuitBreakerManager {
                     };
                 }
             }
-            BreakerState::HalfOpen { .. } => {
+            BreakerState::HalfOpen { in_flight, .. } => {
+                *in_flight = in_flight.saturating_sub(1);
                 *state = BreakerState::Open {
                     next_retry: Instant::now() + self.config.timeout,
                 };
@@ -156,8 +225,12 @@ impl CircuitBreakerManager {
             Some(BreakerState::Open { next_retry }) => BreakerState::Open {
                 next_retry: *next_retry,
             },
-            Some(BreakerState::HalfOpen { success_count }) => BreakerState::HalfOpen {
+            Some(BreakerState::HalfOpen {
+                success_count,
+                in_flight,
+            }) => BreakerState::HalfOpen {
                 success_count: *success_count,
+                in_flight: *in_flight,
             },
             None => BreakerState::Closed { failure_count: 0 },
         }
@@ -209,6 +282,7 @@ mod tests {
             threshold,
             timeout: Duration::from_millis(timeout_ms),
             half_open_max_requests: 3,
+            ..Default::default()
         })
     }
 
@@ -414,6 +488,63 @@ mod tests {
             assert!(mgr.open_until("ep1").is_some());
             // Blocked, so the state must remain Open (no expired timeout to consume).
             assert_eq!(mgr.get_state("ep1").name(), "open");
+        }
+
+        /// gh#108: half-open admits only `max_half_open_probes` concurrent
+        /// probes — further `can_execute` calls are refused until a probe
+        /// records its verdict.
+        #[test]
+        fn half_open_probe_budget_is_bounded() {
+            let mgr = CircuitBreakerManager::new(CircuitBreakerConfig {
+                threshold: 1,
+                timeout: Duration::from_millis(0),
+                half_open_max_requests: 3,
+                max_half_open_probes: 2,
+                ..Default::default()
+            });
+            mgr.can_execute("ep1");
+            mgr.record_failure("ep1");
+            assert_eq!(mgr.get_state("ep1").name(), "open");
+            // Open -> HalfOpen (first probe takes a slot).
+            assert!(mgr.can_execute("ep1"));
+            assert!(mgr.can_execute("ep1"));
+            assert!(
+                !mgr.can_execute("ep1"),
+                "third concurrent probe must be refused (budget is 2)"
+            );
+            // A verdict frees a slot.
+            mgr.record_success("ep1");
+            assert!(mgr.can_execute("ep1"));
+        }
+
+        /// gh#108: over-cap idle Closed entries are evicted; active ones stay.
+        #[test]
+        fn eviction_drops_idle_closed_over_cap() {
+            let mgr = CircuitBreakerManager::new(CircuitBreakerConfig {
+                threshold: 5,
+                timeout: Duration::from_secs(300),
+                half_open_max_requests: 3,
+                max_half_open_probes: 3,
+                eviction_cap: 2,
+            });
+            // Two idle Closed entries (never failed).
+            mgr.can_execute("idle-a");
+            mgr.can_execute("idle-b");
+            // One active entry with failures counting.
+            mgr.can_execute("active");
+            mgr.record_failure("active");
+            // Touching a new endpoint grows past the cap, evicting idle ones.
+            mgr.can_execute("c");
+            // Active entry survived; idle-a may have been evicted (either
+            // outcome is fine — what matters is active state is kept and the
+            // map did not grow unboundedly). Re-check active directly.
+            assert!(
+                matches!(
+                    mgr.get_state("active"),
+                    BreakerState::Closed { failure_count: 1 }
+                ),
+                "active (counting) state must survive eviction"
+            );
         }
 
         #[test]

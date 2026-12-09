@@ -6,7 +6,9 @@ use crate::engine::Gateway;
 use crate::types::capability::Capability;
 use crate::types::cost::Cost;
 use crate::types::error::GatewayError;
-use crate::types::request::{InferenceRequest, Message, MessageRole, Payload};
+use crate::types::request::{
+    AudioFormat, InferenceRequest, Message, MessageRole, Payload, RoutingPreferences, SortKey,
+};
 
 // ---------------------------------------------------------------------------
 // Core types
@@ -260,26 +262,86 @@ fn build_step_request(step: &PurposeStep, input_text: &str) -> InferenceRequest 
 
     let messages = vec![Message::text(MessageRole::User, input_text.to_string())];
 
+    // The payload must match the capability or dispatch will reject the
+    // step outright (gh#113). A previous version built a Chat payload for
+    // every capability except Embed, so `transcribe_and_summarize` built a
+    // Chat payload for its STT step — which dispatch rejects — and the
+    // builtin could not work as written.
     let payload = match &step.capability {
         Capability::TextEmbed => Payload::Embed {
             texts: vec![input_text.to_string()],
         },
-        // Default: use Chat payload (most flexible for text-based steps)
+        Capability::AudioTranscribe => Payload::Stt {
+            // The step's input is text; treat its bytes as the audio. The
+            // caller hands the source audio bytes as a string (e.g. a
+            // decoded file or a path resolved to bytes upstream). The
+            // default "wav" format maps to `default_audio_format`.
+            audio: input_text.as_bytes().to_vec(),
+            language: None,
+            format: "wav".into(),
+        },
+        Capability::AudioGenerate => Payload::Tts {
+            text: input_text.to_string(),
+            voice: None,
+            speed: None,
+            output_format: AudioFormat::Mp3,
+        },
+        Capability::ImageGenerate => Payload::ImageGenerate {
+            prompt: input_text.to_string(),
+            size: None,
+            quality: None,
+            style: None,
+            n: 1,
+        },
+        Capability::VideoGenerate => Payload::VideoGenerate {
+            prompt: input_text.to_string(),
+            duration_secs: None,
+            resolution: None,
+        },
+        // Chat-family capabilities (and Decision, for which no text payload
+        // is representable here) share the Chat payload.
         _ => Payload::Chat {
             messages,
             system,
             max_tokens: step.max_tokens,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
+    };
+
+    // ModelHint is a routing preference, not just a pin (gh#113). `Specific`
+    // pins the model; the tier hints become per-request `sort` preferences:
+    // Fastest orders by measured latency, Best by measured throughput, and
+    // Balanced keeps the gateway default (price-weighted within priority
+    // groups — there is no "mid-tier" sort key, so the default is the
+    // honest expression of "balanced").
+    let (model, routing) = match &step.model_hint {
+        Some(ModelHint::Specific(model)) => (Some(model.clone()), None),
+        Some(ModelHint::Fastest) => (
+            None,
+            Some(RoutingPreferences {
+                sort: Some(SortKey::Latency),
+                ..Default::default()
+            }),
+        ),
+        Some(ModelHint::Best) => (
+            None,
+            Some(RoutingPreferences {
+                sort: Some(SortKey::Throughput),
+                ..Default::default()
+            }),
+        ),
+        Some(ModelHint::Balanced) | None => (None, None),
     };
 
     InferenceRequest {
         capability: step.capability.clone(),
-        model: match &step.model_hint {
-            Some(ModelHint::Specific(model)) => Some(model.clone()),
-            _ => None, // Let selection service choose
-        },
+        model,
         router: None,
         chain: None,
         payload,
@@ -289,7 +351,9 @@ fn build_step_request(step: &PurposeStep, input_text: &str) -> InferenceRequest 
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
-        routing: None,
+        routing,
+        correlation_id: None,
+        timeout_ms: None,
     }
 }
 
@@ -421,6 +485,9 @@ mod tests {
                 max_output_tokens: 1024,
                 pricing: None,
                 catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
             },
         );
 
@@ -674,6 +741,55 @@ mod tests {
         } else {
             panic!("Expected Embed payload, got {:?}", request.payload);
         }
+    }
+
+    /// gh#113: the transcribe step must carry an Stt payload, not Chat —
+    /// dispatch rejects a Chat payload for the AudioTranscribe capability,
+    /// so the builtin could not work as written.
+    #[test]
+    fn build_step_request_transcribe_builds_stt_payload() {
+        let step = StepBuilder::new(Capability::AudioTranscribe).build();
+        let request = build_step_request(&step, "audio-bytes");
+        assert_eq!(request.capability, Capability::AudioTranscribe);
+        match &request.payload {
+            Payload::Stt { audio, .. } => {
+                assert_eq!(audio, b"audio-bytes");
+            }
+            other => panic!("Expected Stt payload for AudioTranscribe, got {other:?}"),
+        }
+    }
+
+    /// gh#113: tier hints must reach routing as `sort` preferences, not be
+    /// silently ignored (only `Specific` did something before).
+    #[test]
+    fn model_hint_tiers_become_routing_sorts() {
+        let fastest = StepBuilder::new(Capability::TextChat)
+            .model_hint(ModelHint::Fastest)
+            .build();
+        let req = build_step_request(&fastest, "hi");
+        assert!(req.model.is_none());
+        let sort = req.routing.as_ref().and_then(|r| r.sort);
+        assert_eq!(sort, Some(SortKey::Latency), "Fastest must sort by latency");
+
+        let best = StepBuilder::new(Capability::TextChat)
+            .model_hint(ModelHint::Best)
+            .build();
+        let req = build_step_request(&best, "hi");
+        let sort = req.routing.as_ref().and_then(|r| r.sort);
+        assert_eq!(
+            sort,
+            Some(SortKey::Throughput),
+            "Best must sort by throughput"
+        );
+
+        let balanced = StepBuilder::new(Capability::TextChat)
+            .model_hint(ModelHint::Balanced)
+            .build();
+        let req = build_step_request(&balanced, "hi");
+        assert!(
+            req.routing.is_none(),
+            "Balanced keeps the gateway default (no sort preference)"
+        );
     }
 
     // -- builtin_purposes tests --------------------------------------------

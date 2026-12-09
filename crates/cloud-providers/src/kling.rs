@@ -82,7 +82,7 @@ pub struct KlingAdapter {
 impl KlingAdapter {
     pub fn new() -> Result<Self, GatewayError> {
         Ok(Self {
-            client: Client::new(),
+            client: crate::base::default_client()?,
         })
     }
 

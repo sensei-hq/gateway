@@ -1,6 +1,10 @@
 use super::*;
-use crate::selection::SelectedModel;
+use crate::selection::{SelectedModel, SelectionResult};
 use crate::types::config::FallbackTrigger;
+use crate::types::cost::{Cost, CostEstimate};
+use crate::types::trace::{
+    Attempt, CandidateInfo, ExecutionTrace, RoutingDecision, SkippedInfo, TraceStatus,
+};
 
 /// Outcome of one per-attempt step in the fallback-chain walk — the seam a
 /// later plan extends. Lets the top-level `execute` loop read as: for each
@@ -8,9 +12,13 @@ use crate::types::config::FallbackTrigger;
 /// return the response, continue to the next candidate, or break to exhaustion
 /// handling.
 pub(super) enum StepOutcome {
-    /// The candidate produced a terminal response; `execute` returns it.
+    /// The candidate produced a terminal response, together with the ledger row it
+    /// recorded. `execute` returns the response — filling in the routing decision
+    /// and writing the row's trace, neither of which this step can know — and the
+    /// row travels WITH the outcome rather than through a side channel, so the two
+    /// cannot disagree about which call is being described.
     /// Boxed to keep the enum small (the other variants carry no data).
-    Done(Box<InferenceResponse>),
+    Done(Box<(InferenceResponse, InferenceCall)>),
     /// The candidate failed in a way that permits stepping down the chain (no
     /// adapter registered, or an error whose `should_trigger_fallback` is true);
     /// `execute` continues to the next candidate.
@@ -24,6 +32,10 @@ impl super::Gateway {
     /// Execute an inference request, walking the fallback chain on failure.
     ///
     /// Returns `GatewayError::NotConfigured` if no config has been set.
+    ///
+    /// gh#39: the qlty complexity smell here is accepted — the numbered steps
+    /// (select → validate → walk) are the readability. The per-attempt step
+    /// already lives in `attempt_candidate`.
     #[tracing::instrument(
         skip(self, request),
         fields(capability = ?request.capability, chain = ?request.chain)
@@ -49,6 +61,11 @@ impl super::Gateway {
                 .map_err(|message| GatewayError::InvalidRequest { message })?;
         }
 
+        // One ordering per call. Refused here, before any candidate is gated or
+        // tried, so the caller hears about its own contradiction instead of
+        // getting an order it cannot account for (see `engine::util::validate_routing`).
+        super::util::validate_routing(request.routing.as_ref())?;
+
         // 2. Build SelectionCriteria from request. TWO size estimates over one payload,
         // for two gates that want opposite biases: `input_tokens` is the cost figure the
         // `BudgetGate` prices from, and `input_tokens_pessimistic` is the window figure
@@ -58,6 +75,31 @@ impl super::Gateway {
         // `tests::the_engine_selects_on_the_pessimistic_estimate_not_the_cost_one`.
         let input_tokens = estimate_input_tokens(&request.payload);
         let input_tokens_pessimistic = estimate_input_tokens_pessimistic(&request.payload);
+        // The request's output cap feeds the budget estimate (gh#107): price
+        // the output the caller will actually buy, not the model ceiling.
+        let max_output_tokens = match &request.payload {
+            crate::types::request::Payload::Chat { max_tokens, .. } => *max_tokens,
+            _ => None,
+        };
+        // Feature needs for the capability gate (gh#97/#103): schema-constrained,
+        // tool-bearing, or image-bearing requests only admit models that honor them.
+        let (needs_structured_output, needs_tool_calling, needs_vision) = match &request.payload {
+            crate::types::request::Payload::Chat {
+                messages,
+                response_format,
+                tools,
+                ..
+            } => {
+                use crate::types::request::MediaAttachment;
+                let has_image = messages.iter().any(|m| {
+                    m.attachments
+                        .iter()
+                        .any(|a| matches!(a, MediaAttachment::Image { .. }))
+                });
+                (response_format.is_some(), !tools.is_empty(), has_image)
+            }
+            _ => (false, false, false),
+        };
         let criteria = SelectionCriteria {
             capability: request.capability.clone(),
             model: request.model.clone(),
@@ -66,6 +108,10 @@ impl super::Gateway {
             budget: request.budget,
             input_tokens: Some(input_tokens),
             input_tokens_pessimistic: Some(input_tokens_pessimistic),
+            max_output_tokens,
+            needs_structured_output,
+            needs_tool_calling,
+            needs_vision,
             // One of the TWO sites (with `stream.rs`) where a caller's routing
             // preferences enter selection. `None` here made the whole of
             // SP-ROUTE-1 inert with a green suite — `only`/`ignore` never
@@ -147,7 +193,8 @@ impl super::Gateway {
                 )
                 .await
             {
-                StepOutcome::Done(mut response) => {
+                StepOutcome::Done(boxed) => {
+                    let (mut response, call) = *boxed;
                     // AC10 — carry the routing decision out to the caller.
                     // `attempt_candidate` sees one candidate and cannot know why
                     // that candidate came first, so the attachment belongs here,
@@ -156,7 +203,28 @@ impl super::Gateway {
                     // and read by nobody. Pinned by
                     // `tests::the_routing_decision_reaches_the_inference_response`.
                     response.routing = result.decision.clone();
-                    return Ok(*response);
+                    // The trace, written here for the same reason the decision is
+                    // attached here: it needs that decision AND the row the walk just
+                    // recorded, and this is the only place both exist. Pinned by
+                    // `decision_tests::a_recorded_trace_carries_the_ranking_revision_and_the_filtered_models`.
+                    self.record_trace(build_trace(
+                        &call,
+                        &result,
+                        TraceOutcome {
+                            status: if response.success {
+                                TraceStatus::Success
+                            } else {
+                                TraceStatus::Failed
+                            },
+                            attempts: &response.attempts,
+                            estimated_cost: response.estimated_cost.clone(),
+                            actual_cost: response.actual_cost.clone(),
+                            routing: response.routing.clone(),
+                        },
+                        request.correlation_id.as_deref(),
+                    ))
+                    .await;
+                    return Ok(response);
                 }
                 StepOutcome::FallBack => continue,
                 StepOutcome::Stop => break,
@@ -219,9 +287,15 @@ impl super::Gateway {
         );
 
         // Best-effort record of the failed terminal call (observability + request
-        // counting), attributed to the last attempted candidate.
+        // counting), attributed to the last attempted candidate — and its trace,
+        // because a call that never reached a candidate is the one whose
+        // explanation is hardest to reconstruct afterwards: the ledger row names
+        // only the last error, `order` is what it WOULD have tried, and the
+        // withheld list is the only record of what the gates refused. Both lists
+        // are the walk's own outcome, not a response's — an exhausted walk has no
+        // response to read them from (see [`TraceOutcome`]).
         if let Some(last) = attempts.last() {
-            self.record_call(InferenceCall {
+            let call = InferenceCall {
                 id: Uuid::new_v4(),
                 session_id: None,
                 project_id: None,
@@ -241,7 +315,24 @@ impl super::Gateway {
                 recorded_at: Utc::now(),
                 subject_id: request.auth.as_ref().map(|a| a.subject_id),
                 tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
-            })
+                run_id: None,
+            };
+            self.record_call(&call).await;
+            self.record_trace(build_trace(
+                &call,
+                &result,
+                TraceOutcome {
+                    status: TraceStatus::Failed,
+                    attempts: &attempts,
+                    // Nothing was served, so there is no cost to report: the walk's
+                    // per-attempt costs stay on `attempts`, where a failed attempt's
+                    // own `cost` is `None` too. A zero here would read as "free".
+                    estimated_cost: None,
+                    actual_cost: None,
+                    routing: result.decision.clone(),
+                },
+                request.correlation_id.as_deref(),
+            ))
             .await;
         }
 
@@ -273,6 +364,11 @@ impl super::Gateway {
     /// to the next candidate or stop. Pushes each attempt onto `attempts` in the
     /// same order/content the inline loop did. The per-attempt seam a later plan
     /// extends.
+    ///
+    /// `StepOutcome::Done` carries the row a successful attempt persisted, because
+    /// `execute` — not this function — writes the call's trace: the trace needs the
+    /// routing decision, which does not exist until the walk is over (see
+    /// [`build_trace`]).
     pub(super) async fn attempt_candidate(
         &self,
         request: &InferenceRequest,
@@ -319,9 +415,25 @@ impl super::Gateway {
         // Dispatch by capability to the matching registry map + typed method.
         // `None` means no adapter is registered for this router+capability —
         // handled the same as the legacy no-adapter-registered path below.
-        let outcome = self
-            .dispatch_capability(request, &candidate.router, model, cfg)
-            .await;
+        // A per-request deadline (gh#96) bounds the attempt: an overrun ends
+        // as GatewayError::Timeout and walks the chain like any timeout.
+        let outcome = match request.timeout_ms {
+            Some(ms) => {
+                let fut = self.dispatch_capability(request, &candidate.router, model, cfg);
+                match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
+                    Ok(o) => o,
+                    Err(_) => Some(Err(GatewayError::Timeout {
+                        adapter: candidate.router.clone(),
+                        model: candidate.model.clone(),
+                        duration_ms: ms,
+                    })),
+                }
+            }
+            None => {
+                self.dispatch_capability(request, &candidate.router, model, cfg)
+                    .await
+            }
+        };
 
         let outcome = match outcome {
             Some(o) => o,
@@ -378,10 +490,11 @@ impl super::Gateway {
                     candidate.model_config.pricing.as_ref(),
                     response.usage.clone(),
                 ) {
-                    response.actual_cost = Some(Cost::from_usage(
+                    response.actual_cost = Some(Cost::from_usage_with_fee(
                         &usage,
                         pricing.input_per_1k,
                         pricing.output_per_1k,
+                        pricing.per_request.unwrap_or(0.0),
                     ));
                 }
 
@@ -414,7 +527,7 @@ impl super::Gateway {
                 // Best-effort record of the successful terminal call so
                 // burn-rate/spend (and, on the AUTH track, quota) have data.
                 let usage = response.usage.as_ref();
-                self.record_call(InferenceCall {
+                let call = InferenceCall {
                     id: Uuid::new_v4(),
                     session_id: None,
                     project_id: None,
@@ -434,10 +547,13 @@ impl super::Gateway {
                     recorded_at: Utc::now(),
                     subject_id: request.auth.as_ref().map(|a| a.subject_id),
                     tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
-                })
-                .await;
+                    run_id: None,
+                };
+                self.record_call(&call).await;
 
-                StepOutcome::Done(Box::new(response))
+                // The row rides the outcome so `execute` can link this call's trace
+                // to it — see the variant's own note.
+                StepOutcome::Done(Box::new((response, call)))
             }
             Err(err) => {
                 let duration_ms = start.elapsed().as_millis() as u64;
@@ -497,5 +613,105 @@ impl super::Gateway {
                 }
             }
         }
+    }
+}
+
+/// What a call's own record contributes to its trace, beyond the selection detail
+/// [`build_trace`] reads from `result`.
+///
+/// Two callers, and they cannot share one value: a served call has an
+/// [`InferenceResponse`] (its attempts, its costs, the routing decision attached to
+/// it), while an exhausted walk has attempts and the order it was handed but **no
+/// response at all**. Reusing one builder over a fabricated response would put a
+/// zero next to `TraceStatus::Failed` — "this failed call cost $0.00" — and invite a
+/// reader to trust the rest of its fields.
+struct TraceOutcome<'a> {
+    /// Whether a candidate answered. The trace's own statement, and the reader's
+    /// first question: a failed trace is the only one whose `attempts` are all
+    /// failures.
+    status: TraceStatus,
+    /// Every step the walk took, in order — the record "what did it try" as
+    /// opposed to `routing.order`'s "what would it try".
+    attempts: &'a [Attempt],
+    /// The pre-call estimate selection priced, when a response carried one.
+    estimated_cost: Option<CostEstimate>,
+    /// What the provider actually charged. `None` for an exhausted walk: nothing
+    /// was served, so there is no cost — not a zero cost.
+    actual_cost: Option<Cost>,
+    /// The order selection handed the walk. `None` when no strategy ran (a direct
+    /// router+model call orders nothing); kept `None` rather than invented, because
+    /// a `Some` here claims a strategy made a decision about this call.
+    routing: Option<RoutingDecision>,
+}
+
+/// Snapshot one recorded call as an [`ExecutionTrace`], linked to the ledger row
+/// `call` names.
+///
+/// **The production writer `ExecutionTrace` did not have.** Every field of that
+/// struct was previously unfilled because nothing in the workspace built one
+/// outside a test helper; SP-ROUTE-1 shipped `ExecutionTrace::routing` as forward
+/// provision and said so. The engine is the only place that can fill it: the
+/// `candidates` and `skipped` lists are selection's own detail (a store decorator
+/// and an API route both never see them), and `routing` is the decision `execute`
+/// attaches to the response immediately before calling this — which is what makes
+/// the ranking's CATEGORY and REVISION durable per call rather than only in a boot
+/// log.
+///
+/// Called for BOTH outcomes a walk can reach: a served candidate, and an exhausted
+/// chain. A failed call is not a lesser trace — it is the one where the order and
+/// the attempts are all a reader has, since there is no winner to ask about.
+///
+/// `request_id` is the call's own id, matching the API's
+/// `routes::chat::build_trace`: this describes deliberately the same call the
+/// sibling ledger row records, not a second event. The two are linked explicitly
+/// by `inference_call_id` for the readers that walk from a call to its trace.
+fn build_trace(
+    call: &InferenceCall,
+    result: &SelectionResult,
+    outcome: TraceOutcome<'_>,
+    correlation_id: Option<&str>,
+) -> StoredTrace {
+    let created_at = call.recorded_at;
+    let trace = ExecutionTrace {
+        // Caller's id when set (gh#106: links the trace back to the
+        // orchestrator run/effect), else the ledger row's own id.
+        request_id: correlation_id
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| call.id.to_string()),
+        capability: call.capability.clone(),
+        status: outcome.status,
+        // The call's own figure rather than a second measurement, so the trace and
+        // the row it describes cannot disagree about how long the call took.
+        duration_ms: call.duration_ms,
+        candidates: result
+            .all_candidates
+            .iter()
+            .map(|c| CandidateInfo {
+                model: c.model.clone(),
+                router: c.router.clone(),
+                priority: c.priority,
+            })
+            .collect(),
+        skipped: result
+            .skipped
+            .iter()
+            .map(|s| SkippedInfo {
+                model: s.model.clone(),
+                router: s.router.clone(),
+                reason: s.reason.to_string(),
+            })
+            .collect(),
+        attempts: outcome.attempts.to_vec(),
+        estimated_cost: outcome.estimated_cost,
+        actual_cost: outcome.actual_cost,
+        // PROPAGATE, never default: this is the field's whole reason to exist.
+        routing: outcome.routing,
+        created_at,
+    };
+    StoredTrace {
+        id: Uuid::new_v4(),
+        inference_call_id: Some(call.id),
+        trace,
+        created_at,
     }
 }

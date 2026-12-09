@@ -1,6 +1,6 @@
 [package]
 name = "sensei-gateway"
-version = "0.12.0"
+version = "0.14.0"
 edition = "2024"
 description = "LLM inference routing engine — fallback chains, circuit breaker, budget management"
 license = "MIT"
@@ -20,6 +20,10 @@ local-llama-cpp = ["local", "local-engine/llama-cpp"]
 local-fastembed = ["local", "local-engine/fastembed"]
 local-ort = ["local", "local-engine/ort"]
 local-kokoro = ["local", "local-engine/kokoro"]
+# Per-call metrics counters (gh#106): `gateway.calls` by status. Export via
+# any `metrics` recorder (e.g. Prometheus); OTel export is via `tracing`
+# spans (set up an OpenTelemetry subscriber — no extra feature needed).
+metrics = ["dep:metrics"]
 
 [dependencies]
 # Ergonomic `stream! { ... yield ev; ... }` macro used by
@@ -38,6 +42,7 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
+metrics = { version = "0.24", optional = true }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]

@@ -2,16 +2,18 @@
 //! Converse request types.
 
 use aws_sdk_bedrockruntime::types::{
-    ContentBlock, ConversationRole, ImageBlock, ImageFormat, ImageSource, Message, S3Location,
-    SystemContentBlock, Tool, ToolConfiguration, ToolInputSchema, ToolResultBlock,
-    ToolResultContentBlock, ToolSpecification, ToolUseBlock,
+    AnyToolChoice, AutoToolChoice, ContentBlock, ConversationRole, ImageBlock, ImageFormat,
+    ImageSource, Message, S3Location, SpecificToolChoice, SystemContentBlock, Tool, ToolChoice,
+    ToolConfiguration, ToolInputSchema, ToolResultBlock, ToolResultContentBlock, ToolSpecification,
+    ToolUseBlock,
 };
 use aws_smithy_types::Blob;
 use base64::Engine;
 
 use kernel::types::error::GatewayError;
 use kernel::types::request::{
-    MediaAttachment, MediaSource, Message as GwMessage, MessageContent, MessageRole, ToolDefinition,
+    MediaAttachment, MediaSource, Message as GwMessage, MessageContent, MessageRole,
+    ToolChoice as GwToolChoice, ToolDefinition,
 };
 
 use super::super::{ADAPTER_ID, BedrockAdapter};
@@ -214,11 +216,34 @@ fn image_format_from_mime(mime: Option<&str>) -> Option<ImageFormat> {
 /// [`ToolConfiguration`]. Returns `None` for an empty definition
 /// list so the caller can skip setting `tool_config` on the request
 /// entirely (Bedrock rejects an empty toolConfig).
-pub(crate) fn build_tool_config(tools: &[ToolDefinition]) -> Option<ToolConfiguration> {
-    if tools.is_empty() {
+/// Tool config plus `tool_choice` (gh#97). `ToolChoice::None`
+/// strips tools entirely (Bedrock has no "none" choice — omitting
+/// tool_config forbids calls); `None` (absent gateway choice) leaves the
+/// provider default.
+pub(crate) fn build_tool_config_with_choice(
+    tools: &[ToolDefinition],
+    choice: Option<&GwToolChoice>,
+) -> Option<ToolConfiguration> {
+    if tools.is_empty() || matches!(choice, Some(GwToolChoice::None)) {
         return None;
     }
     let mut builder = ToolConfiguration::builder();
+    let bedrock_choice = match choice {
+        Some(GwToolChoice::Auto) | None => {
+            Some(ToolChoice::Auto(AutoToolChoice::builder().build()))
+        }
+        Some(GwToolChoice::Required) => Some(ToolChoice::Any(AnyToolChoice::builder().build())),
+        Some(GwToolChoice::Specific(name)) => Some(ToolChoice::Tool(
+            SpecificToolChoice::builder()
+                .name(name.clone())
+                .build()
+                .ok()?,
+        )),
+        Some(GwToolChoice::None) => None, // handled above
+    };
+    if let Some(c) = bedrock_choice {
+        builder = builder.tool_choice(c);
+    }
     for t in tools {
         let mut spec = ToolSpecification::builder()
             .name(t.name.clone())
@@ -358,7 +383,7 @@ mod tests {
 
     #[test]
     fn build_tool_config_returns_none_for_empty_definition_list() {
-        assert!(build_tool_config(&[]).is_none());
+        assert!(build_tool_config_with_choice(&[], None).is_none());
     }
 
     #[test]
@@ -379,7 +404,7 @@ mod tests {
                 input_schema: serde_json::json!({"type": "object"}),
             },
         ];
-        let cfg = build_tool_config(&defs).expect("non-empty config");
+        let cfg = build_tool_config_with_choice(&defs, None).expect("non-empty config");
         let tools = cfg.tools();
         assert_eq!(tools.len(), 2);
         let Tool::ToolSpec(spec0) = &tools[0] else {

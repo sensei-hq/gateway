@@ -24,7 +24,7 @@ mod response;
 
 // Re-exported so the parent `bedrock` module keeps importing these from
 // `convert::…` exactly as before the split.
-pub(super) use request::{build_messages, build_system, build_tool_config};
+pub(super) use request::{build_messages, build_system, build_tool_config_with_choice};
 pub(super) use response::{chunk_from_event, extract_text, extract_tool_calls, map_sdk_error};
 
 /// Recursively convert a [`serde_json::Value`] into an

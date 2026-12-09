@@ -104,7 +104,7 @@ impl OpenAIAdapter {
     /// router id.
     pub fn with_id(id: impl Into<String>) -> Result<Self, GatewayError> {
         Ok(Self {
-            client: Client::new(),
+            client: crate::base::default_client()?,
             id: id.into(),
         })
     }
@@ -523,6 +523,11 @@ mod tests {
             max_tokens: Some(64),
             temperature: Some(0.3),
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
 
         let response = adapter.chat(&config, &req).await.unwrap();
@@ -568,6 +573,11 @@ mod tests {
             max_tokens: Some(64),
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         };
 
         let result = adapter.chat(&config, &req).await;
