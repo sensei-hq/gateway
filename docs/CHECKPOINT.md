@@ -14,7 +14,7 @@
   (`mcp-client`, `eval-harness` — #109 #110), `446b65e` docs+CI
   (onboarding drift, CI matrix, examples, changelog — #104 #111 #112).
 - Gates green: workspace tests (60 suites), clippy `-D warnings`,
-  fmt, no-default-features + `local` legs, MSRV 1.90 check, site docs
+  fmt, no-default-features + `local` legs, MSRV 1.91.1 check, site docs
   sync. Pre-existing: `--all-features` fails on deferred fastembed
   (gh#7), also at HEAD.
 

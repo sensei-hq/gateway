@@ -123,7 +123,7 @@ export const crates = {
 			name: 'local-providers',
 			version: TAG,
 			body: 'In-process inference adapters — llama.cpp, ONNX Runtime, and Kokoro text-to-speech (FastEmbed deferred). The same capability traits as the cloud adapters, so local and cloud models compose in one routing config.',
-			chips: ['llama-cpp', 'ort', 'kokoro'],
+			chips: ['llama-cpp', 'ort'],
 			note: 'feature-gated'
 		},
 		{

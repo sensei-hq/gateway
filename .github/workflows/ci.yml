@@ -134,7 +134,7 @@ jobs:
   # `rust-toolchain.toml`. Separate job so a version bump failure is not
   # confused with a test failure.
   msrv:
-    name: msrv (1.90.0)
+    name: msrv (1.91.1)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -144,7 +144,7 @@ jobs:
       - name: Install Rust toolchain (pinned)
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
-          toolchain: "1.90.0"
+          toolchain: "1.91.1"
 
       - name: Cache cargo registry + target
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
