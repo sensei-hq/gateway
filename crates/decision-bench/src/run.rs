@@ -484,6 +484,7 @@ pub fn request_for(case: &Case, m: &ModelSpec) -> InferenceRequest {
         credentials: Default::default(),
         routing: None,
         correlation_id: None,
+        timeout_ms: None,
     }
 }
 

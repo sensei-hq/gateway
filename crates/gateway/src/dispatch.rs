@@ -292,6 +292,7 @@ mod tests {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         }
     }
 
@@ -312,6 +313,7 @@ mod tests {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         }
     }
 
@@ -361,6 +363,7 @@ mod tests {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         };
         assert!(to_chat_request(&ir, None).is_err());
     }

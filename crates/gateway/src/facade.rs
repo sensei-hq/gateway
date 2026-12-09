@@ -459,6 +459,7 @@ mod tests {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         }
     }
 
@@ -914,6 +915,7 @@ mod pricing_tests {
                 ..Default::default()
             }),
             correlation_id: None,
+            timeout_ms: None,
         }
     }
 

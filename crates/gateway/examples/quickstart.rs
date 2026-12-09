@@ -117,6 +117,7 @@ async fn main() {
         credentials: Default::default(),
         routing: None,
         correlation_id: None,
+        timeout_ms: None,
     };
 
     let response = gateway.execute(&request).await;

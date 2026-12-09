@@ -411,9 +411,25 @@ impl super::Gateway {
         // Dispatch by capability to the matching registry map + typed method.
         // `None` means no adapter is registered for this router+capability —
         // handled the same as the legacy no-adapter-registered path below.
-        let outcome = self
-            .dispatch_capability(request, &candidate.router, model, cfg)
-            .await;
+        // A per-request deadline (gh#96) bounds the attempt: an overrun ends
+        // as GatewayError::Timeout and walks the chain like any timeout.
+        let outcome = match request.timeout_ms {
+            Some(ms) => {
+                let fut = self.dispatch_capability(request, &candidate.router, model, cfg);
+                match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
+                    Ok(o) => o,
+                    Err(_) => Some(Err(GatewayError::Timeout {
+                        adapter: candidate.router.clone(),
+                        model: candidate.model.clone(),
+                        duration_ms: ms,
+                    })),
+                }
+            }
+            None => {
+                self.dispatch_capability(request, &candidate.router, model, cfg)
+                    .await
+            }
+        };
 
         let outcome = match outcome {
             Some(o) => o,

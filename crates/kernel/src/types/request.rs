@@ -709,6 +709,17 @@ pub struct InferenceRequest {
     /// generates one per dispatch (tracing still logs it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation_id: Option<String>,
+    /// Per-request deadline (gh#96), in milliseconds. When `Some(d)`, the
+    /// engine bounds each candidate attempt on the non-streaming `execute`
+    /// path with `tokio::time::timeout(d)` — an attempt that overruns ends
+    /// as [`GatewayError::Timeout`] and walks the fallback chain like any
+    /// other timeout. `None` ⇒ no per-request bound; the router's
+    /// `timeout_ms` (and the adapter client's default) still apply inside
+    /// the adapter. This is how one router serves mixed deadlines — e.g. a
+    /// slow local model on a long call alongside fast chains on the same
+    /// router. Streaming attempts are not bounded by this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Custom `Debug` that never prints credential secret values — `credentials`
@@ -728,6 +739,7 @@ impl std::fmt::Debug for InferenceRequest {
             .field("consensus", &self.consensus)
             .field("routing", &self.routing)
             .field("correlation_id", &self.correlation_id)
+            .field("timeout_ms", &self.timeout_ms)
             .field("allow_fallback", &self.allow_fallback)
             .field(
                 "credentials",
@@ -945,6 +957,7 @@ mod tests {
             credentials: HashMap::new(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         };
         req.credentials
             .insert("openai".to_string(), "sk-super-secret-value".to_string());
@@ -993,6 +1006,7 @@ mod tests {
                 ..Default::default()
             }),
             correlation_id: None,
+            timeout_ms: None,
         };
         let dbg = format!("{req:?}");
         for field in [
@@ -1054,6 +1068,7 @@ mod tests {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1092,6 +1107,7 @@ mod tests {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1425,6 +1441,7 @@ mod tests {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1466,6 +1483,7 @@ mod tests {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1587,6 +1605,7 @@ mod tests {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1715,6 +1734,7 @@ mod tests {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -2073,6 +2093,7 @@ mod tests {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("\"auth\""));
@@ -2151,6 +2172,7 @@ mod tests {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("routing"), "absent ⇒ no key: {json}");

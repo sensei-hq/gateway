@@ -1864,6 +1864,7 @@ impl orchestrator_core::ModelDispatch for SelectorDispatch<'_> {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         };
 
         let response = match self
@@ -1989,6 +1990,7 @@ impl orchestrator_core::ModelDispatch for SelectorDispatch<'_> {
             credentials: Default::default(),
             routing: order.map(routing_for),
             correlation_id: None,
+            timeout_ms: None,
         };
 
         let response = match self

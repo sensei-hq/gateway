@@ -11,6 +11,10 @@ impl super::Gateway {
     /// runs its own [`execute`](Self::execute) scoped to the slot's chain, so it
     /// keeps its fallback legs; one slot failing yields `Err` for **that slot
     /// only** and never sinks the panel. Non-streaming (a panel is aggregate).
+    ///
+    /// gh#39: the qlty complexity smell here is accepted — formation,
+    /// concurrent fan-out, and family-distinctness enforcement are one
+    /// cohesive flow; further splitting would contort, not clarify.
     pub async fn execute_panel(
         &self,
         request: &InferenceRequest,

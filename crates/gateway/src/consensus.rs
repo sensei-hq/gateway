@@ -89,6 +89,7 @@ pub(crate) fn build_chat_request(
         credentials: Default::default(),
         routing: None,
         correlation_id: None,
+        timeout_ms: None,
     }
 }
 

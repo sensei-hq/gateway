@@ -102,6 +102,7 @@ fn chat_request() -> InferenceRequest {
         credentials: Default::default(),
         routing: None,
         correlation_id: None,
+        timeout_ms: None,
     }
 }
 
@@ -181,6 +182,7 @@ fn priced_chat_request() -> InferenceRequest {
         credentials: Default::default(),
         routing: None,
         correlation_id: None,
+        timeout_ms: None,
     }
 }
 
@@ -337,6 +339,7 @@ async fn chain_selection_injects_resolved_api_model_id() {
         credentials: Default::default(),
         routing: None,
         correlation_id: None,
+        timeout_ms: None,
     };
     gw.execute(&request).await.unwrap();
 
@@ -610,6 +613,7 @@ async fn reserved_capability_returns_unsupported_not_no_adapter() {
         credentials: Default::default(),
         routing: None,
         correlation_id: None,
+        timeout_ms: None,
     };
     let msg = gw.execute(&request).await.unwrap_err().to_string();
     assert!(
@@ -682,6 +686,7 @@ async fn execute_no_candidates_errors() {
         credentials: Default::default(),
         routing: None,
         correlation_id: None,
+        timeout_ms: None,
     };
 
     let result = gw.execute(&request).await;
@@ -808,6 +813,7 @@ async fn execute_with_direct_model() {
         credentials: Default::default(),
         routing: None,
         correlation_id: None,
+        timeout_ms: None,
     };
 
     let response = gw.execute(&request).await.unwrap();
@@ -1185,6 +1191,35 @@ impl crate::adapters::capability::ChatModel for FailingAdapter {
     }
 }
 
+/// An adapter that answers correctly but slowly (400ms) — the fixture for
+/// the per-request timeout (gh#96): a 50ms deadline must cut it off, no
+/// deadline lets it through.
+struct SlowAdapter;
+
+impl crate::adapters::capability::Model for SlowAdapter {
+    fn id(&self) -> &str {
+        "failing"
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::adapters::capability::ChatModel for SlowAdapter {
+    async fn chat(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        Ok(crate::types::io::ChatResponse {
+            content: Some("slow but answered".to_string()),
+            tool_calls: Vec::new(),
+            usage: None,
+            model: None,
+            degraded: false,
+        })
+    }
+}
+
 /// Config with a failing adapter as primary and noop as fallback.
 fn test_config_with_failing_and_noop() -> GatewayConfig {
     let mut routers = HashMap::new();
@@ -1472,6 +1507,42 @@ async fn timeout_cools_router_and_next_selection_skips_it() {
     assert_eq!(response2.model, Some("noop".to_string()));
     assert_eq!(response2.attempts.len(), 1);
     assert_eq!(response2.attempts[0].adapter, "noop");
+}
+
+#[tokio::test]
+async fn a_request_timeout_falls_back_to_the_next_candidate() {
+    // A `timeout_ms` on the request bounds each attempt (gh#96): the 400ms
+    // slow adapter overruns a 50ms deadline, ends as GatewayError::Timeout,
+    // and the chain falls over to noop.
+    let gw = test_gateway_with_chain();
+    gw.adapters.register_chat(Arc::new(SlowAdapter)).await;
+    register_noop(&gw).await;
+
+    let mut req = chat_request();
+    req.timeout_ms = Some(50);
+    let response = gw.execute(&req).await.unwrap();
+    assert_eq!(response.model, Some("noop".to_string()));
+    assert_eq!(response.attempts.len(), 2);
+    assert_eq!(response.attempts[0].adapter, "failing");
+    assert!(
+        response.attempts[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("timeout"),
+        "{:?}",
+        response.attempts[0].error
+    );
+
+    // Without the deadline, the same slow attempt answers — proving the
+    // deadline, not the adapter, caused the fallback. Fresh gateway: the
+    // timeout above cooled router "failing".
+    let gw = test_gateway_with_chain();
+    gw.adapters.register_chat(Arc::new(SlowAdapter)).await;
+    register_noop(&gw).await;
+    let response2 = gw.execute(&chat_request()).await.unwrap();
+    assert_eq!(response2.attempts.len(), 1);
+    assert_eq!(response2.attempts[0].adapter, "failing");
 }
 
 #[tokio::test]
@@ -3036,6 +3107,7 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
         credentials: Default::default(),
         routing: None,
         correlation_id: None,
+        timeout_ms: None,
     };
 
     let events = collect_stream(&gw, &request).await;
@@ -3225,6 +3297,7 @@ async fn execute_stream_non_chat_capability_errors_up_front() {
         credentials: Default::default(),
         routing: None,
         correlation_id: None,
+        timeout_ms: None,
     };
 
     match gw.execute_stream(&request).await {
@@ -5843,6 +5916,7 @@ async fn a_mid_stream_failure_is_recorded_as_a_failure() {
         credentials: Default::default(),
         routing: None,
         correlation_id: None,
+        timeout_ms: None,
     };
 
     let events = collect_stream(&gw, &request).await;
@@ -5950,6 +6024,7 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
         credentials: Default::default(),
         routing: None,
         correlation_id: None,
+        timeout_ms: None,
     };
 
     let events = collect_stream(&gw, &request).await;
@@ -6428,6 +6503,7 @@ fn mid_chat_request() -> InferenceRequest {
         credentials: Default::default(),
         routing: None,
         correlation_id: None,
+        timeout_ms: None,
     }
 }
 

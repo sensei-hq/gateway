@@ -701,6 +701,7 @@ mod tests {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         };
 
         let response = gw.execute(&request).await.expect("executes");

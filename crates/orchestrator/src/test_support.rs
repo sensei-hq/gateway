@@ -1729,6 +1729,7 @@ pub async fn gated_gateway() -> Gateway {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         })
         .await;
     gw
@@ -1784,6 +1785,7 @@ mod tests {
             credentials: Default::default(),
             routing: None,
             correlation_id: None,
+            timeout_ms: None,
         }
     }
 

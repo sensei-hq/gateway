@@ -365,6 +365,7 @@ mod tests {
                 credentials: Default::default(),
                 routing: None,
                 correlation_id: None,
+                timeout_ms: None,
             }
         }
         fn system_of(req: &InferenceRequest) -> Option<String> {

@@ -12,6 +12,11 @@ impl super::Gateway {
     /// [`GatewayError::InvalidConfig`] on an independence/config violation, and a
     /// [`GatewayError::ProviderError`] only if *every* debater fails (nothing to
     /// synthesize). Non-streaming — a consensus is aggregate.
+    ///
+    /// gh#39: the qlty complexity smell here is accepted — this is linear
+    /// debate → synthesize → judge orchestration, already split across
+    /// `execute_panel`, validation loops, and merge helpers. Splitting it
+    /// further would contort, not clarify.
     pub async fn execute_consensus(
         &self,
         spec: &crate::types::config::ConsensusConfig,

@@ -353,6 +353,7 @@ fn build_step_request(step: &PurposeStep, input_text: &str) -> InferenceRequest 
         credentials: Default::default(),
         routing,
         correlation_id: None,
+        timeout_ms: None,
     }
 }
 

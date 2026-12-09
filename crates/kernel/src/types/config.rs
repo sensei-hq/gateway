@@ -24,13 +24,9 @@ pub struct RouterConfig {
     /// (`cloud_providers::base::DEFAULT_TIMEOUT_SECS`, 120s) — every client
     /// is bounded; there is no unbounded path (gh#99).
     ///
-    /// Per-request deadlines were considered and deferred: a single router
-    /// timeout keeps the config surface to one knob, and the System One /
-    /// async-job paths already bound individually (`request_timeout` /
-    /// `JobConfig`). A per-call `InferenceRequest::timeout_ms` that
-    /// overrides the router timeout per attempt (enforced with a
-    /// `tokio::time::timeout` around the adapter call) is the natural
-    /// follow-up if consumers need mixed deadlines on one router.
+    /// For mixed deadlines on one router, put the deadline on the request:
+    /// `InferenceRequest::timeout_ms` (gh#96) bounds each candidate attempt
+    /// with `tokio::time::timeout` and does not touch this config knob.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
