@@ -1,6 +1,6 @@
 //! Engine observer surface (gh#106): an optional, best-effort sink for
 //! per-call [`ExecutionTrace`]s, for dashboards, alerting, and metrics
-//! pipelines. Registered via [`Gateway::with_execution_observer`]; notified
+//! pipelines. Registered via [`crate::engine::Gateway::with_execution_observer`]; notified
 //! from `record_trace` on BOTH success and failure paths. Observers must
 //! never fail the call they describe (panics are caught by the caller side
 //! convention — keep them cheap and non-blocking).

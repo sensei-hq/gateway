@@ -712,7 +712,7 @@ pub struct InferenceRequest {
     /// Per-request deadline (gh#96), in milliseconds. When `Some(d)`, the
     /// engine bounds each candidate attempt on the non-streaming `execute`
     /// path with `tokio::time::timeout(d)` — an attempt that overruns ends
-    /// as [`GatewayError::Timeout`] and walks the fallback chain like any
+    /// as [`crate::types::error::GatewayError::Timeout`] and walks the fallback chain like any
     /// other timeout. `None` ⇒ no per-request bound; the router's
     /// `timeout_ms` (and the adapter client's default) still apply inside
     /// the adapter. This is how one router serves mixed deadlines — e.g. a

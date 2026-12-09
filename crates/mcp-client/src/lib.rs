@@ -174,9 +174,8 @@ impl McpTool {
     }
 }
 
-/// An orchestrator [`Tool`](orchestrator::agent::tools::Tool) backed by one
-/// MCP `tools/call`. Register with the executor's [`ToolRegistry`] to give
-/// an agent remote tools (gh#109):
+/// An orchestrator `Tool` backed by one MCP `tools/call`. Register with the
+/// executor's tool registry to give an agent remote tools (gh#109):
 ///
 /// ```ignore
 /// let adapter = McpToolAdapter::connect(server, &[], "echo").await?;

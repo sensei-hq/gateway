@@ -5,9 +5,10 @@
 //! An [`AgentExample`] carries its `dict` (tasks), `task_prompt`,
 //! `system_prompt`, `kind`, `via`, and `model` — matching the sherlock search
 //! index terms one-for-one so a future ingestion maps keys exhaustively.
-//! A [`Policy`] maps an example to a (mock or live) model reply; the
-//! [`Runner`] times it, prices it, and folds every attempt into an
-//! [`AttemptReport`] with aggregates.
+//! The [`run`] function maps each example through a caller policy closure
+//! (example + attempt index → [`MockOutcome`]), times it with the injected
+//! clock, and folds every attempt into an [`Attempt`] with aggregates in
+//! [`ExampleReport`] / [`RunReport`].
 //!
 //! Determinism: the harness itself uses no clock rate limits or RNG —
 //! `now_ns` is injected per attempt by the caller (a fake clock in tests),

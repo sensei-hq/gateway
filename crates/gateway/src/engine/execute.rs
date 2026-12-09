@@ -35,7 +35,7 @@ impl super::Gateway {
     ///
     /// gh#39: the qlty complexity smell here is accepted — the numbered steps
     /// (select → validate → walk) are the readability. The per-attempt step
-    /// already lives in [`attempt_candidate`](Self::attempt_candidate).
+    /// already lives in `attempt_candidate`.
     #[tracing::instrument(
         skip(self, request),
         fields(capability = ?request.capability, chain = ?request.chain)
