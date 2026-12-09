@@ -52,7 +52,7 @@ pub use redact::{PatternRedactor, Redactor};
 pub use registry::{
     Activation, AgentBacking, AgentDefinition, AgentRef, ChainBinding, ConfigSource, ConfigStore,
     NetworkPolicy, Permissions, Registry, RegistryConfig, RegistryHandle, ResourceCaps, SkillDef,
-    ToolSpec,
+    ToolSpec, validate_args_against_schema,
 };
 pub use scheduler::{
     RunLock, RunStatus, ScheduledRun, SchedulerStore, UncontendedRunLock, WakeAttempt,

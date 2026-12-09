@@ -1850,6 +1850,11 @@ impl orchestrator_core::ModelDispatch for SelectorDispatch<'_> {
                 max_tokens: None,
                 temperature: None,
                 tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: None,
             auth: None,
@@ -1858,6 +1863,7 @@ impl orchestrator_core::ModelDispatch for SelectorDispatch<'_> {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
         };
 
         let response = match self
@@ -1982,6 +1988,7 @@ impl orchestrator_core::ModelDispatch for SelectorDispatch<'_> {
             allow_fallback: true,
             credentials: Default::default(),
             routing: order.map(routing_for),
+            correlation_id: None,
         };
 
         let response = match self

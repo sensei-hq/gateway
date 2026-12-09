@@ -11,8 +11,8 @@ use orchestrator_core::{
 };
 
 use super::support::{
-    GatewayDisposition, agent_input_hash, build_chat_request, classify_gateway_error, render_input,
-    tool_input_hash,
+    GatewayDisposition, agent_input_hash, build_chat_request, build_chat_request_with_correlation,
+    classify_gateway_error, render_input, tool_input_hash,
 };
 use super::{AgentStep, Executor, Fold};
 use crate::agent::prompt::{
@@ -638,6 +638,12 @@ impl Executor {
             std::collections::HashMap::new();
 
         for turn in 0..self.max_steps {
+            // Transcript compaction (gh#102): keep the transcript from busting
+            // the window by dropping stale turns up front. Pure function of
+            // the journal-derived list — same input, same output, every drive.
+            if let Some((compacted, _)) = crate::agent::prompt::compact_transcript(&messages, 6) {
+                messages = compacted;
+            }
             // Produce this turn's model output — memoized replay or a live call.
             let turn_output = match self
                 .agent_turn_output(&ar, turn, &messages, &mut node_started)
@@ -856,8 +862,15 @@ impl Executor {
         if let Some(h) = &self.hooks {
             h.on_agent_turn(ar.run, ar.node_id, turn).await;
         }
-        let request =
-            build_chat_request(&ar.chain, &ar.system, messages.to_vec(), ar.tools.clone());
+        // Correlation id (gh#106): the turn's effect id links the gateway
+        // trace back to this journaled effect.
+        let request = build_chat_request_with_correlation(
+            &ar.chain,
+            &ar.system,
+            messages.to_vec(),
+            ar.tools.clone(),
+            Some(eid.0.clone()),
+        );
         // SP-DATA-5: the token ledger rides as the chokepoint's own `Meter` view rather
         // than the (private, `mod.rs`-owned) `Fold`, so `dispatch_model_turn` stays
         // independent of the fold's shape — and matches the chokepoint's own signature.
@@ -1512,8 +1525,10 @@ impl Executor {
             credentials: std::sync::Arc::new(resolved),
             workspace_root,
             sandbox,
+            timeout_secs: Some(60),
+            cancel: None,
         };
-        match self.tools.execute_ctx(&call.name, args, &ctx) {
+        match self.tools.execute_ctx_async(&call.name, args, &ctx).await {
             Ok(result) => {
                 // SP-4 broker: scrub the EXACT injected credential VALUES first. A tool echoes
                 // its own credential verbatim, so a whole-value match always succeeds here;
@@ -1548,6 +1563,25 @@ impl Executor {
                 Ok(ToolOutcome::Ok(result))
             }
             Err(err) => {
+                // `llm_retry_on_failure` (gh#100/#101): signal-side channels —
+                // most failures end the node, but when the tool opts into
+                // model retry, a VALIDATION failure is fed back as a tool
+                // result so the model corrects itself next turn instead of
+                // failing the run. Not journaled as NodeFailed (the model,
+                // not the run, owns the retry). Tool-runtime failures still
+                // fail loud even with the flag set.
+                if matches!(err, OrchestratorError::ToolArgValidation { .. })
+                    && self
+                        .tools
+                        .spec_of(&call.name)
+                        .map(|s| s.llm_retry_on_failure)
+                        .unwrap_or(false)
+                {
+                    return Ok(ToolOutcome::Ok(serde_json::json!({
+                        "error": err.to_string(),
+                        "retry": true
+                    })));
+                }
                 let message = err.to_string();
                 self.append(
                     ar.run,

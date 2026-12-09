@@ -1826,6 +1826,7 @@ impl Tool for KeyProbe {
             permissions: Permissions::default(),
             activation: orchestrator_core::Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
     fn call(&self, _args: serde_json::Value) -> Result<serde_json::Value, OrchestratorError> {
@@ -2047,6 +2048,7 @@ impl Tool for IdempotentStore {
             permissions: Permissions::default(),
             activation: orchestrator_core::Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
     fn call(&self, _args: serde_json::Value) -> Result<serde_json::Value, OrchestratorError> {
@@ -7078,6 +7080,7 @@ async fn granted_tool_permissions_are_inert_end_to_end() {
         },
         activation: orchestrator_core::Activation::default(),
         credentials: vec![],
+        llm_retry_on_failure: false,
     };
     let mut agent = agent_def("c");
     agent.tools = vec!["calc".into()];
@@ -7140,6 +7143,7 @@ async fn granted_tool_executes_normally_declarations_dont_gate() {
         },
         activation: orchestrator_core::Activation::default(),
         credentials: vec![],
+        llm_retry_on_failure: false,
     };
     let mut agent = agent_def("c");
     agent.tools = vec!["calc".into()];
@@ -10668,6 +10672,7 @@ impl Tool for LeakTool {
             permissions: Permissions::default(),
             activation: orchestrator_core::Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
     fn call(&self, args: serde_json::Value) -> Result<serde_json::Value, OrchestratorError> {
@@ -11444,6 +11449,7 @@ impl Tool for CredTool {
             permissions: Permissions::default(),
             activation: orchestrator_core::Activation::default(),
             credentials: self.declares.clone(),
+            llm_retry_on_failure: false,
         }
     }
     // The executor always dispatches via `call_ctx`; `call` exists only to satisfy the
@@ -11829,6 +11835,7 @@ impl Tool for AuthTool {
             permissions: Permissions::default(),
             activation: orchestrator_core::Activation::default(),
             credentials: vec!["api_token".into()],
+            llm_retry_on_failure: false,
         }
     }
     // Never reached on the executor path (it always dispatches via `call_ctx`, the only
@@ -16115,6 +16122,11 @@ fn straddling_chat_request(chain: &str) -> (kernel::types::request::InferenceReq
             max_tokens: None,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -16123,6 +16135,7 @@ fn straddling_chat_request(chain: &str) -> (kernel::types::request::InferenceReq
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     };
     (request, ceil_of_sum, sum_of_ceils)
 }
@@ -16694,6 +16707,11 @@ async fn dispatch_once_with(caller_max: Option<u32>, cap: u64) -> Option<u32> {
             max_tokens: caller_max,
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -16702,6 +16720,7 @@ async fn dispatch_once_with(caller_max: Option<u32>, cap: u64) -> Option<u32> {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     };
     let _ = exec.dispatch_metered(&request, &meter).await;
 
@@ -16756,6 +16775,7 @@ fn embed_request() -> kernel::types::request::InferenceRequest {
         allow_fallback: true,
         credentials: Default::default(),
         routing: None,
+        correlation_id: None,
     }
 }
 

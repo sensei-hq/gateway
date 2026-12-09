@@ -254,6 +254,9 @@ fn single_chain_config_with_output_limit(max_output_tokens: u32) -> GatewayConfi
             max_output_tokens,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
 
@@ -273,6 +276,9 @@ fn single_chain_config_with_output_limit(max_output_tokens: u32) -> GatewayConfi
             max_output_tokens,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
 
@@ -368,6 +374,9 @@ pub fn two_window_chain_config() -> GatewayConfig {
                 max_output_tokens: FIXTURE_MAX_OUTPUT_TOKENS,
                 pricing: None,
                 catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
             },
         );
     }
@@ -549,6 +558,7 @@ async fn price_single_chain_full(
             input_per_1k,
             output_per_1k,
             per_request,
+            cached_input_per_1k: None,
         });
     }
     gateway.update_config(config).await;
@@ -697,6 +707,9 @@ fn single_decision_chain_config() -> GatewayConfig {
             max_output_tokens: FIXTURE_MAX_OUTPUT_TOKENS,
             pricing: None,
             catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
         },
     );
 
@@ -1006,6 +1019,11 @@ impl ChatModel for ClampObservingAdapter {
                 max_tokens: req.max_tokens,
                 temperature: req.temperature,
                 tools: req.tools.clone(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             }),
         );
         if req.max_tokens.is_some_and(|m| m > self.max_output) {
@@ -1250,6 +1268,11 @@ impl ChatModel for ScriptedAdapter {
                 max_tokens: req.max_tokens,
                 temperature: req.temperature,
                 tools: req.tools.clone(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             }),
         );
         self.tool_names
@@ -1692,6 +1715,11 @@ pub async fn gated_gateway() -> Gateway {
                 max_tokens: None,
                 temperature: None,
                 tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: None,
             auth: None,
@@ -1700,6 +1728,7 @@ pub async fn gated_gateway() -> Gateway {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
         })
         .await;
     gw
@@ -1741,6 +1770,11 @@ mod tests {
                 max_tokens,
                 temperature: None,
                 tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: None,
             auth: None,
@@ -1749,6 +1783,7 @@ mod tests {
             allow_fallback: true,
             credentials: Default::default(),
             routing: None,
+            correlation_id: None,
         }
     }
 

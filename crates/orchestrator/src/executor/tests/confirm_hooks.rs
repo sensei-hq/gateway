@@ -101,6 +101,7 @@ impl Tool for Probe {
             permissions: Permissions::default(),
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
     fn call(&self, _args: serde_json::Value) -> Result<serde_json::Value, OrchestratorError> {
