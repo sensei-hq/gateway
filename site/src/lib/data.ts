@@ -31,7 +31,7 @@ export const nav = {
 
 const INSTALL = `[dependencies]
 # One dependency. Cloud is on by default; opt into local models with features.
-gateway = { package = "sensei-gateway", git = "https://github.com/sensei-hq/gateway", tag = "${TAG}", features = ["local", "local-fastembed"] }`;
+gateway = { package = "sensei-gateway", git = "https://github.com/sensei-hq/gateway", tag = "${TAG}", features = ["local", "local-ort"] }`;
 
 export const hero = {
 	badge: ['Rust', 'Multimodal inference routing'],
@@ -110,7 +110,7 @@ export const features = {
 export type Crate = { name: string; version: string; body: string; chips: string[]; note?: string };
 
 export const crates = {
-	eyebrow: 'Four crates',
+	eyebrow: 'Fourteen crates',
 	title: 'Cloud and local, one config.',
 	items: [
 		{
@@ -122,8 +122,8 @@ export const crates = {
 		{
 			name: 'local-providers',
 			version: TAG,
-			body: 'In-process inference adapters — llama.cpp, fastembed, ONNX Runtime, and Kokoro text-to-speech. The same capability traits as the cloud adapters, so local and cloud models compose in one routing config.',
-			chips: ['llama-cpp', 'fastembed', 'ort', 'kokoro'],
+			body: 'In-process inference adapters — llama.cpp, ONNX Runtime, and Kokoro text-to-speech (FastEmbed deferred). The same capability traits as the cloud adapters, so local and cloud models compose in one routing config.',
+			chips: ['llama-cpp', 'ort', 'kokoro'],
 			note: 'feature-gated'
 		},
 		{
@@ -139,6 +139,66 @@ export const crates = {
 			body: 'Bring-your-own-key credential vault: API keys and OAuth/bearer tokens sealed with AES-256-GCM envelope encryption, per-tenant caching, Postgres/Supabase backing.',
 			chips: ['aes-gcm', 'oauth', 'postgres'],
 			note: 'optional'
+		},
+		{
+			name: 'kernel',
+			version: TAG,
+			body: 'Shared types, capability traits, and the adapter registry — the foundation the cloud and local adapters build against.',
+			chips: ['traits', 'registry']
+		},
+		{
+			name: 'cloud-providers',
+			version: TAG,
+			body: 'Cloud provider adapters (~15 providers including Anthropic, Bedrock, OpenAI), gated behind the default cloud feature.',
+			chips: ['anthropic', 'bedrock', 'openai']
+		},
+		{
+			name: 'kokoro',
+			version: TAG,
+			body: 'Local TTS engine — Kokoro-82M ONNX inference backing the kokoro adapter.',
+			chips: ['onnx']
+		},
+		{
+			name: 'orchestrator-core',
+			version: TAG,
+			body: 'Domain types and seams: graph, registry vocabulary, and persistence traits. No I/O.',
+			chips: ['graph', 'journal']
+		},
+		{
+			name: 'orchestrator',
+			version: TAG,
+			body: 'Durable, resumable executor: journal-and-fold replay, effect classes with two-phase reconcile, HITL gates, budgets, scheduler, and context budgeting.',
+			chips: ['agents', 'tools', 'hooks']
+		},
+		{
+			name: 'orchestrator-store',
+			version: TAG,
+			body: 'In-memory persistence seams plus the registry-directory reader; durable stores implement the same traits elsewhere.',
+			chips: ['memory']
+		},
+		{
+			name: 'orchestrator-testkit',
+			version: TAG,
+			body: 'Store conformance suite — one function per persistence trait, each its documented contract.',
+			chips: ['conformance']
+		},
+		{
+			name: 'decision-bench',
+			version: TAG,
+			body: 'System One decision-model benchmark harness: corpus, runner, and measured ranking.',
+			chips: ['benchmark']
+		},
+		{
+			name: 'mcp-client',
+			version: TAG,
+			body: 'MCP stdio client for the orchestrator — connects, lists tools, and calls them.',
+			chips: ['mcp']
+		},
+		{
+			name: 'eval-harness',
+			version: TAG,
+			body: 'Agent evaluation harness: examples, attempts, and per-attempt USD/latency/token reports.',
+			chips: ['eval']
 		}
 	] as Crate[]
 };
@@ -168,7 +228,6 @@ cloud              # cloud provider adapters (default)
 local              # local engine: resolvers + provisioning supervisor
 local-hf-download  # pull GGUF/ONNX models from the Hugging Face Hub
 local-llama-cpp    # GGUF generation/embedding via llama.cpp
-local-fastembed    # lightweight ONNX embeddings
 local-ort          # ONNX Runtime (CPU)
 local-kokoro       # in-process Kokoro text-to-speech`
 		}
