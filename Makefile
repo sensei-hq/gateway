@@ -181,9 +181,16 @@ bump: ## Bump version, commit, tag, push (v=patch|minor|major|<version>)
 # prunes stale artifacts while keeping the current working set warm, where `clean` forces a
 # full rebuild.
 
+# target/ may be a symlink to a separate build volume. Plain `cargo clean` deletes
+# the link, leaving the folder it names full and sending the next build back to the
+# main disk, so clean that folder instead, then put it back empty (cargo removes it,
+# and a build through a dangling link fails). A linked folder cargo never built
+# into has no CACHEDIR.TAG: nothing to clean, and cargo refuses it.
 clean: ## Reclaim disk: remove target/ and report the MB actually freed
-	@before=$$(du -sk target 2>/dev/null | awk '{print $$1}'); before=$${before:-0}; \
-	 cargo clean; \
+	@before=$$(du -sk target/ 2>/dev/null | awk '{print $$1}'); before=$${before:-0}; \
+	 d=$$(readlink target 2>/dev/null); \
+	 if [ -n "$$d" ] && [ ! -f "$$d/CACHEDIR.TAG" ]; then :; \
+	 else cargo clean $${d:+--target-dir "$$d"} && { [ -z "$$d" ] || mkdir -p "$$d"; }; fi; \
 	 echo "target/ cleaned — $$(( before / 1024 )) MB reclaimed; the next build recompiles."
 
 sweep: ## Prune STALE Rust artifacts (other toolchains, >14d untouched), keeping the build warm
