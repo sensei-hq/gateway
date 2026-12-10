@@ -148,6 +148,9 @@ pub enum JournalEvent {
         effect_id: EffectId,
         class: EffectClass,
         input_hash: String,
+        /// Advisory: `append` assigns the authoritative outer `Seq`, and the
+        /// resume fold orders by that `(Seq, event)` from `load` — never by this
+        /// field. Producers set it to `0` ("unset"), never a position.
         seq: Seq,
         /// The effect's output, carried **inline** for small payloads or as a
         /// content-addressed [`ContentRef`] for
@@ -171,6 +174,8 @@ pub enum JournalEvent {
         effect_id: EffectId,
         idempotency_key: String,
         args_hash: String,
+        /// Same advisory meaning as `EffectRecorded.seq`: `append` assigns the
+        /// authoritative outer `Seq`; producers set this to `0` ("unset").
         seq: Seq,
     },
     NodeCompleted {
