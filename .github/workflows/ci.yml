@@ -270,7 +270,7 @@ jobs:
         # the 80%-line gate above fails. Pinned to the v2 commit SHA per the
         # supply-chain policy noted above.
         if: always()
-        uses: qltysh/qlty-action/coverage@08a0a862c159eae9b9003081da6663d96efef637 # v2
+        uses: qltysh/qlty-action/coverage@56bee2d751c94b7bd8de22f64c9b5f398048e13f # v2
         with:
           token: ${{ secrets.QLTY_COVERAGE_TOKEN }}
           files: target/lcov.info
