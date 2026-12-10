@@ -131,6 +131,9 @@ pub struct SelectedModel {
     pub api_model_id: String,
     pub priority: u8,
     pub cost_estimate: Option<CostEstimate>,
+    /// Which plane this candidate runs on (the chain entry's `plane`, gh#37;
+    /// `Plane::Cloud` for the single-model tiers, which carry no entry).
+    pub plane: kernel::types::config::Plane,
 }
 
 impl SelectedModel {
@@ -400,6 +403,7 @@ impl<'a> ModelSelectionService<'a> {
         cand: CandidateView<'_>,
         api_model_id: String,
         priority: u8,
+        plane: kernel::types::config::Plane,
         criteria: &SelectionCriteria,
     ) -> Result<SelectedModel, SkipReason> {
         let ctx = SelectionCtx {
@@ -433,6 +437,7 @@ impl<'a> ModelSelectionService<'a> {
             api_model_id,
             priority,
             cost_estimate,
+            plane,
         })
     }
 
@@ -534,7 +539,13 @@ impl<'a> ModelSelectionService<'a> {
             model_config,
             router_config,
         };
-        self.admit(cand, api_model_id, 1, criteria)
+        self.admit(
+            cand,
+            api_model_id,
+            1,
+            kernel::types::config::Plane::default(),
+            criteria,
+        )
     }
 
     /// Tier 2/3: Walk chain entries, structurally resolving + gating each, then
@@ -750,7 +761,7 @@ impl<'a> ModelSelectionService<'a> {
             model_config,
             router_config,
         };
-        self.admit(cand, api_model_id, entry.priority, criteria)
+        self.admit(cand, api_model_id, entry.priority, entry.plane, criteria)
             .map_err(|reason| SkippedCandidate {
                 model: model_name.clone(),
                 router: router_name.clone(),
@@ -897,6 +908,7 @@ mod tests {
                     router: None,
                     api_model_id: None,
                     priority: 1,
+                    plane: Default::default(),
                 }],
                 fallback_triggers: vec![],
             },
@@ -912,12 +924,14 @@ mod tests {
                         router: None,
                         api_model_id: None,
                         priority: 1,
+                        plane: Default::default(),
                     },
                     ChainEntry {
                         model: "claude-haiku".to_string(),
                         router: None,
                         api_model_id: None,
                         priority: 2,
+                        plane: Default::default(),
                     },
                 ],
                 fallback_triggers: vec![FallbackTrigger::Timeout, FallbackTrigger::ProviderError],
@@ -1073,6 +1087,7 @@ mod tests {
                     router: None,
                     api_model_id: None,
                     priority: 1,
+                    plane: Default::default(),
                 }],
                 fallback_triggers: vec![],
             },
@@ -1542,12 +1557,14 @@ mod tests {
                         router: Some("ollama".to_string()),
                         api_model_id: None,
                         priority: 1,
+                        plane: Default::default(),
                     },
                     ChainEntry {
                         model: "gemma3:27b".to_string(),
                         router: None,
                         api_model_id: None,
                         priority: 2,
+                        plane: Default::default(),
                     },
                 ],
                 fallback_triggers: vec![],
@@ -1598,12 +1615,14 @@ mod tests {
                         router: Some("nonexistent_router".to_string()),
                         api_model_id: None,
                         priority: 1,
+                        plane: Default::default(),
                     },
                     ChainEntry {
                         model: "claude-haiku".to_string(),
                         router: None,
                         api_model_id: None,
                         priority: 2,
+                        plane: Default::default(),
                     },
                 ],
                 fallback_triggers: vec![],
@@ -1763,12 +1782,14 @@ mod tests {
                         router: Some("r".to_string()),
                         api_model_id: None,
                         priority: 1,
+                        plane: Default::default(),
                     },
                     ChainEntry {
                         model: "big".to_string(),
                         router: Some("r".to_string()),
                         api_model_id: None,
                         priority: 2,
+                        plane: Default::default(),
                     },
                 ],
                 fallback_triggers: vec![],
@@ -2188,12 +2209,14 @@ mod tests {
                         router: None,
                         api_model_id: None,
                         priority: 2,
+                        plane: Default::default(),
                     },
                     ChainEntry {
                         model: "gemma3:27b".to_string(),
                         router: None,
                         api_model_id: None,
                         priority: 1,
+                        plane: Default::default(),
                     },
                 ],
                 fallback_triggers: vec![],
@@ -2283,6 +2306,7 @@ mod tests {
                         router: None,
                         api_model_id: None,
                         priority: 1,
+                        plane: Default::default(),
                     },
                     // Priced ⇒ goes last in its tie group (gh#107 never
                     // leads for unknown), i.e. ahead of the unpriced one.
@@ -2291,6 +2315,7 @@ mod tests {
                         router: None,
                         api_model_id: None,
                         priority: 1,
+                        plane: Default::default(),
                     },
                 ],
                 fallback_triggers: vec![],
@@ -2552,6 +2577,7 @@ mod tests {
                 router: Some(router.to_string()),
                 api_model_id: None,
                 priority,
+                plane: Default::default(),
             });
         }
 
@@ -2994,6 +3020,7 @@ mod tests {
                 // DISTINCT, so the strategy's answer is deterministic priority
                 // order and the only thing that can scramble it is the re-rank.
                 priority: i,
+                plane: Default::default(),
             });
         }
         let mut chains = HashMap::new();

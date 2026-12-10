@@ -306,6 +306,20 @@ pub enum FallbackTrigger {
     BudgetExceeded,
 }
 
+/// Which plane a chain step runs on (gh#37): `Local` is on-device (llama.cpp,
+/// ONNX engines), `Cloud` is a hosted provider. Bound per chain entry so a
+/// split-plane chain records where each attempt ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Plane {
+    /// On-device / in-process execution.
+    Local,
+    /// A hosted provider (the default for entries authored before this field
+    /// existed: local is the special, explicitly-marked case).
+    #[default]
+    Cloud,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChainEntry {
     pub model: String,
@@ -314,6 +328,10 @@ pub struct ChainEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_model_id: Option<String>,
     pub priority: u8,
+    /// Which plane this step runs on. `#[serde(default)]` so configs authored
+    /// before gh#37 parse unchanged (as [`Plane::Cloud`]).
+    #[serde(default)]
+    pub plane: Plane,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -650,12 +668,14 @@ mod tests {
                     router: Some("anthropic".to_string()),
                     api_model_id: None,
                     priority: 1,
+                    plane: Default::default(),
                 },
                 ChainEntry {
                     model: "gpt-4o".to_string(),
                     router: Some("openai".to_string()),
                     api_model_id: None,
                     priority: 2,
+                    plane: Default::default(),
                 },
             ],
             fallback_triggers: vec![FallbackTrigger::RateLimit, FallbackTrigger::Timeout],

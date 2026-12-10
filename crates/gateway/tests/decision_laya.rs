@@ -51,6 +51,7 @@ fn entry(model: &str, router: &str, priority: u8) -> ChainEntry {
         router: Some(router.into()),
         api_model_id: None,
         priority,
+        plane: Default::default(),
     }
 }
 

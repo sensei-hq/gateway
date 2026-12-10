@@ -294,6 +294,7 @@ mod tests {
                     cost: Some(0.003),
                     error: None,
                     fallback_triggered: false,
+                    location: None,
                 }],
                 estimated_cost: Some(CostEstimate {
                     estimated: 0.003,
@@ -315,6 +316,7 @@ mod tests {
                         weight: Some(0.5),
                     }],
                 }),
+                location: None,
                 created_at: Utc::now(),
             },
             created_at: Utc::now(),

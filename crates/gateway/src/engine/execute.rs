@@ -3,7 +3,8 @@ use crate::selection::{SelectedModel, SelectionResult};
 use crate::types::config::FallbackTrigger;
 use crate::types::cost::{Cost, CostEstimate};
 use crate::types::trace::{
-    Attempt, CandidateInfo, ExecutionTrace, RoutingDecision, SkippedInfo, TraceStatus,
+    Attempt, CandidateInfo, ExecutionLocation, ExecutionTrace, RoutingDecision, SkippedInfo,
+    TraceStatus,
 };
 
 /// Outcome of one per-attempt step in the fallback-chain walk — the seam a
@@ -459,6 +460,7 @@ impl super::Gateway {
                         candidate.router
                     )),
                     fallback_triggered: false,
+                    location: Some(candidate_location(candidate)),
                 });
                 // A missing adapter is a hard/structural failure, not a gate — so
                 // it vetoes all-gated (`[A(no adapter), B(locked)]` ⇒
@@ -519,6 +521,7 @@ impl super::Gateway {
                     cost,
                     error: None,
                     fallback_triggered: false,
+                    location: Some(candidate_location(candidate)),
                 });
 
                 response.attempts = std::mem::take(attempts);
@@ -603,6 +606,7 @@ impl super::Gateway {
                     cost: None,
                     error: Some(err.to_string()),
                     fallback_triggered: should_fallback,
+                    location: Some(candidate_location(candidate)),
                 });
                 contributions.push(super::exhaustion::contribution_for(&err, written_until));
 
@@ -664,6 +668,16 @@ struct TraceOutcome<'a> {
 /// `request_id` is the call's own id, matching the API's
 /// `routes::chat::build_trace`: this describes deliberately the same call the
 /// sibling ledger row records, not a second event. The two are linked explicitly
+/// Where a candidate's attempt ran (gh#37): the chain entry's plane. Region is
+/// `None` — no config surface carries one yet; the field exists so a future
+/// region-aware routing can fill it without another trace migration.
+fn candidate_location(candidate: &SelectedModel) -> ExecutionLocation {
+    ExecutionLocation {
+        plane: candidate.plane,
+        region: None,
+    }
+}
+
 /// by `inference_call_id` for the readers that walk from a call to its trace.
 fn build_trace(
     call: &InferenceCall,
@@ -706,6 +720,14 @@ fn build_trace(
         actual_cost: outcome.actual_cost,
         // PROPAGATE, never default: this is the field's whole reason to exist.
         routing: outcome.routing,
+        // Where the call was served (gh#37): the successful attempt's
+        // location, so the ledger names one plane even when the chain spanned
+        // both. Per-step truth stays on `attempts`.
+        location: outcome
+            .attempts
+            .iter()
+            .find(|a| a.status == AttemptStatus::Success)
+            .and_then(|a| a.location.clone()),
         created_at,
     };
     StoredTrace {

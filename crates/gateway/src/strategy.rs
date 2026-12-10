@@ -619,6 +619,7 @@ mod tests {
             api_model_id: model.to_string(),
             priority,
             cost_estimate: None,
+            plane: crate::types::config::Plane::default(),
         }
     }
 

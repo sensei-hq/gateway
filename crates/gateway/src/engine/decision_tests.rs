@@ -157,12 +157,14 @@ fn gateway_with(primary_window: u32) -> Gateway {
                 router: Some("ollama".into()),
                 api_model_id: None,
                 priority: 1,
+                plane: Default::default(),
             },
             ChainEntry {
                 model: "jev".into(),
                 router: Some("openrouter".into()),
                 api_model_id: None,
                 priority: 2,
+                plane: Default::default(),
             },
         ],
         fallback_triggers: vec![FallbackTrigger::ProviderError],
@@ -529,6 +531,7 @@ fn gateway_chain(
                 router: Some(r.to_string()),
                 api_model_id: None,
                 priority: i as u8 + 1,
+                plane: Default::default(),
             })
             .collect(),
         fallback_triggers,
