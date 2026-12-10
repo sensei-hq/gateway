@@ -101,6 +101,7 @@ fn agent_def(chain: &str) -> AgentDefinition {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "a".into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -124,6 +125,7 @@ fn agent_registry(chain: &str) -> Arc<Registry> {
         Registry::default()
             .with_agent(AgentDefinition {
                 tools: vec!["record_note".into(), "search".into()],
+                min_output_tokens: None,
                 ..agent_def(chain)
             })
             .with_tool(RecordNote::new(Arc::new(std::sync::Mutex::new(Vec::new()))).spec())
@@ -151,6 +153,7 @@ fn tool_agent_registry() -> Arc<Registry> {
         Registry::default()
             .with_agent(AgentDefinition {
                 tools: vec!["calc".into()],
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_tool(Calc.spec()),
@@ -183,6 +186,7 @@ fn writer_registry(
             .with_agent(AgentDefinition {
                 grants,
                 tools,
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_tool(ScopedWriter::new(Arc::new(std::sync::Mutex::new(Vec::new()))).spec()),
@@ -348,6 +352,7 @@ async fn agent_routes_via_area_kind_binding_end_to_end() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "a".into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -407,6 +412,7 @@ async fn phase_override_wins_over_base_route_through_from_config() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "a".into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -639,6 +645,7 @@ async fn a_prompt_over_the_chain_minimum_is_served_by_the_larger_model() {
     let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
         .with_registry(Arc::new(Registry::default().with_agent(AgentDefinition {
             system_prompt: system,
+            min_output_tokens: None,
             ..agent_def("c")
         })))
         .with_tools(Arc::new(ToolRegistry::default()));
@@ -1857,6 +1864,7 @@ fn probe_registry() -> Arc<Registry> {
         Registry::default()
             .with_agent(AgentDefinition {
                 tools: vec!["mut_probe".into()],
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_tool(
@@ -2114,6 +2122,7 @@ fn store_registry() -> Arc<Registry> {
         Registry::default()
             .with_agent(AgentDefinition {
                 tools: vec!["store".into()],
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_tool(
@@ -2621,6 +2630,7 @@ async fn agent_resume_halts_when_a_skill_changed_under_a_completed_turn() {
             Registry::default()
                 .with_agent(AgentDefinition {
                     skills: vec!["s".into()],
+                    min_output_tokens: None,
                     ..agent_def("c")
                 })
                 .with_skill(orchestrator_core::SkillDef {
@@ -2693,6 +2703,7 @@ async fn agent_resume_with_a_gated_out_skill_replays_without_respend() {
         Registry::default()
             .with_agent(AgentDefinition {
                 skills: vec!["s".into()],
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_skill(orchestrator_core::SkillDef {
@@ -3660,6 +3671,7 @@ async fn agent_node_drives_real_reference_chain_to_local_fallover() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "researcher".into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -4247,6 +4259,7 @@ async fn map_of_agents_then_consolidate_drives_the_real_reference_chain_to_local
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: name.into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -4371,6 +4384,7 @@ async fn e2e_map_observation_agents_plus_mutation_agent_through_the_real_gateway
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: name.into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -4534,6 +4548,7 @@ async fn in_doubt_mutation_in_a_map_child_pauses_the_whole_run() {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: "recorder".into(),
             area: "research".into(),
             kind: "reasoning".into(),
@@ -4947,6 +4962,7 @@ async fn agent_prompt_includes_its_dependency_output_from_the_blackboard() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: name.into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -5725,6 +5741,7 @@ async fn loop_subgraph_body_pause_pauses_the_loop() {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: "recorder".into(),
             area: "research".into(),
             kind: "reasoning".into(),
@@ -6195,6 +6212,7 @@ async fn coordinator_loop_expand_body_with_gate_agent_converges() {
                 confirm_tools: Vec::new(),
                 confirm_timeout: None,
                 escalate_to: None,
+                min_output_tokens: None,
                 name: "planner".into(),
                 area: "planning".into(),
                 kind: "reasoning".into(),
@@ -6212,6 +6230,7 @@ async fn coordinator_loop_expand_body_with_gate_agent_converges() {
                 confirm_tools: Vec::new(),
                 confirm_timeout: None,
                 escalate_to: None,
+                min_output_tokens: None,
                 name: "gate".into(),
                 area: "gating".into(),
                 kind: "reasoning".into(),
@@ -7882,6 +7901,7 @@ async fn an_in_doubt_mutation_in_a_subgraph_pauses_the_run() {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: "recorder".into(),
             area: "research".into(),
             kind: "reasoning".into(),
@@ -8402,6 +8422,7 @@ async fn an_in_doubt_mutation_in_a_branch_arm_pauses_the_run() {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: "recorder".into(),
             area: "research".into(),
             kind: "reasoning".into(),
@@ -9175,6 +9196,7 @@ async fn an_in_doubt_mutation_in_an_expand_plan_pauses_the_run() {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: "recorder".into(),
             area: "research".into(),
             kind: "reasoning".into(),
@@ -9351,6 +9373,7 @@ fn planner_registry() -> Arc<Registry> {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "planner".into(),
         area: "planning".into(),
         kind: "reasoning".into(),
@@ -9722,6 +9745,7 @@ async fn planner_agent_determinism_violation_in_the_plan_sub_run_halts() {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: "planner".into(),
             area: "planning".into(),
             kind: "reasoning".into(),
@@ -9797,6 +9821,7 @@ async fn planner_agent_uses_validate_plan_then_emits_a_single_agent_plan() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "worker".into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -9814,6 +9839,7 @@ async fn planner_agent_uses_validate_plan_then_emits_a_single_agent_plan() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "planner".into(),
         area: "planning".into(),
         kind: "reasoning".into(),
@@ -10024,6 +10050,7 @@ fn two_planner_agents_marking(marked: Option<&str>) -> Vec<AgentDefinition> {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: name.into(),
             area: "planning".into(),
             kind: "reasoning".into(),
@@ -10067,6 +10094,7 @@ async fn planner_candidates_orders_the_marked_agent_first() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: name.into(),
         area: "planning".into(),
         kind: "reasoning".into(),
@@ -10302,6 +10330,7 @@ async fn select_with_no_candidates_fails_the_node() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "coder".into(),
         area: "coding".into(),
         kind: "exec".into(),
@@ -10690,6 +10719,7 @@ fn leak_registry() -> Arc<Registry> {
         Registry::default()
             .with_agent(AgentDefinition {
                 tools: vec!["leak".into()],
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_tool(
@@ -11483,6 +11513,7 @@ fn cred_registry() -> Arc<Registry> {
         Registry::default()
             .with_agent(AgentDefinition {
                 tools: vec!["cred_probe".into()],
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_tool(
@@ -12230,6 +12261,7 @@ fn fs_registry(
             .with_agent(AgentDefinition {
                 grants,
                 tools,
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_tool(crate::agent::tools::FsWriteTool.spec())
@@ -15778,6 +15810,91 @@ async fn an_unbudgeted_call_is_not_clamped() {
     assert!(
         seen.iter().all(|m| m.is_none()),
         "no budget ⇒ max_tokens stays None: {seen:?}"
+    );
+}
+
+/// AG-8 #154: an agent with `min_output_tokens` dispatches its MAX_TOKENS at
+/// least that floor — an UNBUDGETED run, so no clamp can lower it, and the
+/// floor must reach the provider as the request cap.
+#[tokio::test]
+async fn an_agent_turn_carries_its_min_output_tokens_floor() {
+    let (gateway, seen) = clamp_observing_gateway(10, 5_000).await;
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let graph = Graph {
+        nodes: vec![agent_node("n1", "writer", "write the thing")],
+    };
+    let reg = Arc::new(Registry::default().with_agent(AgentDefinition {
+        name: "writer".into(),
+        area: "writing".into(),
+        kind: "generation".into(),
+        chain: Some("c".into()),
+        chains: Default::default(),
+        grants: Default::default(),
+        tools: vec![],
+        skills: vec![],
+        system_prompt: "Write.".into(),
+        backed_by: AgentBacking::Model,
+        default_planner: false,
+        tool_limits: Default::default(),
+        confirm_tools: vec![],
+        confirm_timeout: None,
+        escalate_to: None,
+        min_output_tokens: Some(600),
+    }));
+    Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+        .with_registry(reg)
+        .run(run, &graph)
+        .await
+        .expect("drives");
+
+    let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(!seen.is_empty(), "the provider was called");
+    assert!(
+        seen.iter().all(|m| *m == Some(600)),
+        "every agent turn carries the floor: {seen:?}"
+    );
+}
+
+/// The floor's other half: an agent WITHOUT one sends `max_tokens: None`,
+/// exactly as before — the additivity guarantee for this slice.
+#[tokio::test]
+async fn an_agent_turn_without_a_floor_sends_no_max_tokens() {
+    let (gateway, seen) = clamp_observing_gateway(10, 5_000).await;
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let graph = Graph {
+        nodes: vec![agent_node("n1", "writer", "write the thing")],
+    };
+    let reg = Arc::new(Registry::default().with_agent(AgentDefinition {
+        name: "writer".into(),
+        area: "writing".into(),
+        kind: "generation".into(),
+        chain: Some("c".into()),
+        chains: Default::default(),
+        grants: Default::default(),
+        tools: vec![],
+        skills: vec![],
+        system_prompt: "Write.".into(),
+        backed_by: AgentBacking::Model,
+        default_planner: false,
+        tool_limits: Default::default(),
+        confirm_tools: vec![],
+        confirm_timeout: None,
+        escalate_to: None,
+        min_output_tokens: None,
+    }));
+    Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+        .with_registry(reg)
+        .run(run, &graph)
+        .await
+        .expect("drives");
+
+    let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(!seen.is_empty(), "the provider was called");
+    assert!(
+        seen.iter().all(|m| m.is_none()),
+        "no floor ⇒ max_tokens stays None: {seen:?}"
     );
 }
 
@@ -21071,6 +21188,7 @@ mod human_agent {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: "reviewer".into(),
             area: "review".into(),
             kind: "human".into(),
@@ -24690,6 +24808,7 @@ mod human_loop_gate {
         // the field under test — so a failure here can only be about the backing.
         let model_backed = Arc::new(Registry::default().with_agent(AgentDefinition {
             backed_by: AgentBacking::Model,
+            min_output_tokens: None,
             ..reviewer(Some(Duration::hours(1)), vec![])
         }));
         let (ex, _clock, calls) = exec_at(&journal, model_backed, at(1_000)).await;
@@ -24785,6 +24904,7 @@ mod human_loop_gate {
             &journal,
             Arc::new(Registry::default().with_agent(AgentDefinition {
                 backed_by: AgentBacking::Model,
+                min_output_tokens: None,
                 ..reviewer(Some(Duration::hours(1)), vec![])
             })),
             at(1_000),
@@ -24862,6 +24982,7 @@ mod human_loop_gate {
                 "the role was edited to `backed_by: model`",
                 Arc::new(Registry::default().with_agent(AgentDefinition {
                     backed_by: AgentBacking::Model,
+                    min_output_tokens: None,
                     ..reviewer(Some(Duration::hours(1)), vec![])
                 })),
             ),
@@ -26397,6 +26518,7 @@ mod human_loop_gate {
 fn over_window_agent_registry() -> Arc<Registry> {
     Arc::new(Registry::default().with_agent(AgentDefinition {
         system_prompt: "x".repeat(100_000),
+        min_output_tokens: None,
         ..agent_def("c")
     }))
 }
@@ -27489,6 +27611,7 @@ async fn an_over_window_agent_turn_is_budgeted_and_dispatched() {
 fn sized_authored_agent_registry(authored_bytes: usize) -> Arc<Registry> {
     Arc::new(Registry::default().with_agent(AgentDefinition {
         system_prompt: "x".repeat(authored_bytes),
+        min_output_tokens: None,
         ..agent_def("c")
     }))
 }
@@ -28919,6 +29042,7 @@ mod discovery_tools_per_run {
             name: name.into(),
             area: area.into(),
             tools: tools.iter().map(|t| t.to_string()).collect(),
+            min_output_tokens: None,
             ..agent_def("c")
         }
     }
@@ -29165,6 +29289,7 @@ mod agent_tool_policy {
             )]),
             confirm_tools: vec!["fs.write".into()],
             confirm_timeout: timeout,
+            min_output_tokens: None,
             ..agent_def("c")
         }
     }
@@ -29549,6 +29674,7 @@ mod agent_tool_policy {
             )]),
             tool_limits: std::collections::HashMap::from([("fs.write".to_string(), limit)]),
             confirm_tools: vec!["calc".into()],
+            min_output_tokens: None,
             ..agent_def("c")
         }
     }
@@ -29796,6 +29922,7 @@ mod agent_tool_policy {
         let writes = sink();
         let agent = || AgentDefinition {
             tool_limits: std::collections::HashMap::from([("fs.write".to_string(), 1)]),
+            min_output_tokens: None,
             ..confirm_agent(None)
         };
         let (ex, _clock) = build_executor(
@@ -29975,6 +30102,7 @@ mod human_escalation {
         AgentDefinition {
             name: name.into(),
             escalate_to: to.map(str::to_string),
+            min_output_tokens: None,
             ..reviewer(Some(Duration::hours(hours)), vec![])
         }
     }

@@ -281,6 +281,7 @@ mod tests {
             skills: vec![],
             system_prompt: "r".into(),
             backed_by: AgentBacking::Model,
+            min_output_tokens: None,
         })
     }
     fn mc(id: &str, dep: Option<&str>) -> Node {
