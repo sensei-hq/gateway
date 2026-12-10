@@ -111,6 +111,7 @@ mod tests {
             url: "https://api.example.com".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms,
             headers,

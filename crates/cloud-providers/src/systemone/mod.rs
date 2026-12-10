@@ -622,6 +622,7 @@ mod tests {
         RouterConfig {
             url: url.into(),
             api_key: None,
+            bearer_token: None,
             api_key_env: None,
             enabled: true,
             timeout_ms: None,

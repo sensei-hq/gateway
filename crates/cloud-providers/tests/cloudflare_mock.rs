@@ -32,6 +32,7 @@ fn cfg(server: &MockServer) -> RouterConfig {
     RouterConfig {
         url: format!("{}{ACCOUNT_BASE}", server.uri()),
         api_key: Some("cf-token".into()),
+        bearer_token: None,
         api_key_env: None,
         enabled: true,
         timeout_ms: Some(5000),
@@ -260,6 +261,7 @@ async fn live_clef_flash_answers() {
     let cfg = RouterConfig {
         url: format!("https://api.cloudflare.com/client/v4/accounts/{account}/ai"),
         api_key: None,
+        bearer_token: None,
         api_key_env: Some("CLOUDFLARE_API_TOKEN".into()),
         enabled: true,
         timeout_ms: Some(120_000),

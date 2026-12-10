@@ -401,12 +401,18 @@ impl super::Gateway {
         let endpoint = candidate.endpoint_key();
         // Per-call credential override: a tenant-aware consumer resolves the
         // caller's key and injects it here, so the engine stays tenant-agnostic.
-        // Preferred over the router's configured api_key/env for this dispatch.
+        // Preferred over the router's configured credentials for this dispatch.
+        // On a bearer-marked router the injected token is a fresh bearer, so it
+        // lands in the bearer slot (gh#36); elsewhere the BYOK slot.
         let cfg_override;
         let cfg = match request.credentials.get(&candidate.router) {
             Some(key) => {
                 let mut c = candidate.router_config.clone();
-                c.api_key = Some(key.clone());
+                if c.bearer_token.is_some() {
+                    c.bearer_token = Some(key.clone());
+                } else {
+                    c.api_key = Some(key.clone());
+                }
                 cfg_override = c;
                 &cfg_override
             }
@@ -435,6 +441,12 @@ impl super::Gateway {
                     .await
             }
         };
+
+        // A 401 on a bearer-marked router is a refresh signal, not a bad key
+        // (gh#36): downgrade it before anything records or classifies it, so
+        // it never falls back and never locks out — the consumer refreshes its
+        // bearer and calls again.
+        let outcome = outcome.map(|r| r.map_err(|e| downgrade_for_bearer(e, cfg)));
 
         let outcome = match outcome {
             Some(o) => o,
@@ -668,6 +680,22 @@ struct TraceOutcome<'a> {
 /// `request_id` is the call's own id, matching the API's
 /// `routes::chat::build_trace`: this describes deliberately the same call the
 /// sibling ledger row records, not a second event. The two are linked explicitly
+/// A 401 (`Authentication`) on a bearer-marked router (gh#36) is a refreshable
+/// stale token, not a bad key: translate it to `TokenExpired` so the recorders
+/// (no lockout) and the fallback classifier (no fallback) treat it as the
+/// consumer's refresh signal. Every other error passes through unchanged.
+fn downgrade_for_bearer(
+    err: GatewayError,
+    cfg: &kernel::types::config::RouterConfig,
+) -> GatewayError {
+    match err {
+        GatewayError::Authentication { adapter, message } if cfg.bearer_token.is_some() => {
+            GatewayError::TokenExpired { adapter, message }
+        }
+        other => other,
+    }
+}
+
 /// Where a candidate's attempt ran (gh#37): the chain entry's plane. Region is
 /// `None` — no config surface carries one yet; the field exists so a future
 /// region-aware routing can fill it without another trace migration.

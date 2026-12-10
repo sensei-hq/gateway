@@ -36,6 +36,7 @@ pub(super) fn validate_routing(routing: Option<&RoutingPreferences>) -> Result<(
 pub(super) fn stream_error_code(err: &GatewayError) -> String {
     match err {
         GatewayError::Authentication { .. } => "authentication".to_string(),
+        GatewayError::TokenExpired { .. } => "token_expired".to_string(),
         GatewayError::RateLimit { .. } => "rate_limit".to_string(),
         GatewayError::BudgetExceeded { .. } => "budget_exceeded".to_string(),
         GatewayError::QuotaExceeded { .. } => "quota_exceeded".to_string(),
@@ -898,6 +899,7 @@ mod tests {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: std::collections::HashMap::new(),

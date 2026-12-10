@@ -295,6 +295,7 @@ async fn together_missing_api_key_returns_authentication() {
     let config = RouterConfig {
         url: server.uri(),
         api_key: None,
+        bearer_token: None,
         api_key_env: Some("__NONEXISTENT_TOGETHER_KEY_FOR_TEST__".to_string()),
         enabled: true,
         timeout_ms: Some(5000),

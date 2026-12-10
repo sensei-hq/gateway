@@ -22,6 +22,7 @@ fn router(url: String) -> RouterConfig {
         url,
         api_key_env: None,
         api_key: None,
+        bearer_token: None,
         enabled: true,
         timeout_ms: Some(5_000),
         headers: HashMap::new(),

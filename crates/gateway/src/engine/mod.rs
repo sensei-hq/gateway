@@ -969,6 +969,7 @@ mod min_window_tests {
                 url: "http://x".into(),
                 api_key_env: None,
                 api_key: None,
+                bearer_token: None,
                 enabled: true,
                 timeout_ms: None,
                 headers: HashMap::new(),

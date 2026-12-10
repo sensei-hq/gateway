@@ -71,6 +71,7 @@ impl BenchConfig {
             url: m.url.clone(),
             api_key_env: m.api_key_env.clone(),
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: Some(ROUTER_TIMEOUT.as_millis() as u64),
             headers: HashMap::new(),

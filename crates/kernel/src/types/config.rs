@@ -15,9 +15,21 @@ pub struct RouterConfig {
     pub api_key_env: Option<String>,
     /// Literal API key — populated by the caller (e.g. the daemon resolves
     /// from Keychain and inserts it here before passing the config to an
-    /// adapter). Takes precedence over `api_key_env` when both are set.
+    /// adapter). Takes precedence over `api_key_env` when both are set —
+    /// but loses to `bearer_token` below (the bearer form is more specific
+    /// when both are configured).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// A resolved **bearer** credential (gh#36): an already-resolved
+    /// OAuth access token, injected as `Authorization: Bearer …`. Setting it
+    /// marks this router's auth as bearer-kind: a 401 then surfaces as
+    /// [`TokenExpired`](super::error::GatewayError::TokenExpired) (refresh and
+    /// call again) instead of a terminal lockout. Takes precedence over
+    /// `api_key`/`api_key_env`; the per-request `credentials` override lands
+    /// in whichever slot matches the router's kind. Like `api_key`, redacted
+    /// in `Debug`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bearer_token: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Per-router request timeout. `None` ⇒ the adapter client's default
@@ -44,6 +56,7 @@ impl std::fmt::Debug for RouterConfig {
             .field("url", &self.url)
             .field("api_key_env", &self.api_key_env)
             .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .field("bearer_token", &self.bearer_token.as_ref().map(|_| "***"))
             .field("enabled", &self.enabled)
             .field("timeout_ms", &self.timeout_ms)
             .field("headers", &self.headers)
@@ -524,6 +537,7 @@ mod tests {
             url: "https://x".into(),
             api_key_env: None,
             api_key: Some("sk-super-secret".into()),
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -545,6 +559,7 @@ mod tests {
             url: "https://api.openai.com/v1".to_string(),
             api_key_env: Some("OPENAI_API_KEY".to_string()),
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: Some(30000),
             headers: HashMap::from([("X-Custom".to_string(), "value".to_string())]),
@@ -714,6 +729,7 @@ mod tests {
             url: "https://api.example.com".to_string(),
             api_key_env: None,
             api_key: Some("sk-literal".to_string()),
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -731,6 +747,7 @@ mod tests {
             url: "https://api.example.com".to_string(),
             api_key_env: Some("X_KEY".to_string()),
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),

@@ -29,6 +29,7 @@ fn router(url: &str) -> RouterConfig {
         url: url.into(),
         api_key_env: None,
         api_key: None,
+        bearer_token: None,
         enabled: true,
         timeout_ms: Some(300_000),
         headers: HashMap::new(),
