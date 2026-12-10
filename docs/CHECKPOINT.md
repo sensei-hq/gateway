@@ -32,7 +32,9 @@ Pick an AG-8 sub-issue when ready, or work the audit RUSTSECs
 
 ## Known-broken
 
-- `cargo audit` fails (pre-existing ecosystem RUSTSECs), same on
-  `main` pre-slice. Required checks do not include audit.
+- `cargo audit` now passes (0 vulns; the last one, RUSTSEC-2026-0459,
+  is a documented audit.toml exception — never compiled). Unmaintained
+  warnings (chrono, humantime, paste, number_prefix, yanked chacha20)
+  stay visible per house rule.
 - `--all-features` fails on deferred fastembed feature (gh#7).
 - macOS CI jobs intermittently cancel (runner flakiness); rerun works.
