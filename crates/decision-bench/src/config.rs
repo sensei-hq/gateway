@@ -97,6 +97,7 @@ impl BenchConfig {
                 router: Some(m.router.clone()),
                 api_model_id: None,
                 priority: 1,
+                plane: Default::default(),
             }],
             fallback_triggers: vec![],
         };

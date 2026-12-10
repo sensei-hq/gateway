@@ -980,12 +980,14 @@ mod min_window_tests {
                 router: Some("r".into()),
                 api_model_id: None,
                 priority: 1,
+                plane: Default::default(),
             },
             ChainEntry {
                 model: b.id.clone(),
                 router: Some("r".into()),
                 api_model_id: None,
                 priority: 2,
+                plane: Default::default(),
             },
         ];
         let mut models = HashMap::new();

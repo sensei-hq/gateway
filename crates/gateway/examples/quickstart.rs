@@ -70,6 +70,7 @@ fn chains() -> HashMap<String, FallbackChainConfig> {
                 router: Some("noop".to_string()),
                 api_model_id: None,
                 priority: 1,
+                plane: Default::default(),
             }],
             fallback_triggers: vec![],
         },

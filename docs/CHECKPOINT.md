@@ -1,24 +1,21 @@
 # Checkpoint
 
-**Slice:** resolve GitHub issues #23, #39, #96, #97, #99–#113. **Branch:** merged to `main`.
-**Release:** v0.15.0 tagged on `main` (PR #121 + #132).
+**Slice:** resolve GitHub issues #38 (vault epic). **Branch:** merged to `main`.
+**Release:** v0.15.0 tagged on `main` (PR #121 + #132). #38 followed after.
 
 ## Done
 
-- PR #121 merged all 19 issues' work; all 19 closed. PR #132 bumped to
-  v0.15.0; tag pushed.
-- Gates green on CI throughout: ubuntu+macos test, coverage ≥80%,
-  fmt/clippy, MSRV 1.91.1, site, rustdoc. Pre-existing: `cargo audit`
-  red on main too (6 RUSTSECs after the ctutils fix; #95 landed one).
-- Fixed along the way (all from this slice): MSRV pin 1.90→1.91.1
-  (aws-sdk floor), main-ruleset required contexts updated for the OS
-  matrix, `try_update` → CAS loop (1.91.1 + 1.99 deprecation), vault
-  dup `cfg(test)`, rustdoc links, site dup `kokoro` chip.
+- #38 (this repo side): V1 AAD crypto, V2 KekProvider (Env +
+  SupabaseVault prod provider), V3 VaultStore + Postgres + Vault +
+  TenantKeyCache, V4 rotation, V5 cache-in-crate — all verified
+  implemented and tested. Last gap, the per-use decrypt audit, shipped
+  as a `DecryptAuditor` seam on `Vault` (PR #133, red-first, 31 tests).
+- V6 (sensei daemon adoption) is sensei-plane per the epic.
 
 ## Open
 
-- Remaining backlog (not picked): #88 (AG-8), #38 (vault epic),
-  #37 (per-step plane), #36 (OAuth).
+- Remaining backlog (not picked): #88 (AG-8), #37 (per-step plane),
+  #36 (OAuth).
 
 ## Next
 

@@ -19,6 +19,15 @@ pub enum AttemptStatus {
     Failed,
 }
 
+/// Where one step ran (gh#37): which [`Plane`](super::config::Plane) and, when the deployment knows
+/// it, the provider region. Carries no secrets — it is a routing fact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionLocation {
+    pub plane: super::config::Plane,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attempt {
     pub sequence: u8,
@@ -34,6 +43,11 @@ pub struct Attempt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub fallback_triggered: bool,
+    /// Where this attempt ran (the chain entry's [`Plane`](super::config::Plane), region when
+    /// known). `None` on traces written before gh#37 (or when the entry left
+    /// no plane to record) — `#[serde(default)]` keeps old rows readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<ExecutionLocation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +198,12 @@ pub struct ExecutionTrace {
     /// [`InferenceResponse::routing`]: super::request::InferenceResponse::routing
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<RoutingDecision>,
+    /// Where the call was served (gh#37): the successful attempt's
+    /// [`ExecutionLocation`], so a ledger row names one plane even when the
+    /// chain spanned both. `None` when nothing succeeded or the serving
+    /// attempt recorded no location. Per-step truth stays on `attempts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<ExecutionLocation>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -208,6 +228,7 @@ mod tests {
             cost: Some(0.003),
             error: None,
             fallback_triggered: false,
+            location: None,
         };
 
         let json = serde_json::to_string(&attempt).unwrap();
@@ -220,6 +241,51 @@ mod tests {
         assert_eq!(deserialized.duration_ms, 1500);
         assert!(deserialized.tokens.is_some());
         assert!(!deserialized.fallback_triggered);
+    }
+
+    #[test]
+    fn chain_entry_without_plane_defaults_to_cloud() {
+        // Configs authored before gh#37 carry no `plane` — they must parse
+        // unchanged, as the cloud plane.
+        let json = r#"{"model":"m","router":null,"api_model_id":null,"priority":1}"#;
+        let entry: super::super::config::ChainEntry = serde_json::from_str(json).unwrap();
+        assert_eq!(entry.plane, super::super::config::Plane::Cloud);
+    }
+
+    #[test]
+    fn chain_entry_plane_roundtrips() {
+        let json =
+            r#"{"model":"m","router":null,"api_model_id":null,"priority":1,"plane":"local"}"#;
+        let entry: super::super::config::ChainEntry = serde_json::from_str(json).unwrap();
+        assert_eq!(entry.plane, super::super::config::Plane::Local);
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(json.contains(r#""plane":"local""#), "{json}");
+    }
+
+    #[test]
+    fn attempt_without_location_deserializes_to_none() {
+        // Traces written before gh#37 have no `location` — old rows stay readable.
+        let json = r#"{"sequence":1,"adapter":"a","model":"m","api_model_id":"m","status":"success","duration_ms":1,"fallback_triggered":false}"#;
+        let attempt: Attempt = serde_json::from_str(json).unwrap();
+        assert_eq!(attempt.location, None);
+    }
+
+    #[test]
+    fn execution_location_roundtrips() {
+        let loc = ExecutionLocation {
+            plane: super::super::config::Plane::Local,
+            region: Some("edge-1".to_string()),
+        };
+        let json = serde_json::to_string(&loc).unwrap();
+        let back: ExecutionLocation = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, loc);
+        // Bare plane, no region: region is omitted on the wire.
+        let loc2 = ExecutionLocation {
+            plane: super::super::config::Plane::Cloud,
+            region: None,
+        };
+        let json = serde_json::to_string(&loc2).unwrap();
+        assert!(!json.contains("region"), "{json}");
     }
 
     #[test]

@@ -317,6 +317,7 @@ mod tests {
                 router: None,
                 api_model_id: None,
                 priority: 1,
+                plane: Default::default(),
             }],
             fallback_triggers: vec![FallbackTrigger::RateLimit, FallbackTrigger::Timeout],
         }
@@ -371,6 +372,7 @@ mod tests {
                 router: None,
                 api_model_id: None,
                 priority: 1,
+                plane: Default::default(),
             }],
             fallback_triggers: vec![],
         };
@@ -562,6 +564,7 @@ mod tests {
                 router: None,
                 api_model_id: None,
                 priority: 1,
+                plane: Default::default(),
             }],
             fallback_triggers: vec![],
         };
@@ -647,6 +650,7 @@ mod tests {
                     router: None,
                     api_model_id: None,
                     priority: 1,
+                    plane: Default::default(),
                 }],
                 fallback_triggers: vec![],
             },

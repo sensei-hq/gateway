@@ -135,6 +135,7 @@ fn resolve_ref(catalog: &CatalogConfig, r: &ChainRef) -> Result<Vec<ChainEntry>,
                     router: None,
                     api_model_id: None,
                     priority: 0, // reassigned by position in `dedup_and_prioritize`
+                    plane: Default::default(),
                 })
                 .collect())
         }
@@ -514,6 +515,7 @@ mod tests {
                             router: Some("special_router".into()),
                             api_model_id: Some("c-special-v9".into()),
                             priority: 99, // reassigned by position
+                            plane: Default::default(),
                         }),
                         tier("free"),
                     ],
@@ -563,6 +565,7 @@ mod tests {
                             router: None,
                             api_model_id: None,
                             priority: 1,
+                            plane: Default::default(),
                         })],
                     ),
                 ),
@@ -645,12 +648,14 @@ mod tests {
                             router: Some("noop".into()),
                             api_model_id: None,
                             priority: 1,
+                            plane: Default::default(),
                         }),
                         ChainRef::Model(ChainEntry {
                             model: "m2".into(),
                             router: Some("noop".into()),
                             api_model_id: None,
                             priority: 2,
+                            plane: Default::default(),
                         }),
                     ],
                 ),
@@ -673,12 +678,14 @@ mod tests {
                         router: Some("noop".into()),
                         api_model_id: None,
                         priority: 1,
+                        plane: Default::default(),
                     },
                     ChainEntry {
                         model: "m2".into(),
                         router: Some("noop".into()),
                         api_model_id: None,
                         priority: 2,
+                        plane: Default::default(),
                     },
                 ],
                 fallback_triggers: vec![FallbackTrigger::RateLimit, FallbackTrigger::Timeout],

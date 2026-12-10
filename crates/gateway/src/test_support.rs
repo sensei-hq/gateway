@@ -18,6 +18,7 @@ pub(crate) fn noop_chat_chain() -> FallbackChainConfig {
             router: Some("noop".to_string()),
             api_model_id: None,
             priority: 1,
+            plane: Default::default(),
         }],
         fallback_triggers: vec![
             FallbackTrigger::RateLimit,

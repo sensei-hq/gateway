@@ -150,6 +150,7 @@ mod tests {
             router: router.map(|s| s.into()),
             api_model_id: None,
             priority: 1,
+            plane: Default::default(),
         }
     }
 

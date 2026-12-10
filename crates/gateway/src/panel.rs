@@ -237,6 +237,7 @@ mod tests {
                 router: Some("r".into()),
                 api_model_id: None,
                 priority: 1,
+                plane: Default::default(),
             }],
             fallback_triggers: vec![],
         }

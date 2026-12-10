@@ -292,6 +292,7 @@ async fn chain_selection_injects_resolved_api_model_id() {
                 router: Some("noop".to_string()),
                 api_model_id: None,
                 priority: 1,
+                plane: Default::default(),
             }],
             fallback_triggers: vec![],
         },
@@ -1294,12 +1295,14 @@ fn test_config_with_failing_and_noop() -> GatewayConfig {
                     router: Some("failing".to_string()),
                     api_model_id: None,
                     priority: 1,
+                    plane: Default::default(),
                 },
                 ChainEntry {
                     model: "noop".to_string(),
                     router: Some("noop".to_string()),
                     api_model_id: None,
                     priority: 2,
+                    plane: Default::default(),
                 },
             ],
             fallback_triggers: vec![
@@ -1543,6 +1546,52 @@ async fn a_request_timeout_falls_back_to_the_next_candidate() {
     let response2 = gw.execute(&chat_request()).await.unwrap();
     assert_eq!(response2.attempts.len(), 1);
     assert_eq!(response2.attempts[0].adapter, "failing");
+}
+
+#[tokio::test]
+async fn a_split_plane_chain_records_per_step_location_in_one_trace() {
+    use crate::types::config::Plane;
+    use crate::types::trace::ExecutionLocation;
+
+    // Chain: local step first (fails), cloud step second (serves). The
+    // unified trace records where each step ran (gh#37).
+    let mut config = test_config_with_failing_and_noop();
+    config.chains.get_mut("chat_chain").unwrap().models[0].plane = Plane::Local;
+    let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
+    let gw = Gateway::new(config, AdapterRegistry::new(), cb);
+    register_failing(
+        &gw,
+        GatewayError::ProviderError {
+            adapter: "failing".into(),
+            message: "boom".into(),
+            status: None,
+        },
+    )
+    .await;
+    register_noop(&gw).await;
+
+    // One call, one response — but the attempts carry the per-step location:
+    // the failed local step and the serving cloud step, in order. (The
+    // persisted ExecutionTrace mirrors attempt[1]'s location into its own
+    // top-level field via the serving-attempt lookup in build_trace.)
+    let response = gw.execute(&chat_request()).await.unwrap();
+    assert_eq!(response.attempts.len(), 2);
+    assert_eq!(
+        response.attempts[0].location,
+        Some(ExecutionLocation {
+            plane: Plane::Local,
+            region: None
+        }),
+        "first step ran locally"
+    );
+    assert_eq!(
+        response.attempts[1].location,
+        Some(ExecutionLocation {
+            plane: Plane::Cloud,
+            region: None
+        }),
+        "second step ran in the cloud"
+    );
 }
 
 #[tokio::test]
@@ -2015,6 +2064,7 @@ fn cap_config() -> GatewayConfig {
                 router: Some("cap".to_string()),
                 api_model_id: None,
                 priority: 1,
+                plane: Default::default(),
             }],
             fallback_triggers: vec![],
         },
@@ -2217,6 +2267,7 @@ async fn execute_all_fail_returns_error() {
                 router: Some("failing".to_string()),
                 api_model_id: None,
                 priority: 1,
+                plane: Default::default(),
             }],
             fallback_triggers: vec![FallbackTrigger::ProviderError],
         },
@@ -2328,12 +2379,14 @@ async fn execute_adapter_not_found() {
                     router: Some("ghost".to_string()),
                     api_model_id: None,
                     priority: 1,
+                    plane: Default::default(),
                 },
                 ChainEntry {
                     model: "noop".to_string(),
                     router: Some("noop".to_string()),
                     api_model_id: None,
                     priority: 2,
+                    plane: Default::default(),
                 },
             ],
             fallback_triggers: vec![FallbackTrigger::ProviderError],
@@ -2435,12 +2488,14 @@ async fn execute_all_fail_populates_attempts_detail() {
                     router: Some("failing".to_string()),
                     api_model_id: None,
                     priority: 1,
+                    plane: Default::default(),
                 },
                 ChainEntry {
                     model: "ghost-model".to_string(),
                     router: Some("ghost".to_string()),
                     api_model_id: None,
                     priority: 2,
+                    plane: Default::default(),
                 },
             ],
             fallback_triggers: vec![FallbackTrigger::ProviderError],
@@ -3204,12 +3259,14 @@ async fn execute_stream_falls_back_before_first_byte() {
                     router: Some("failing".to_string()),
                     api_model_id: None,
                     priority: 1,
+                    plane: Default::default(),
                 },
                 ChainEntry {
                     model: "good".to_string(),
                     router: Some("good".to_string()),
                     api_model_id: None,
                     priority: 2,
+                    plane: Default::default(),
                 },
             ],
             fallback_triggers: vec![FallbackTrigger::ProviderError],
@@ -3691,6 +3748,7 @@ fn one_model_chain(id: &str, model: &str, router: &str) -> FallbackChainConfig {
             router: Some(router.to_string()),
             api_model_id: None,
             priority: 1,
+            plane: Default::default(),
         }],
         fallback_triggers: vec![],
     }
@@ -4504,12 +4562,14 @@ async fn execute_panel_strict_drops_runtime_family_convergence() {
                 router: Some("ghost".to_string()),
                 api_model_id: None,
                 priority: 1,
+                plane: Default::default(),
             },
             ChainEntry {
                 model: "m-a2".to_string(),
                 router: Some("noop".to_string()),
                 api_model_id: None,
                 priority: 2,
+                plane: Default::default(),
             },
         ],
         fallback_triggers: vec![],
@@ -4798,12 +4858,14 @@ fn ab_chain_config_priced(
                     router: Some("A".to_string()),
                     api_model_id: None,
                     priority: 1,
+                    plane: Default::default(),
                 },
                 ChainEntry {
                     model: "b-model".to_string(),
                     router: Some("B".to_string()),
                     api_model_id: None,
                     priority: 2,
+                    plane: Default::default(),
                 },
             ],
             fallback_triggers: triggers,
@@ -5092,12 +5154,14 @@ async fn all_structural_selection_stays_no_candidates() {
                     router: Some("A".to_string()),
                     api_model_id: None,
                     priority: 1,
+                    plane: Default::default(),
                 },
                 ChainEntry {
                     model: "ghost-b".to_string(),
                     router: Some("A".to_string()),
                     api_model_id: None,
                     priority: 2,
+                    plane: Default::default(),
                 },
             ],
             fallback_triggers: vec![],
@@ -5418,12 +5482,14 @@ fn window_chain_config(big: u32, small: u32) -> GatewayConfig {
                     router: Some("noop".to_string()),
                     api_model_id: None,
                     priority: 1,
+                    plane: Default::default(),
                 },
                 ChainEntry {
                     model: "big".to_string(),
                     router: Some("noop".to_string()),
                     api_model_id: None,
                     priority: 2,
+                    plane: Default::default(),
                 },
             ],
             fallback_triggers: vec![],

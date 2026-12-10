@@ -754,6 +754,7 @@ mod tests {
             cost: None,
             error: Some(error.into()),
             fallback_triggered: false,
+            location: None,
         }
     }
 
