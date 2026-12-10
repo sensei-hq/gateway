@@ -19,6 +19,13 @@ pub enum RunStatus {
     Completed,
     Failed,
     Cancelled,
+    /// Terminal: the run was REJECTED before a drive — e.g. the config-version
+    /// fence refused to resume it (`OrchestratorError::VersionFenceMismatch`).
+    /// Distinct from `Failed` (a drive that ran and errored): a rejected run
+    /// never executed, so retrying it as-is cannot succeed either — but unlike
+    /// `Failed` the operator's signal is "your config moved", not "your run
+    /// broke".
+    Rejected,
 }
 
 impl RunStatus {
@@ -29,6 +36,7 @@ impl RunStatus {
             RunStatus::Completed => "completed",
             RunStatus::Failed => "failed",
             RunStatus::Cancelled => "cancelled",
+            RunStatus::Rejected => "rejected",
         }
     }
     pub fn from_db_str(s: &str) -> Option<Self> {
@@ -38,13 +46,14 @@ impl RunStatus {
             "completed" => RunStatus::Completed,
             "failed" => RunStatus::Failed,
             "cancelled" => RunStatus::Cancelled,
+            "rejected" => RunStatus::Rejected,
             _ => return None,
         })
     }
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+            RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled | RunStatus::Rejected
         )
     }
 }
@@ -237,7 +246,7 @@ pub trait SchedulerStore: Send + Sync {
     /// methods cannot be confused for one another.
     async fn count_terminal_before(&self, before: DateTime<Utc>) -> Result<u64, OrchestratorError>;
 
-    /// Delete TERMINAL rows (`completed`/`failed`/`cancelled`) whose `updated_at` is strictly older
+    /// Delete TERMINAL rows (`completed`/`failed`/`cancelled`/`rejected`) whose `updated_at` is strictly older
     /// than `before`, returning the count actually deleted.
     ///
     /// **NEVER touches a non-terminal row**, at any age. A `paused` run has no age at which it
@@ -251,4 +260,20 @@ pub trait SchedulerStore: Send + Sync {
     /// "0 deleted" while the table keeps growing is worse than one that fails to compile: the
     /// operator concludes retention is working. Every implementor must make this choice explicitly.
     async fn prune_terminal(&self, before: DateTime<Utc>) -> Result<u64, OrchestratorError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_roundtrips_and_is_terminal() {
+        assert_eq!(RunStatus::Rejected.as_str(), "rejected");
+        assert_eq!(
+            RunStatus::from_db_str("rejected"),
+            Some(RunStatus::Rejected)
+        );
+        assert!(RunStatus::Rejected.is_terminal());
+        assert_eq!(RunStatus::from_db_str("bogus"), None);
+    }
 }

@@ -427,14 +427,17 @@ impl Scheduler {
                     .await
             }
             Err(e) => {
-                let reason = if matches!(e, OrchestratorError::VersionFenceMismatch { .. }) {
-                    format!("stale: config changed ({e})")
+                // A version-fence mismatch is a REJECTION, not a failure: the run
+                // never executed because its config moved. `RunStatus::Rejected`
+                // carries that distinction to `status`/`list_paused` instead of a
+                // "stale:" reason hack on `Failed`.
+                let status = if matches!(e, OrchestratorError::VersionFenceMismatch { .. }) {
+                    RunStatus::Rejected
                 } else {
-                    e.to_string()
+                    RunStatus::Failed
                 };
-                self.store
-                    .record_terminal(run, RunStatus::Failed, Some(&reason))
-                    .await
+                let reason = e.to_string();
+                self.store.record_terminal(run, status, Some(&reason)).await
             }
         }
     }
