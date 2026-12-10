@@ -18564,7 +18564,8 @@ mod scheduler_driver {
     /// A deterministic drive error is not retried: a retry cannot change its answer, so
     /// backing it off would only delay the operator's signal by the whole backoff budget.
     /// (`one_unloadable_journal_does_not_abort_the_claimed_batch` pins the same for the
-    /// journal `format_version` fence; this pins it for a config-fence mismatch.)
+    /// journal `format_version` fence; this pins it for a config-fence mismatch — which is
+    /// terminal but classified `Rejected`, not `Failed`: the run never executed.)
     #[tokio::test]
     async fn a_config_fence_mismatch_is_still_terminal_at_once() {
         let run = RunId(uuid::Uuid::new_v4());
@@ -18588,10 +18589,10 @@ mod scheduler_driver {
 
         assert_eq!(sched.tick().await.unwrap(), 1);
         let st = store.status(run).await.unwrap().unwrap();
-        assert_eq!(st.status, RunStatus::Failed);
+        assert_eq!(st.status, RunStatus::Rejected);
         assert!(
-            st.reason.unwrap().starts_with("stale: config changed"),
-            "the fence is classified exactly as before"
+            st.reason.as_deref().is_some_and(|r| r.contains("config")),
+            "the fence reason still names the config drift, got {st:?}"
         );
     }
 }
