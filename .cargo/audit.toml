@@ -26,6 +26,30 @@ ignore = [
   # point this becomes a live finding and needs a real answer), or `rsa` ships a fix and
   # sqlx picks it up. Re-check by deleting this entry and running `cargo audit`.
   "RUSTSEC-2023-0071",
+
+  # RUSTSEC-2026-0459 — `libsqlite3-sys` 0.30.1, "libsqlite3-sys via C SQLite
+  # CVE-2026-119375". The vulnerable bundled C SQLite.
+  #
+  # NOT COMPILED. `libsqlite3-sys` reaches the lockfile only through
+  # `sqlx-sqlite`, and sqlx's `sqlite` default feature is off everywhere:
+  # `vault/Cargo.toml:30` declares sqlx with `default-features = false`
+  # (postgres-only), so even `--features sqlx` builds sqlx-core +
+  # sqlx-postgres and nothing else. `cargo audit` scans the lockfile, which
+  # records the union of optional-feature resolutions, so it sees a crate the
+  # build never links — the same mechanism as `rsa` above.
+  #
+  # Reproduce:  cargo tree --workspace --target all --features sqlx
+  #             # => only sqlx-core / sqlx-postgres, no sqlite
+  #
+  # Upstream:   sqlx-sqlite 0.8.6 pins the vulnerable bundled SQLite via
+  #             libsqlite3-sys 0.30; no newer sqlx-sqlite release has moved off
+  #             it within the 0.8 line.
+  #
+  # Retire when: sqlx ships a version whose bundled libsqlite3-sys fixes
+  # CVE-2026-119375 (re-check by deleting this entry and running `cargo audit`),
+  # or the `sqlite` default feature is re-enabled here (at which point this
+  # becomes a live finding and needs a real answer).
+  "RUSTSEC-2026-0459",
 ]
 
 # Unmaintained/yanked advisories are reported but do not fail the build, which is
