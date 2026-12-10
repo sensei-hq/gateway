@@ -1,26 +1,29 @@
 # Checkpoint
 
-**Slice:** resolve GitHub issues #38 (vault epic). **Branch:** merged to `main`.
-**Release:** v0.15.0 tagged on `main` (PR #121 + #132). #38 followed after.
+**Slice:** resolve GitHub issues #36, #37, #38, #88. **Branch:** merged to `main`.
+**Release:** v0.15.0 tagged on `main` (PR #121 + #132).
 
 ## Done
 
-- #38 (this repo side): V1 AAD crypto, V2 KekProvider (Env +
-  SupabaseVault prod provider), V3 VaultStore + Postgres + Vault +
-  TenantKeyCache, V4 rotation, V5 cache-in-crate — all verified
-  implemented and tested. Last gap, the per-use decrypt audit, shipped
-  as a `DecryptAuditor` seam on `Vault` (PR #133, red-first, 31 tests).
-- V6 (sensei daemon adoption) is sensei-plane per the epic.
+- #37 (PR #134): Plane on ChainEntry + ExecutionLocation on
+  Attempt/ExecutionTrace.
+- #38 (PR #133): vault epic done in-repo (V1–V5 verified); per-use
+  decrypt audit hook added. V6 is sensei-plane.
+- #88: split into #135–#168 (34 sub-issues); 4 bullets already done.
+- #36 (PR #169): RouterConfig.bearer_token + GatewayError::TokenExpired
+  (refresh signal, no fallback/lockout) for bearer-marked routers;
+  BYOK unchanged. Also fixed CI concurrency: per-event groups (push and
+  pull_request runs were cancelling each other).
 
 ## Open
 
-- Remaining backlog (not picked): #88 (AG-8), #37 (per-step plane),
-  #36 (OAuth).
+- Backlog: #135–#168 (AG-8 sub-issues, lower priority). No blocking
+  original issues remain.
 
 ## Next
 
-Pick from the backlog, or work the audit RUSTSECs (serde_json, url,
-tokio, rustix — check for patched releases).
+Pick an AG-8 sub-issue when ready, or work the audit RUSTSECs
+(serde_json, url, tokio, rustix — check for patched releases).
 
 ## Open questions
 
@@ -32,3 +35,4 @@ tokio, rustix — check for patched releases).
 - `cargo audit` fails (pre-existing ecosystem RUSTSECs), same on
   `main` pre-slice. Required checks do not include audit.
 - `--all-features` fails on deferred fastembed feature (gh#7).
+- macOS CI jobs intermittently cancel (runner flakiness); rerun works.

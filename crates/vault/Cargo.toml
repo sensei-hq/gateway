@@ -24,7 +24,9 @@ uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 # `sync` only — the RwLock behind TenantKeyCache; no runtime pulled in.
 tokio = { version = "1", features = ["sync"] }
-sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid"], optional = true }
+# default-features = false: sqlx's defaults include sqlite, which bundles a
+# C SQLite flagged by RUSTSEC-2026-0459; only postgres is used here.
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
