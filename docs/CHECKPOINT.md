@@ -1,30 +1,29 @@
 # Checkpoint
 
-**Slice:** resolve GitHub issues #97, #99–#113 (gateway). **Branch:** `develop`.
-**Last release:** v0.12.0. This slice is unreleased (no tag).
+**Slice:** resolve GitHub issues #23, #39, #96, #97, #99–#113. **Branch:** merged to `main`.
+**Release:** v0.15.0 tagged on `main` (PR #121 + #132).
 
 ## Done
 
-- 5 commits on `develop`: `4235acd` providers (structured output,
-  tool_choice, sampling; timeout classification; wire contract —
-  #97 #99 #105), `e231917` gateway (capability gates, Purpose API,
-  budget, breaker, observability — #103 #106 #107 #108 #113),
-  `0fe8a91` orchestrator (tool-arg validation, async exec with
-  timeout/cancel, compaction — #100 #101 #102), `032daef` new crates
-  (`mcp-client`, `eval-harness` — #109 #110), `446b65e` docs+CI
-  (onboarding drift, CI matrix, examples, changelog — #104 #111 #112).
-- Gates green: workspace tests (60 suites), clippy `-D warnings`,
-  fmt, no-default-features + `local` legs, MSRV 1.91.1 check, site docs
-  sync. Pre-existing: `--all-features` fails on deferred fastembed
-  (gh#7), also at HEAD.
+- PR #121 merged all 19 issues' work; all 19 closed. PR #132 bumped to
+  v0.15.0; tag pushed.
+- Gates green on CI throughout: ubuntu+macos test, coverage ≥80%,
+  fmt/clippy, MSRV 1.91.1, site, rustdoc. Pre-existing: `cargo audit`
+  red on main too (6 RUSTSECs after the ctutils fix; #95 landed one).
+- Fixed along the way (all from this slice): MSRV pin 1.90→1.91.1
+  (aws-sdk floor), main-ruleset required contexts updated for the OS
+  matrix, `try_update` → CAS loop (1.91.1 + 1.99 deprecation), vault
+  dup `cfg(test)`, rustdoc links, site dup `kokoro` chip.
 
 ## Open
 
-- Push `develop` and open PRs per issue; decide v0.14.0 tag.
+- Remaining backlog (not picked): #88 (AG-8), #38 (vault epic),
+  #37 (per-step plane), #36 (OAuth).
 
 ## Next
 
-Push `develop`, then PRs. Release steps need your confirmed push/tag.
+Pick from the backlog, or work the audit RUSTSECs (serde_json, url,
+tokio, rustix — check for patched releases).
 
 ## Open questions
 
@@ -33,5 +32,6 @@ Push `develop`, then PRs. Release steps need your confirmed push/tag.
 
 ## Known-broken
 
-- `--all-features` compile fails on deferred fastembed feature
-  (pre-existing, gh#7).
+- `cargo audit` fails (pre-existing ecosystem RUSTSECs), same on
+  `main` pre-slice. Required checks do not include audit.
+- `--all-features` fails on deferred fastembed feature (gh#7).
