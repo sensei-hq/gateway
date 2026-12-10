@@ -1,6 +1,6 @@
 [package]
 name = "sensei-eval-harness"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 description = "Agent evaluation harness (gh#110): examples, attempts, and per-attempt USD/latency/token reporting"
 license = "MIT"

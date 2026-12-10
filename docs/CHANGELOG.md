@@ -1,11 +1,10 @@
 # Changelog — sensei gateway
 
-One file per workspace release (v0.1.0 … v0.14.0). The workspace version is
-tracked in `Cargo.toml`; `site/package.json` and every crate read it via
-`../../Cargo.toml`, so there is no second copy to keep in sync beyond this
-log.
+One entry per workspace release (v0.1.0 … v0.15.0). The workspace version is
+tracked in `Cargo.toml`; every crate inherits it, and `site/package.json`
+carries its own copy, so bump both together.
 
-## 0.14.0 (2026-12-09) — Issues #97, #99–#113
+## 0.15.0 (2026-12-09) — Issues #23, #39, #96, #97, #99–#113
 
 - gh#99: provider timeouts surface as `GatewayError::Timeout` with a 120s
   default on every adapter client; fallback triggers. (No behavior change for
@@ -35,3 +34,11 @@ log.
   tables reconciled (orchestrator Implemented).
 - gh#112: compiled `quickstart` example mirroring `docs/llms/quickstart.md`;
   this changelog; per-crate READMEs (see each crate).
+- gh#96: `InferenceRequest::timeout_ms` per-request deadline per attempt
+  (overrun ends as `GatewayError::Timeout`, walks the chain); streaming
+  attempts out of scope.
+- gh#39: complexity findings re-verified — the engine/convert/streaming
+  splits already landed; remaining hot-path complexity accepted with
+  rationale comments (dispatch, execute, consensus, panel).
+- gh#23: Kokoro TTS verified fully implemented (engine, adapter, providers,
+  supervisor, docs); G2P licensing decision recorded (GPL-free default).

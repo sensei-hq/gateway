@@ -1,6 +1,6 @@
 [package]
 name = "sensei-mcp-client"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 description = "MCP client (stdio JSON-RPC) for the sensei orchestrator — connects, lists tools, and calls them"
 license = "MIT"
