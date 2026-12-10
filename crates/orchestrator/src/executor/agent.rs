@@ -3,7 +3,7 @@
 //! readability; both are `impl Executor` methods and share its private state.
 
 use kernel::types::request::{
-    InferenceRequest, Message, MessageContent, MessageRole, ToolCall, ToolDefinition,
+    InferenceRequest, Message, MessageContent, MessageRole, Payload, ToolCall, ToolDefinition,
 };
 use orchestrator_core::{
     AgentDefinition, AgentRef, ContextKey, EffectClass, EffectId, JournalEvent, NodeId,
@@ -54,6 +54,9 @@ struct AgentRun<'a> {
     confirm_timeout: Option<chrono::Duration>,
     /// AG-15: per-tool call ceilings for this invocation (tool → most calls).
     tool_limits: std::collections::HashMap<String, u32>,
+    /// AG-8 #154: the agent's `min_output_tokens` floor. Every turn request of
+    /// this invocation carries `max_tokens` at least this value.
+    min_output_tokens: Option<u32>,
     /// SP-7b: the MEASURED cut this node's `system` half was rendered under, or `None` when
     /// the prompt was dispatched whole.
     ///
@@ -614,6 +617,7 @@ impl Executor {
             confirm_tools: agent.confirm_tools.clone(),
             confirm_timeout: agent.confirm_timeout,
             tool_limits: agent.tool_limits.clone(),
+            min_output_tokens: agent.min_output_tokens,
             context_cut,
         };
 
@@ -864,13 +868,22 @@ impl Executor {
         }
         // Correlation id (gh#106): the turn's effect id links the gateway
         // trace back to this journaled effect.
-        let request = build_chat_request_with_correlation(
+        let mut request = build_chat_request_with_correlation(
             &ar.chain,
             &ar.system,
             messages.to_vec(),
             ar.tools.clone(),
             Some(eid.0.clone()),
         );
+        // AG-8 #154: the agent's floor rides the turn request as its `max_tokens`
+        // cap. The builder leaves it `None` (model default); only this producer
+        // knows any floor exists. `max_tokens` is not part of the agent's
+        // determinism key, so memo replay is unaffected by the floor.
+        if let Some(floor) = ar.min_output_tokens
+            && let Payload::Chat { max_tokens, .. } = &mut request.payload
+        {
+            *max_tokens = Some(floor);
+        }
         // SP-DATA-5: the token ledger rides as the chokepoint's own `Meter` view rather
         // than the (private, `mod.rs`-owned) `Fold`, so `dispatch_model_turn` stays
         // independent of the fold's shape — and matches the chokepoint's own signature.
