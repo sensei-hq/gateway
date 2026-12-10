@@ -210,6 +210,7 @@ mod tests {
             url: "https://api.stability.ai/v2beta".to_string(),
             api_key_env: Some("__NONEXISTENT_STABILITY_KEY_FOR_TEST__".to_string()),
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: std::collections::HashMap::new(),

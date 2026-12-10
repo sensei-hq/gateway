@@ -149,6 +149,7 @@ fn router(url: &str, key_env: Option<&str>) -> RouterConfig {
         url: url.into(),
         api_key_env: key_env.map(str::to_string),
         api_key: None,
+        bearer_token: None,
         enabled: true,
         timeout_ms: None,
         headers: std::collections::HashMap::new(),

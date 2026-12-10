@@ -121,6 +121,7 @@ mod tests {
             url: "https://example".into(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled,
             timeout_ms: None,
             headers: HashMap::new(),

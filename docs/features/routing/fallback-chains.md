@@ -167,6 +167,7 @@ Which errors can vs. cannot advance the walk:
 | `ModelUnavailable`      | if listed | This model/adapter can't serve it; try the next. |
 | `BudgetExceeded`        | if listed | A cheaper candidate later in the chain may fit the budget. |
 | `Authentication`        | **never** | A bad/missing credential will not be fixed by another candidate; failing over would mask the misconfiguration. |
+| `TokenExpired`          | **never** | A 401 on a bearer credential (gh#36): a refresh signal for the consumer, not a candidate fault — failing over would hide the expiring token. Never locks out either. |
 | `Network(_)`            | **never** | Local/transport failure, not attributable to the candidate. |
 | `Serialization(_)`      | **never** | Bug in the request/response shape; retrying elsewhere won't help. |
 | `NoCandidates`          | **never** | Raised before the walk; not an in-walk failure. |

@@ -67,6 +67,7 @@ fn error_code(err: &GatewayError) -> &'static str {
         GatewayError::ProviderError { .. } => "provider_error",
         GatewayError::ModelUnavailable { .. } => "model_unavailable",
         GatewayError::Authentication { .. } => "authentication",
+        GatewayError::TokenExpired { .. } => "token_expired",
         GatewayError::Unsupported { .. } => "unsupported",
         GatewayError::AllAttemptsFailed { .. } => "all_attempts_failed",
         GatewayError::NoCandidates { .. } => "no_candidates",

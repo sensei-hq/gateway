@@ -64,6 +64,14 @@ pub enum GatewayError {
     #[error("authentication failed for adapter '{adapter}': {message}")]
     Authentication { adapter: String, message: String },
 
+    /// A 401 on a **bearer** credential (gh#36): the token was truthful when the
+    /// consumer resolved it and went stale mid-flight (or was revoked). Unlike
+    /// `Authentication` (a bad BYOK key — retrying never helps, so it locks
+    /// out), this is a refresh signal: the consumer supplies a fresh bearer and
+    /// calls again. The gateway never falls back or locks out on it.
+    #[error("bearer token expired for adapter '{adapter}': {message}")]
+    TokenExpired { adapter: String, message: String },
+
     #[error("rate limited by adapter '{adapter}'{}", retry_after_ms.map(|ms| format!(", retry after {ms}ms")).unwrap_or_default())]
     RateLimit {
         adapter: String,
@@ -323,12 +331,14 @@ impl GatewayError {
             GatewayError::BudgetExceeded { .. } => {
                 triggers.contains(&FallbackTrigger::BudgetExceeded)
             }
-            // Auth, Unsupported (handled by the early return above; kept
+            // Auth, TokenExpired (a refresh signal, not a candidate fault),
+            // Unsupported (handled by the early return above; kept
             // here for exhaustiveness), AllAttemptsFailed, Quota (a
             // per-subject hard stop, not a provider fault), and
             // ModelNotReady (a still-provisioning model, not a provider
             // fault) never trigger fallback.
             GatewayError::Authentication { .. }
+            | GatewayError::TokenExpired { .. }
             | GatewayError::Unsupported { .. }
             | GatewayError::AllAttemptsFailed { .. }
             | GatewayError::NoCandidates { .. }
@@ -564,6 +574,15 @@ mod tests {
                 message: "bad".into(),
             }
             .is_retryable()
+        );
+
+        assert!(
+            !GatewayError::TokenExpired {
+                adapter: "a".into(),
+                message: "stale".into(),
+            }
+            .is_retryable(),
+            "an expired bearer is a refresh signal, not a retry"
         );
 
         assert!(

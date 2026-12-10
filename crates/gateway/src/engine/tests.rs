@@ -23,6 +23,7 @@ fn test_config_with_noop() -> GatewayConfig {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -117,6 +118,7 @@ fn priced_gateway_config() -> GatewayConfig {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -258,6 +260,7 @@ async fn chain_selection_injects_resolved_api_model_id() {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -558,6 +561,7 @@ async fn reserved_capability_returns_unsupported_not_no_adapter() {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -1230,6 +1234,7 @@ fn test_config_with_failing_and_noop() -> GatewayConfig {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -1241,6 +1246,7 @@ fn test_config_with_failing_and_noop() -> GatewayConfig {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -1592,6 +1598,76 @@ async fn a_split_plane_chain_records_per_step_location_in_one_trace() {
         }),
         "second step ran in the cloud"
     );
+}
+
+#[tokio::test]
+async fn a_401_on_a_bearer_router_is_a_refresh_signal_not_a_lockout() {
+    // gh#36: a 401 on a bearer-marked router surfaces as TokenExpired and
+    // does NOT lock the model out — the consumer refreshes its bearer and
+    // calls again.
+    let mut config = test_config_with_failing_and_noop();
+    config.routers.get_mut("failing").unwrap().bearer_token =
+        Some("oauth-access-token".to_string());
+    let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
+    let gw = Gateway::new(config, AdapterRegistry::new(), cb);
+    register_failing(
+        &gw,
+        GatewayError::Authentication {
+            adapter: "failing".into(),
+            message: "token expired".into(),
+        },
+    )
+    .await;
+    register_noop(&gw).await;
+
+    let res = gw.execute(&chat_request()).await;
+    assert!(
+        res.is_err(),
+        "no fallback: TokenExpired is a consumer signal"
+    );
+    let err = res.unwrap_err();
+    assert!(
+        matches!(err, GatewayError::AllAttemptsFailed { .. }),
+        "single-candidate chain surfaces the failure, got {err:?}"
+    );
+
+    // The second call still attempts "failing" FIRST — no terminal lockout
+    // (a locked-out model would be skipped and NOOP would serve instead).
+    let err2 = gw.execute(&chat_request()).await.unwrap_err();
+    let detail = format!("{err2:?}");
+    assert!(
+        detail.contains("failing") && detail.contains("token expired"),
+        "the second call must still reach the bearer router first: {detail}"
+    );
+}
+
+#[tokio::test]
+async fn a_401_on_a_byok_router_still_locks_out() {
+    // gh#36 the other way: BYOK semantics are unchanged — a 401 on a router
+    // without a bearer credential locks the model out terminally.
+    let gw = test_gateway_with_chain();
+    register_failing(
+        &gw,
+        GatewayError::Authentication {
+            adapter: "failing".into(),
+            message: "bad key".into(),
+        },
+    )
+    .await;
+    register_noop(&gw).await;
+
+    // Authentication never falls back: the first call errors (the 401 is
+    // terminal for the chain).
+    let err = gw.execute(&chat_request()).await.unwrap_err();
+    assert!(
+        format!("{err:?}").contains("authentication failed"),
+        "BYOK 401 keeps surfacing as Authentication: {err:?}"
+    );
+    // The terminal lockout skips "failing" on the next call: noop serves.
+    let response2 = gw.execute(&chat_request()).await.unwrap();
+    assert_eq!(response2.model, Some("noop".to_string()));
+    assert_eq!(response2.attempts.len(), 1);
+    assert_eq!(response2.attempts[0].adapter, "noop");
 }
 
 #[tokio::test]
@@ -2030,6 +2106,7 @@ fn cap_config() -> GatewayConfig {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -2231,6 +2308,7 @@ async fn execute_all_fail_returns_error() {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -2314,6 +2392,7 @@ async fn execute_adapter_not_found() {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -2325,6 +2404,7 @@ async fn execute_adapter_not_found() {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -2433,6 +2513,7 @@ async fn execute_all_fail_populates_attempts_detail() {
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
+                bearer_token: None,
                 enabled: true,
                 timeout_ms: None,
                 headers: HashMap::new(),
@@ -3093,6 +3174,7 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -3206,6 +3288,7 @@ async fn execute_stream_falls_back_before_first_byte() {
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
+                bearer_token: None,
                 enabled: true,
                 timeout_ms: None,
                 headers: HashMap::new(),
@@ -3716,6 +3799,7 @@ fn router(enabled: bool) -> RouterConfig {
         url: "http://localhost".to_string(),
         api_key_env: None,
         api_key: None,
+        bearer_token: None,
         enabled,
         timeout_ms: None,
         headers: HashMap::new(),
@@ -4820,6 +4904,7 @@ fn ab_chain_config_priced(
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
+                bearer_token: None,
                 enabled: true,
                 timeout_ms: None,
                 headers: HashMap::new(),
@@ -5136,6 +5221,7 @@ async fn all_structural_selection_stays_no_candidates() {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -5445,6 +5531,7 @@ fn window_chain_config(big: u32, small: u32) -> GatewayConfig {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -5918,6 +6005,7 @@ async fn a_mid_stream_failure_is_recorded_as_a_failure() {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -6018,6 +6106,7 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -6189,6 +6278,7 @@ fn single_endpoint_config(id: &str) -> GatewayConfig {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),
@@ -6509,6 +6599,7 @@ fn mid_gateway_config() -> GatewayConfig {
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: HashMap::new(),

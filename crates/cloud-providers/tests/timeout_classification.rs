@@ -16,6 +16,7 @@ fn router_config(url: &str, timeout_ms: Option<u64>) -> RouterConfig {
         url: url.to_string(),
         api_key_env: None,
         api_key: None,
+        bearer_token: None,
         enabled: true,
         timeout_ms,
         headers: HashMap::new(),

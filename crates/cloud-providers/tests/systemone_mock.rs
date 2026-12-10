@@ -28,6 +28,7 @@ fn keyless(url: &str) -> RouterConfig {
     RouterConfig {
         url: url.to_string(),
         api_key: None,
+        bearer_token: None,
         api_key_env: None,
         enabled: true,
         timeout_ms: Some(5000),

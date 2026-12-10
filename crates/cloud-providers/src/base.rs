@@ -68,14 +68,23 @@ pub fn map_reqwest_error(adapter: &str, model: &str, e: reqwest::Error) -> Gatew
     }
 }
 
-/// Resolve an API key for an adapter request.
+/// Resolve the credential an adapter sends as `Authorization: Bearer …`.
 ///
 /// Precedence:
-///   1. `config.api_key` (literal — the daemon populates this after
-///      reading the Keychain).
-///   2. `config.api_key_env` (env var name — original behaviour).
-///   3. None.
+///   1. `config.bearer_token` (gh#36: an already-resolved OAuth access
+///      token; setting it also marks the router bearer-kind — see
+///      [`GatewayError::TokenExpired`]. The per-request `credentials`
+///      override lands here on bearer routers, so a refreshed per-call
+///      bearer wins).
+///   2. `config.api_key` (literal — the daemon populates this after
+///      reading the Keychain; also carries the per-request override on
+///      BYOK routers).
+///   3. `config.api_key_env` (env var name — original behaviour).
+///   4. None.
 pub fn resolve_api_key(config: &RouterConfig) -> Option<String> {
+    if let Some(bearer) = config.bearer_token.as_ref() {
+        return Some(bearer.clone());
+    }
     if let Some(literal) = config.api_key.as_ref() {
         return Some(literal.clone());
     }
@@ -83,6 +92,12 @@ pub fn resolve_api_key(config: &RouterConfig) -> Option<String> {
         .api_key_env
         .as_ref()
         .and_then(|env_var| std::env::var(env_var).ok())
+}
+
+/// Whether this router's credential is bearer-kind (gh#36) — i.e. a 401 means
+/// refresh-and-call-again, not a terminal lockout.
+pub fn is_bearer_router(config: &RouterConfig) -> bool {
+    config.bearer_token.is_some()
 }
 
 /// [`resolve_api_key`], mapping a missing key to `GatewayError::Authentication`
@@ -400,6 +415,7 @@ mod tests {
         RouterConfig {
             url: "https://x".into(),
             api_key,
+            bearer_token: None,
             api_key_env: env,
             enabled: true,
             timeout_ms: None,

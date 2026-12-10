@@ -276,6 +276,7 @@ mod tests {
             url: "https://api.together.xyz/v1".to_string(),
             api_key_env: Some("__NONEXISTENT_TOGETHER_KEY_FOR_TEST__".to_string()),
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: None,
             headers: std::collections::HashMap::new(),

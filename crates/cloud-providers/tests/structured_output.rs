@@ -20,6 +20,7 @@ fn router(url: &str) -> RouterConfig {
         url: url.to_string(),
         api_key_env: None,
         api_key: Some("test-key".into()),
+        bearer_token: None,
         enabled: true,
         timeout_ms: None,
         headers: HashMap::new(),
