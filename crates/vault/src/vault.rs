@@ -7,6 +7,7 @@
 //! overwritten. Decrypted secrets live in [`Zeroizing`] and are never logged.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -68,17 +69,53 @@ pub struct OAuthCredential<'a> {
     pub client_id: Option<&'a str>,
 }
 
+/// One per-use decrypt audit event: which tenant's router credential was decrypted.
+/// Carries no secret material — ever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecryptEvent {
+    pub tenant: Uuid,
+    pub router: Uuid,
+}
+
+/// Best-effort sink for per-use decrypt events (the epic's "Also" line: a per-use
+/// decrypt audit). Implementations must be cheap and non-blocking — they never
+/// fail the call they describe. A consumer that wants durable audit persists
+/// the events itself; the vault only reports them.
+pub trait DecryptAuditor: Send + Sync {
+    fn record(&self, event: DecryptEvent);
+}
+
 /// Seals/unseals provider credentials under a per-tenant DEK (sealed under `K`'s KEK),
 /// storing the sealed bytes via `S`. Generic so both strategos (Postgres store) and sensei
 /// (its own store) share one hardened implementation.
 pub struct Vault<K, S> {
     kek: K,
     store: S,
+    auditor: Option<Arc<dyn DecryptAuditor>>,
 }
 
 impl<K: KekProvider, S: VaultStore> Vault<K, S> {
     pub fn new(kek: K, store: S) -> Self {
-        Self { kek, store }
+        Self {
+            kek,
+            store,
+            auditor: None,
+        }
+    }
+
+    /// Attach a [`DecryptAuditor`] notified on every successful credential decrypt
+    /// (api-key and OAuth, single and per-tenant resolves). Builder-style; empty
+    /// by default (no events reported).
+    pub fn with_decrypt_auditor(mut self, auditor: Arc<dyn DecryptAuditor>) -> Self {
+        self.auditor = Some(auditor);
+        self
+    }
+
+    /// Report one per-use decrypt event, if an auditor is attached.
+    fn record_decrypt(&self, tenant: Uuid, router: Uuid) {
+        if let Some(auditor) = &self.auditor {
+            auditor.record(DecryptEvent { tenant, router });
+        }
     }
 
     /// AAD binding a credential to its `(tenant, router)`: the two UUIDs concatenated.
@@ -158,11 +195,9 @@ impl<K: KekProvider, S: VaultStore> Vault<K, S> {
             return Ok(None);
         };
         let dek = self.dek(tenant).await?;
-        Ok(Some(crypto::unseal_credential(
-            &dek,
-            &Self::aad(tenant, router),
-            &sealed,
-        )?))
+        let key = crypto::unseal_credential(&dek, &Self::aad(tenant, router), &sealed)?;
+        self.record_decrypt(tenant, router);
+        Ok(Some(key))
     }
 
     /// Decrypt every active credential for the tenant into a `router_name → key` map
@@ -180,6 +215,7 @@ impl<K: KekProvider, S: VaultStore> Vault<K, S> {
         for row in rows {
             let key =
                 crypto::unseal_credential(&dek, &Self::aad(tenant, row.router_id), &row.sealed)?;
+            self.record_decrypt(tenant, row.router_id);
             out.insert(row.router_name, key.to_string());
         }
         Ok(out)
@@ -315,6 +351,7 @@ impl<K: KekProvider, S: VaultStore> Vault<K, S> {
         };
         let dek = self.dek(tenant).await?;
         let json = crypto::unseal_credential(&dek, &Self::aad(tenant, router), &sealed)?;
+        self.record_decrypt(tenant, router);
         let bundle: OAuthBundle = serde_json::from_str(&json).map_err(|_| VaultError::Codec)?;
         Ok(Some(OAuthToken {
             access_token: Zeroizing::new(bundle.access_token),
@@ -347,6 +384,7 @@ impl<K: KekProvider, S: VaultStore> Vault<K, S> {
         for row in rows {
             let json =
                 crypto::unseal_credential(&dek, &Self::aad(tenant, row.router_id), &row.sealed)?;
+            self.record_decrypt(tenant, row.router_id);
             let bundle: OAuthBundle = serde_json::from_str(&json).map_err(|_| VaultError::Codec)?;
             out.insert(row.router_name, bundle.access_token);
         }
@@ -359,9 +397,56 @@ mod tests {
     use super::*;
     use crate::kek::StaticKekProvider;
     use crate::test_support::MemoryStore;
+    use std::sync::Mutex;
 
     fn vault() -> Vault<StaticKekProvider, MemoryStore> {
         Vault::new(StaticKekProvider::new([7u8; 32]), MemoryStore::default())
+    }
+
+    struct EventLog(Arc<Mutex<Vec<DecryptEvent>>>);
+
+    impl DecryptAuditor for EventLog {
+        fn record(&self, event: DecryptEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn decrypts_are_audited_per_use() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let v = vault().with_decrypt_auditor(Arc::new(EventLog(Arc::clone(&log))));
+        let (t, r1, r2) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        v.store_router_key(t, r1, "sk-one", None, "tester")
+            .await
+            .unwrap();
+        v.store_router_key(t, r2, "sk-two", None, "tester")
+            .await
+            .unwrap();
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "storing seals, it does not decrypt"
+        );
+
+        v.resolve_router_key(t, r1).await.unwrap().unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [DecryptEvent {
+                tenant: t,
+                router: r1
+            }],
+            "one event per successful decrypt"
+        );
+
+        v.resolve_tenant_keys(t).await.unwrap();
+        let events = log.lock().unwrap();
+        assert_eq!(events.len(), 3, "per-tenant resolve audits each row");
+        // Row order is the store's, so compare as a set.
+        for router in [r1, r2] {
+            assert!(
+                events[1..].contains(&DecryptEvent { tenant: t, router }),
+                "event for router {router} missing: {events:?}"
+            );
+        }
     }
 
     #[tokio::test]
