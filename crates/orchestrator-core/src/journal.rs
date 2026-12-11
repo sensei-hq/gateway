@@ -291,6 +291,19 @@ pub enum JournalEvent {
         node: NodeId,
         payload: serde_json::Value,
     },
+    /// AG-8 #136: a business-level signal arrived, addressed by the key an
+    /// `AwaitSignal` node declares on itself (the `key` field of
+    /// `NodeKind::AwaitSignal`) rather than by node id. Folded LAST-wins per key,
+    /// exactly like `SignalReceived` is folded per node: an operator can correct a mistaken
+    /// delivery before the run resumes. At most one node declares a given key
+    /// (`Graph::validate_dag` rejects a shared key), so this resolves to one
+    /// node — and answers ONLY an `AwaitSignal`. A `HumanGate` is answerable
+    /// ONLY by [`JournalEvent::GateDecided`], so this bypasses no menu
+    /// validation, for the same reason `SignalReceived` does not.
+    SignalReceivedKey {
+        key: String,
+        payload: serde_json::Value,
+    },
     /// SP-6 s2: a `HumanGate` has begun asking, carrying the MENU the human was shown.
     ///
     /// The options are journaled rather than re-read from the graph for the same reason

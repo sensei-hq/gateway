@@ -39,7 +39,10 @@ fn is_hitl(entry: &str) -> bool {
 fn hold() -> Node {
     Node {
         id: NodeId("hold".into()),
-        kind: NodeKind::AwaitSignal { timeout: None },
+        kind: NodeKind::AwaitSignal {
+            timeout: None,
+            key: None,
+        },
         deps: vec![],
     }
 }
@@ -128,7 +131,28 @@ fn signal_graph() -> Graph {
         nodes: vec![
             Node {
                 id: NodeId("gate".into()),
-                kind: NodeKind::AwaitSignal { timeout: None },
+                kind: NodeKind::AwaitSignal {
+                    timeout: None,
+                    key: None,
+                },
+                deps: vec![],
+            },
+            hold(),
+        ],
+    }
+}
+
+/// Same, but `gate` is addressed by its business-level key instead of its id
+/// (AG-8 #136).
+fn keyed_signal_graph() -> Graph {
+    Graph {
+        nodes: vec![
+            Node {
+                id: NodeId("gate".into()),
+                kind: NodeKind::AwaitSignal {
+                    timeout: None,
+                    key: Some("order-42".into()),
+                },
                 deps: vec![],
             },
             hold(),
@@ -170,6 +194,68 @@ async fn signal_hooks_fire_once_per_occurrence_and_never_on_a_resumed_replay() {
         h.drive_hitl(&graph).await,
         Vec::<String>::new(),
         "a resumed drive that REPLAYS the completed node must not report the signal again"
+    );
+    assert_eq!(h.drive_hitl(&graph).await, Vec::<String>::new());
+}
+
+/// AG-8 #136: the same once-per-occurrence rule through the keyed path — the hook
+/// fires on the drive that honours the keyed payload, and never on a replay, which
+/// proves the per-key decision seq bookkeeping (a keyed row has no per-node seq).
+#[tokio::test]
+async fn a_keyed_signal_reports_received_once_per_occurrence_and_never_on_replay() {
+    let mut h = Harness::new(None);
+    let graph = keyed_signal_graph();
+
+    assert_eq!(
+        h.drive_hitl(&graph).await,
+        vec!["signal_awaited(gate,None)", "signal_awaited(hold,None)"],
+        "the first drive asks both nodes, once each"
+    );
+
+    h.append(JournalEvent::SignalReceivedKey {
+        key: "order-42".into(),
+        payload: serde_json::json!({ "decision": "approved" }),
+    })
+    .await;
+    assert_eq!(
+        h.drive_hitl(&graph).await,
+        vec![r#"signal_received(gate,{"decision":"approved"})"#],
+        "the drive that honours the keyed signal reports it, once"
+    );
+    assert_eq!(
+        h.drive_hitl(&graph).await,
+        Vec::<String>::new(),
+        "a resumed drive that REPLAYS the completed node must not report the signal again"
+    );
+    assert_eq!(h.drive_hitl(&graph).await, Vec::<String>::new());
+}
+
+/// A keyed correction honoured by a later drive is reported again — the per-key
+/// seq makes a correction distinguishable from a replay, exactly as the per-node
+/// seq does for node-addressed signals.
+#[tokio::test]
+async fn a_corrected_keyed_signal_honoured_after_the_first_is_reported_once() {
+    let mut h = Harness::new(None);
+    let graph = keyed_signal_graph();
+    h.drive(&graph).await;
+
+    h.append(JournalEvent::SignalReceivedKey {
+        key: "order-42".into(),
+        payload: serde_json::json!("first"),
+    })
+    .await;
+    assert_eq!(
+        h.drive_hitl(&graph).await,
+        vec![r#"signal_received(gate,"first")"#]
+    );
+    h.append(JournalEvent::SignalReceivedKey {
+        key: "order-42".into(),
+        payload: serde_json::json!("second"),
+    })
+    .await;
+    assert_eq!(
+        h.drive_hitl(&graph).await,
+        vec![r#"signal_received(gate,"second")"#]
     );
     assert_eq!(h.drive_hitl(&graph).await, Vec::<String>::new());
 }
@@ -898,6 +984,7 @@ async fn awaited_hooks_carry_the_recorded_deadline_and_the_journaled_prompt() {
     }
     graph.nodes[1].kind = NodeKind::AwaitSignal {
         timeout: Some(hour),
+        key: None,
     };
     assert_eq!(
         h.drive_hitl(&graph).await,

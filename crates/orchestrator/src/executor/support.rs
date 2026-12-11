@@ -217,6 +217,15 @@ pub(crate) fn fold_journal(
                 fold.decision_rows
                     .insert(*seq, DecisionContent::Signal(payload.clone()));
             }
+            // AG-8 #136: the keyed counterpart — EXPLICIT for the same reason as
+            // above (a silently-swallowed keyed signal would mean a node that can
+            // never be answered by its business key). LAST wins per key.
+            JournalEvent::SignalReceivedKey { key, payload } => {
+                fold.keyed_signals.insert(key.clone(), payload.clone());
+                fold.keyed_decision_seqs.insert(key.clone(), *seq);
+                fold.decision_rows
+                    .insert(*seq, DecisionContent::Signal(payload.clone()));
+            }
             // SP-6 s1: also EXPLICIT, for the same reason. FIRST wins —
             // `entry().or_insert()`, NOT `insert` — the opposite asymmetry from
             // `SignalReceived` above and deliberately so: overwriting here would let a
