@@ -175,7 +175,7 @@ impl Gateway {
     /// two already. The probe is the reason the third exists: it must judge the
     /// request exactly as `execute` would, or its answer prices a selection
     /// that was never going to happen.
-    pub(crate) fn selection_criteria_for(request: &InferenceRequest) -> SelectionCriteria {
+    pub fn selection_criteria_for(request: &InferenceRequest) -> SelectionCriteria {
         // TWO size estimates over one payload, for two gates that want opposite
         // biases: `input_tokens` is the cost figure the `BudgetGate` prices
         // from, and `input_tokens_pessimistic` is the window figure the
@@ -641,7 +641,8 @@ impl Gateway {
     }
 
     /// AG-8 #155: the price of the model that would serve `request` — the
-    /// selected candidate's own [`ModelPricing`], as opposed to
+    /// selected candidate's own
+    /// [`ModelPricing`](kernel::types::config::ModelPricing), as opposed to
     /// [`Self::worst_case_pricing`]'s chain-wide maximum. Lets a pre-selection
     /// clamp convert a budget at the price the call will actually pay.
     ///
