@@ -690,16 +690,17 @@ pub fn available_context_bytes(window: u32, transcript_tokens: u32) -> Option<us
     Some(spare as usize * 3)
 }
 
-/// The estimator-counted byte weight of one tool schema.
+/// The byte weight of one tool schema: `name + description + input_schema.to_string()`.
 ///
-/// Mirrors `estimate_input_tokens_pessimistic`'s tools term exactly — `name + description +
-/// input_schema.to_string()`. It is a separate function from the estimator rather than a call
-/// into it because the estimator answers in TOKENS over a whole payload, and dropping schemas
-/// needs a per-schema BYTE figure.
+/// The same string set `estimate_input_tokens_pessimistic` tokenizes for its tools term
+/// — so the renderer (which sizes in bytes) and the estimator (which counts in tokens)
+/// cover identical content. It is a separate function from the estimator rather than a call
+/// into it because the estimator answers over a whole payload, and dropping schemas needs
+/// a per-schema BYTE figure.
 ///
-/// Being a mirror, it can drift, so it is pinned to the estimator ACROSS THE CRATE BOUNDARY by
-/// `the_byte_budget_is_the_gateway_estimators_own_arithmetic`. That test builds a payload whose
-/// counted content is one whole budget, sized as `system` bytes PLUS one real schema priced by
+/// The coverage mirror is pinned across the crate boundary by
+/// `the_byte_budget_is_the_gateway_estimators_own_arithmetic`: a schema priced
+/// differently from the gateway stops the full-budget payload pricing at its spare.
 /// this function, and asserts the estimator returns exactly the token spare the budget came from.
 /// Sizing the system half as the remainder is what puts this term on trial: price the schema
 /// differently from the gateway and the total stops being one budget, whatever the schema's share
@@ -1893,60 +1894,72 @@ mod tests {
         );
     }
 
-    /// The byte budget is the GATEWAY estimator's own arithmetic, asserted across the crate
-    /// boundary.
+    /// The renderer's budget is the GATEWAY estimator's arithmetic, asserted
+    /// across the crate boundary (AG-8 #153: a real cl100k count now, not a
+    /// `/3` heuristic).
     ///
-    /// [`available_context_bytes`] and [`tool_bytes`] are both mirrors of
-    /// `estimate_input_tokens_pessimistic` — one of its divisor, one of its tools term — and
-    /// until this test nothing in the workspace held either of them to it. This closes both at
-    /// once, and in the only unit that matters: a `Chat` payload whose ENTIRE counted content is
-    /// one budget's worth of bytes must price at exactly the token spare that budget was computed
-    /// from. Part of that content is a real tool schema and the `system` half is sized as the
-    /// REMAINDER after `tool_bytes` prices it, which is what puts the tools term on trial beside
-    /// the divisor: price the schema differently from the gateway and the total stops being one
-    /// budget. The schema is a small share of the bytes, and that does not matter — only the
-    /// difference does.
+    /// Two cases, and they pin different things:
     ///
-    /// `assert_eq!` rather than `<=` deliberately. `<=` would pass a divisor CHANGE in the
-    /// direction that merely wastes window (a bigger divisor ⇒ the same bytes price cheaper ⇒
-    /// the budget under-fills), and the equality is what pins the `× 3` from both sides without
-    /// naming `3` anywhere in the test.
+    /// **Case 1** sizes a `system` string to an EXACT token target (by search —
+    /// the estimator is monotonic in length) beside a real tool schema, and the
+    /// full payload must price at exactly `window - MIN_OUTPUT_TOKENS -
+    /// transcript`. The schema is a small share of the bytes, and the search
+    /// compensates for it to the token, which is what puts the estimator's
+    /// tools term on trial: price the schema differently from the gateway and
+    /// the total stops being one budget.
     ///
-    /// It does NOT pin a drift smaller than the estimator's own rounding: `div_ceil(3)` maps
-    /// three byte counts to one token, so a mirror one or two bytes light is invisible here. A
-    /// tools term that gained or lost a whole field is not.
+    /// **Case 2** pins the DECOMPOSITION, through PRODUCTION functions:
+    /// `transcript_estimate` measured separately must agree with the estimator
+    /// inside the full payload, in either direction. A probe a few tokens light
+    /// leaves the payload pricing over the window, a few heavy under it.
     ///
-    /// # The second case pins the DECOMPOSITION, and only a specific class of drift can break it
-    ///
-    /// The plan's own self-review flagged that the transcript term — `transcript_estimate`, a
-    /// payload carrying the messages and nothing else — was "a reasonable decomposition of the
-    /// estimator's sum but NOT verified against `estimate_input_tokens_pessimistic`'s exact
-    /// arithmetic". The second case verifies it, through the PRODUCTION function rather than a
-    /// copy of the probe: measure the transcript, take it off the window, size the whole
-    /// `system` half to what is left, and the full payload must price at exactly
-    /// `window - MIN_OUTPUT_TOKENS`.
-    ///
-    /// What it catches is worth stating exactly, because the reviewer's stated hazard — "add a
-    /// per-message overhead term or count `Message.attachments` and `transcript` becomes an
-    /// under-estimate" — turns out NOT to be one, and asserting it here would have been a fifth
-    /// false claim. `est(3T + rest) == T + est(rest)` for any `rest`, so a term the estimator
-    /// charges over the MESSAGES is charged in the probe AND in the payload and CANCELS. That
-    /// holds whether the term is in chars or added in tokens after the division: verified by
-    /// mutation — `+ messages.len()` on the estimator's return leaves BOTH cases green.
-    ///
-    /// What it does catch is a DISAGREEMENT between [`transcript_estimate`] and what the
-    /// estimator charges those same messages inside the real payload, in either direction. The
-    /// equality is two-sided and the `system` half is sized FROM the transcript figure, so a
-    /// probe `δ` tokens light leaves the payload pricing `δ` over the window and one `δ` heavy
-    /// leaves it `δ` under. Mutation-verified: a `transcript_estimate` one token light reddens
-    /// this case with `3841` against `3840` and leaves the first one green, because that one has
-    /// no transcript to measure. That disagreement is exactly what the plan's self-review asked
-    /// to be verified, and it is the failure that would silently overflow a real window.
+    /// What this test does NOT pin anymore: the old `/3` divisor (deleted with
+    /// the heuristic) and the byte budget's exactness. `available_context_bytes`
+    /// returns `spare * 3` BYTES for a token spare — a heuristic allowance, not
+    /// a guarantee: in English (~4 bytes/token) it conservatively under-fills,
+    /// in byte-dense scripts it is exact, and in neither is it the safety
+    /// mechanism (the `ContextWindowGate` is). What IS pinned about it is the
+    /// safe direction below: ASCII content filled to the byte budget prices
+    /// UNDER the spare.
     #[test]
     fn the_byte_budget_is_the_gateway_estimators_own_arithmetic() {
+        use kernel::types::request::Payload;
+
+        fn sized_system(target: u32) -> String {
+            // `estimate_input_tokens_pessimistic` over a system-only payload is
+            // `count_tokens(system)`, monotonic non-decreasing in length, so the
+            // search lands exactly. "s" padding is arbitrary but stable.
+            let est = |n: usize| {
+                gateway::estimate_input_tokens_pessimistic(&Payload::Chat {
+                    messages: Vec::new(),
+                    system: Some("s".repeat(n)),
+                    max_tokens: None,
+                    temperature: None,
+                    tools: Vec::new(),
+                    response_format: None,
+                    tool_choice: None,
+                    top_p: None,
+                    stop: Vec::new(),
+                    seed: None,
+                })
+            };
+            let (mut lo, mut hi) = (0usize, target as usize * 9 + 9);
+            while lo <= hi {
+                let mid = (lo + hi) / 2;
+                let n = est(mid);
+                if n == target {
+                    return "s".repeat(mid);
+                } else if n < target {
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            panic!("no exact system sizing for {target} tokens")
+        }
+
         let window = 4_096u32;
-        let transcript = 96u32;
-        let budget = available_context_bytes(window, transcript).expect("room to budget");
+        let reserve = u32::try_from(orchestrator_core::MIN_OUTPUT_TOKENS).expect("small");
         // A schema with all three counted parts non-empty, so a tools term that stopped counting
         // any one of them shows up as a difference rather than as a zero either way.
         let tool = ToolDefinition {
@@ -1958,10 +1971,9 @@ mod tests {
                 "required": ["path"]
             }),
         };
-        let schema_bytes = tool_bytes(&tool);
-        let payload = kernel::types::request::Payload::Chat {
+        let schema_payload = Payload::Chat {
             messages: Vec::new(),
-            system: Some("s".repeat(budget - schema_bytes)),
+            system: None,
             max_tokens: None,
             temperature: None,
             tools: vec![tool],
@@ -1971,13 +1983,78 @@ mod tests {
             stop: Vec::new(),
             seed: None,
         };
-        let spare_tokens = window
-            - u32::try_from(orchestrator_core::MIN_OUTPUT_TOKENS).expect("the reserve is small")
-            - transcript;
+        let schema_tokens = gateway::estimate_input_tokens_pessimistic(&schema_payload);
+        assert!(
+            schema_tokens > 0,
+            "the tools term must see the schema — the fixture is vacuous otherwise"
+        );
+        let spare = window - reserve - 96u32;
+        let payload = Payload::Chat {
+            messages: Vec::new(),
+            system: Some(sized_system(spare - schema_tokens)),
+            max_tokens: None,
+            temperature: None,
+            tools: vec![ToolDefinition {
+                name: "fs_write".into(),
+                description: Some("Write a file to the run's workspace".into()),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }),
+            }],
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+        };
         assert_eq!(
             gateway::estimate_input_tokens_pessimistic(&payload),
-            spare_tokens,
-            "one budget's worth of bytes must price at exactly the tokens it was budgeted from"
+            spare,
+            "a system sized to the token target beside a real schema must price at              exactly the budget remainder"
+        );
+
+        // The safe direction of the byte budget for English-shaped content: it
+        // under-fills (`spare * 3` bytes at ~4 bytes/token prices at ~0.75 of
+        // the spare). A repeated-byte run (~2 bytes/token here) would exceed
+        // it — the `ContextWindowGate` is what guards those, not the budget.
+        let byte_budget = available_context_bytes(window, 96).expect("room to budget");
+        let byte_filled = Payload::Chat {
+            messages: Vec::new(),
+            system: Some("the ".repeat(
+                (byte_budget
+                    - tool_bytes(&ToolDefinition {
+                        name: "fs_write".into(),
+                        description: Some("Write a file to the run's workspace".into()),
+                        input_schema: serde_json::json!({
+                            "type": "object",
+                            "properties": { "path": { "type": "string" } },
+                            "required": ["path"]
+                        }),
+                    }))
+                    / 4,
+            )),
+            max_tokens: None,
+            temperature: None,
+            tools: vec![ToolDefinition {
+                name: "fs_write".into(),
+                description: Some("Write a file to the run's workspace".into()),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }),
+            }],
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+        };
+        assert!(
+            gateway::estimate_input_tokens_pessimistic(&byte_filled) <= spare,
+            "English-shaped content filling the byte budget prices at or under the spare"
         );
 
         // The decomposition, with a real transcript: exactly what `drive_agent` does.
@@ -1996,18 +2073,29 @@ mod tests {
             measured_transcript > 0,
             "the case is vacuous with an empty transcript — that is the FIRST case"
         );
-        let budget = available_context_bytes(window, measured_transcript).expect("room to budget");
-        let tool = ToolDefinition {
-            name: "fs_read".to_string(),
-            description: Some("Read a file from the run's workspace".to_string()),
-            input_schema: serde_json::json!({ "type": "object" }),
-        };
-        let payload = kernel::types::request::Payload::Chat {
-            messages,
-            system: Some("s".repeat(budget - tool_bytes(&tool))),
+        let messages_only = Payload::Chat {
+            messages: messages.clone(),
+            system: None,
             max_tokens: None,
             temperature: None,
-            tools: vec![tool],
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+        };
+        assert_eq!(
+            gateway::estimate_input_tokens_pessimistic(&messages_only),
+            measured_transcript,
+            "the probe and the payload price the same messages the same way"
+        );
+        let payload: Payload = Payload::Chat {
+            messages,
+            system: Some(sized_system(window - reserve - measured_transcript)),
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
             response_format: None,
             tool_choice: None,
             top_p: None,
@@ -2016,11 +2104,8 @@ mod tests {
         };
         assert_eq!(
             gateway::estimate_input_tokens_pessimistic(&payload),
-            window - u32::try_from(orchestrator_core::MIN_OUTPUT_TOKENS).expect("small"),
-            "the transcript measured by `transcript_estimate`, taken off the window by \
-             `available_context_bytes`, and the `system` half filled to the result must \
-             price at exactly the window less the output reserve — the identity the \
-             executor's budget rests on"
+            window - reserve,
+            "the transcript plus a system sized to the remainder must price at the              window less the output reserve"
         );
     }
 
