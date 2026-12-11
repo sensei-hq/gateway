@@ -167,6 +167,71 @@ impl Gateway {
     }
 
     /// Builds the [`ModelSelectionService`] used by BOTH `execute` and
+    /// The [`SelectionCriteria`] for `request` — the ONE construction site for
+    /// the three selection entry points (`execute`, stream setup,
+    /// [`Self::selected_pricing`]). Was three hand-mirrored builders; a criteria
+    /// field added to two and not the third is a silent routing difference
+    /// between entry points, and the engine tests pin parity between the first
+    /// two already. The probe is the reason the third exists: it must judge the
+    /// request exactly as `execute` would, or its answer prices a selection
+    /// that was never going to happen.
+    pub fn selection_criteria_for(request: &InferenceRequest) -> SelectionCriteria {
+        // TWO size estimates over one payload, for two gates that want opposite
+        // biases: `input_tokens` is the cost figure the `BudgetGate` prices
+        // from, and `input_tokens_pessimistic` is the window figure the
+        // `ContextWindowGate` judges fit by. They must not be swapped — the cost
+        // one omits tool schemas and divides by 4, so feeding it to the window
+        // gate admits exactly the requests that gate exists to catch, and it
+        // compiles. Pinned by
+        // `tests::the_engine_selects_on_the_pessimistic_estimate_not_the_cost_one`.
+        let input_tokens = estimate_input_tokens(&request.payload);
+        let input_tokens_pessimistic = estimate_input_tokens_pessimistic(&request.payload);
+        // The request's output cap feeds the budget estimate (gh#107): price
+        // the output the caller will actually buy, not the model ceiling.
+        let max_output_tokens = match &request.payload {
+            crate::types::request::Payload::Chat { max_tokens, .. } => *max_tokens,
+            _ => None,
+        };
+        // Feature needs for the capability gate (gh#97/#103): schema-constrained,
+        // tool-bearing, or image-bearing requests only admit models that honor them.
+        let (needs_structured_output, needs_tool_calling, needs_vision) = match &request.payload {
+            crate::types::request::Payload::Chat {
+                messages,
+                response_format,
+                tools,
+                ..
+            } => {
+                use crate::types::request::MediaAttachment;
+                let has_image = messages.iter().any(|m| {
+                    m.attachments
+                        .iter()
+                        .any(|a| matches!(a, MediaAttachment::Image { .. }))
+                });
+                (response_format.is_some(), !tools.is_empty(), has_image)
+            }
+            _ => (false, false, false),
+        };
+        SelectionCriteria {
+            capability: request.capability.clone(),
+            model: request.model.clone(),
+            router: request.router.clone(),
+            chain: request.chain.clone(),
+            budget: request.budget,
+            input_tokens: Some(input_tokens),
+            input_tokens_pessimistic: Some(input_tokens_pessimistic),
+            max_output_tokens,
+            needs_structured_output,
+            needs_tool_calling,
+            needs_vision,
+            // One of the TWO sites (with `stream.rs`) where a caller's routing
+            // preferences enter selection. `None` here made the whole of
+            // SP-ROUTE-1 inert with a green suite — `only`/`ignore` never
+            // reached the `RoutingPolicyGate` and no `sort` selected anything.
+            // Pinned by `tests::a_requests_routing_preferences_reach_selection`.
+            preferences: request.routing.clone(),
+        }
+    }
+
     /// `execute_stream` — the single construction site, so Task 9/10's
     /// performance + entropy wiring lands in exactly one place instead of two
     /// copies drifting apart, and so a test can inspect the service this
@@ -532,6 +597,10 @@ impl Gateway {
     /// The axes are maximised independently, so the composite may be dearer than any
     /// single entry; that only biases the clamp toward asking for less.
     ///
+    /// AG-8 #155: the orchestrator's money clamp no longer calls this — it
+    /// probes [`Self::selected_pricing`] and prices at the serving model. Kept
+    /// (public API, conservative bound for callers that want one).
+    ///
     /// **`None` when ANY resolvable entry has `pricing: None`**, as well as for an
     /// unknown chain or one with no resolvable models. `pricing: None` means "free" to
     /// routing (it sorts first under `sort: price`), but to a money cap it means
@@ -569,6 +638,35 @@ impl Gateway {
             });
         }
         worst
+    }
+
+    /// AG-8 #155: the price of the model that would serve `request` — the
+    /// selected candidate's own
+    /// [`ModelPricing`](kernel::types::config::ModelPricing), as opposed to
+    /// [`Self::worst_case_pricing`]'s chain-wide maximum. Lets a pre-selection
+    /// clamp convert a budget at the price the call will actually pay.
+    ///
+    /// Runs the same admission + strategy `execute` runs
+    /// ([`Self::selection_criteria_for`]) on the request AS GIVEN — so the
+    /// caller probes BEFORE clamping, on the unclamped request. Two honest
+    /// races, both bounded: health/cooldown state read here can change between
+    /// the probe and the real dispatch (the pick moves and the price goes with
+    /// it), and a failover that lands on a dearer entry overshoots the clamp by
+    /// the price spread. A composite worst case cannot move either way; this
+    /// trades that absolute bound for the tighter one.
+    ///
+    /// **`None` when the selection would serve an unpriced model** (same
+    /// fail-closed shape as [`Self::worst_case_pricing`]: `pricing: None` is
+    /// unmeasured spend) and when nothing would serve at all (unknown chain,
+    /// no candidates — the call itself will report why).
+    pub async fn selected_pricing(
+        &self,
+        request: &InferenceRequest,
+    ) -> Option<kernel::types::config::ModelPricing> {
+        let config = self.config.read().await;
+        let criteria = Self::selection_criteria_for(request);
+        let result = self.selection_service(&config).select(&criteria);
+        result.selected.and_then(|s| s.model_config.pricing)
     }
 
     /// Attach a readiness probe (the local engine's provisioning supervisor).
@@ -1118,6 +1216,88 @@ mod min_window_tests {
             (p.input_per_1k, p.output_per_1k, p.per_request),
             (0.0, 0.0, None)
         );
+    }
+
+    fn probe_request(chain: &str) -> kernel::types::request::InferenceRequest {
+        kernel::types::request::InferenceRequest {
+            capability: Capability::TextChat,
+            model: None,
+            router: None,
+            chain: Some(chain.into()),
+            payload: kernel::types::request::Payload::Chat {
+                messages: vec![kernel::types::request::Message::text(
+                    kernel::types::request::MessageRole::User,
+                    "hi",
+                )],
+                system: None,
+                max_tokens: None,
+                temperature: None,
+                tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
+            },
+            budget: None,
+            auth: None,
+            panel: None,
+            consensus: None,
+            allow_fallback: true,
+            credentials: Default::default(),
+            routing: None,
+            correlation_id: None,
+            timeout_ms: None,
+        }
+    }
+
+    /// AG-8 #155: the probe names the SERVING model, not the chain worst case.
+    /// Priority 1 serves by default, so its pricing answers even though the
+    /// other entry is dearer on the output axis.
+    #[tokio::test]
+    async fn selected_pricing_is_the_serving_models_pricing() {
+        let gw = Gateway::new(
+            two_model_chain(
+                priced(model("a", 8_000), 1.0, 2.0, None),
+                priced(model("b", 8_000), 0.5, 3.0, Some(0.01)),
+            ),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        );
+        let p = gw
+            .selected_pricing(&probe_request("c"))
+            .await
+            .expect("the serving model is priced");
+        assert_eq!(
+            (p.input_per_1k, p.output_per_1k, p.per_request),
+            (1.0, 2.0, None),
+            "priority 1 serves — its own pricing, not the worst case"
+        );
+    }
+
+    /// A selection that would serve an unpriced model has no bounded price:
+    /// `None`, same fail-closed shape as `worst_case_pricing`.
+    #[tokio::test]
+    async fn selected_pricing_of_an_unpriced_selection_is_none() {
+        let gw = Gateway::new(
+            two_model_chain(model("a", 8_000), priced(model("b", 8_000), 1.0, 2.0, None)),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        );
+        assert!(gw.selected_pricing(&probe_request("c")).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn selected_pricing_unknown_chain_is_none() {
+        let gw = Gateway::new(
+            two_model_chain(
+                priced(model("a", 8_000), 1.0, 2.0, None),
+                priced(model("b", 8_000), 0.5, 3.0, Some(0.01)),
+            ),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        );
+        assert!(gw.selected_pricing(&probe_request("nope")).await.is_none());
     }
 
     #[tokio::test]

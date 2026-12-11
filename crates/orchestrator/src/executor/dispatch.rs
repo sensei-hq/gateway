@@ -717,23 +717,28 @@ impl Executor {
                 output_limit: None,
             }));
         }
-        // AG-12: a money cap needs a PRICE for whatever entry will serve this call, and the
-        // clamp sets `max_tokens` before selection, so it takes the chain's worst case on
-        // every axis (`Gateway::worst_case_pricing`). `None` — an entry without `pricing`,
-        // an unknown chain, or no chain at all — FAILS CLOSED, before any money is spent:
-        // the gateway reports no cost for an unpriced model, so the cap would be blind to
-        // it. This is the pre-call twin of the post-call `Unmetered` refusal below, and a
-        // node failure for the same reason (re-driving the same chain refuses again). A
-        // free model declares an explicit zero price, which prices.
+        // AG-12: a money cap needs a PRICE for whatever entry will serve this call. AG-8
+        // #155: the clamp probes the selection (`Gateway::selected_pricing`) and prices at
+        // the SERVING model's own rates, rather than the chain's worst case on every axis
+        // — a budgeted run on a chain whose primary is cheap can now spend what the
+        // primary's price affords, not what the dearest fallback would. The probe races
+        // health state (documented on the gateway side), and a failover to a dearer entry
+        // overshoots by the price spread. `None` — an unpriced serving model, an unknown
+        // chain, or no chain at all — FAILS CLOSED, before any money is spent: the gateway
+        // reports no cost for an unpriced model, so the cap would be blind to it. This is
+        // the pre-call twin of the post-call `Unmetered` refusal below, and a node failure
+        // for the same reason (re-driving the same chain refuses again). A free model
+        // declares an explicit zero price, which prices.
         //
         // Read for EVERY payload, not just `Chat`: the clamp below only applies to `Chat`,
         // but an `Embed` against an unpriced chain is just as unmeasurable.
         let rates = match meter.money_budget() {
             None => None,
             Some(_) => {
-                let pricing = match request.chain.as_deref() {
-                    Some(chain) => self.gateway.worst_case_pricing(chain).await,
-                    None => None,
+                let pricing = if request.chain.is_some() {
+                    self.gateway.selected_pricing(request).await
+                } else {
+                    None
                 };
                 match pricing {
                     Some(p) => Some(MoneyRates::from_pricing(&p)),
