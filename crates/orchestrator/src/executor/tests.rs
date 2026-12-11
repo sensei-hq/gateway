@@ -2851,6 +2851,7 @@ fn label(event: &JournalEvent) -> String {
         JournalEvent::MoneyBudgetRaised { .. } => "MoneyBudgetRaised".to_string(),
         JournalEvent::SignalAwaited { node, .. } => format!("SignalAwaited({})", node.0),
         JournalEvent::SignalReceived { node, .. } => format!("SignalReceived({})", node.0),
+        JournalEvent::SignalReceivedKey { key, .. } => format!("SignalReceivedKey({key})"),
         // SP-6 s2 (Task 1): no test exercises these yet (Task 5 adds the executor
         // node that journals them), but this labeler is exhaustive by design — an
         // explicit arm now means a future test gets a real label instead of a
@@ -18754,10 +18755,18 @@ mod await_signal {
 
     /// A one-node graph whose sole node is the `AwaitSignal` under test.
     fn await_graph(timeout: Option<Duration>) -> Graph {
+        await_graph_keyed(timeout, None)
+    }
+
+    /// Same, with a business-level signal key declared (AG-8 #136).
+    fn await_graph_keyed(timeout: Option<Duration>, key: Option<&str>) -> Graph {
         Graph {
             nodes: vec![Node {
                 id: gate(),
-                kind: NodeKind::AwaitSignal { timeout },
+                kind: NodeKind::AwaitSignal {
+                    timeout,
+                    key: key.map(str::to_string),
+                },
                 deps: vec![],
             }],
         }
@@ -18859,6 +18868,198 @@ mod await_signal {
         assert!(
             calls.lock().unwrap().is_empty(),
             "an AwaitSignal node spends no tokens"
+        );
+    }
+
+    /// AG-8 #136 — a keyed signal answers a node declaring that key, exactly as a
+    /// node-addressed signal does: early delivery completes on the spot, no
+    /// `SignalAwaited` is journaled, and the payload is the output.
+    #[tokio::test]
+    async fn a_keyed_signal_answers_a_node_declaring_that_key() {
+        let (gw, calls) = recording_gateway().await;
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        seed(
+            &journal,
+            run,
+            vec![JournalEvent::SignalReceivedKey {
+                key: "order-42".into(),
+                payload: serde_json::json!({ "decision": "approved" }),
+            }],
+        )
+        .await;
+
+        let out = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_clock(FakeClock::new(at(1_000_000)))
+            .start(
+                run,
+                &await_graph_keyed(Some(Duration::seconds(HOUR)), Some("order-42")),
+            )
+            .await
+            .expect("start");
+
+        assert!(
+            out.paused.is_none() && out.failed.is_none(),
+            "a keyed answer completes: paused={:?} failed={:?}",
+            out.paused,
+            out.failed
+        );
+        assert_eq!(
+            out.outputs[&gate()]["decision"],
+            "approved",
+            "the keyed payload IS the node's output"
+        );
+        let events = journal.load(run).await.unwrap();
+        assert!(
+            awaited_deadlines(&events).is_empty(),
+            "a keyed node whose answer is already folded never begins waiting"
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "an AwaitSignal node spends no tokens"
+        );
+    }
+
+    /// A keyed signal for a DIFFERENT key is not an answer: the node pauses on its
+    /// deadline, exactly as with no signal at all.
+    #[tokio::test]
+    async fn a_keyed_signal_for_another_key_does_not_answer() {
+        let (gw, _c) = recording_gateway().await;
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        seed(
+            &journal,
+            run,
+            vec![JournalEvent::SignalReceivedKey {
+                key: "order-99".into(),
+                payload: serde_json::json!({ "decision": "approved" }),
+            }],
+        )
+        .await;
+
+        let out = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_clock(FakeClock::new(at(1_000_000)))
+            .start(
+                run,
+                &await_graph_keyed(Some(Duration::seconds(HOUR)), Some("order-42")),
+            )
+            .await
+            .expect("start");
+
+        assert!(
+            out.paused.is_some() && out.failed.is_none(),
+            "a keyed signal for another key leaves the node paused: paused={:?} failed={:?}",
+            out.paused,
+            out.failed
+        );
+    }
+
+    /// Last keyed delivery wins while the node is still paused — the fold rule the
+    /// node-addressed path already pins, carried over to keys.
+    #[tokio::test]
+    async fn a_later_keyed_signal_corrects_an_earlier_one() {
+        let (gw, _c) = recording_gateway().await;
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        seed(
+            &journal,
+            run,
+            vec![
+                JournalEvent::SignalReceivedKey {
+                    key: "order-42".into(),
+                    payload: serde_json::json!({ "decision": "draft" }),
+                },
+                JournalEvent::SignalReceivedKey {
+                    key: "order-42".into(),
+                    payload: serde_json::json!({ "decision": "corrected" }),
+                },
+            ],
+        )
+        .await;
+
+        let out = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_clock(FakeClock::new(at(1_000_000)))
+            .start(
+                run,
+                &await_graph_keyed(Some(Duration::seconds(HOUR)), Some("order-42")),
+            )
+            .await
+            .expect("start");
+
+        assert_eq!(
+            out.outputs[&gate()]["decision"],
+            "corrected",
+            "the correction supersedes the first keyed delivery"
+        );
+    }
+
+    /// A node-addressed signal is MORE specific than a keyed one and wins over it
+    /// when both are folded.
+    #[tokio::test]
+    async fn a_node_addressed_signal_wins_over_a_keyed_one() {
+        let (gw, _c) = recording_gateway().await;
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        seed(
+            &journal,
+            run,
+            vec![
+                JournalEvent::SignalReceivedKey {
+                    key: "order-42".into(),
+                    payload: serde_json::json!({ "decision": "keyed" }),
+                },
+                JournalEvent::SignalReceived {
+                    node: gate(),
+                    payload: serde_json::json!({ "decision": "direct" }),
+                },
+            ],
+        )
+        .await;
+
+        let out = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_clock(FakeClock::new(at(1_000_000)))
+            .start(
+                run,
+                &await_graph_keyed(Some(Duration::seconds(HOUR)), Some("order-42")),
+            )
+            .await
+            .expect("start");
+
+        assert_eq!(
+            out.outputs[&gate()]["decision"],
+            "direct",
+            "the node-addressed signal is the more specific answer"
+        );
+    }
+
+    /// A node that declares no key is node-addressed only: a keyed signal leaves it
+    /// paused, exactly as before keys existed.
+    #[tokio::test]
+    async fn a_keyed_signal_does_not_answer_a_node_addressed_node() {
+        let (gw, _c) = recording_gateway().await;
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        seed(
+            &journal,
+            run,
+            vec![JournalEvent::SignalReceivedKey {
+                key: "order-42".into(),
+                payload: serde_json::json!({ "decision": "approved" }),
+            }],
+        )
+        .await;
+
+        let out = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_clock(FakeClock::new(at(1_000_000)))
+            .start(run, &await_graph(Some(Duration::seconds(HOUR))))
+            .await
+            .expect("start");
+
+        assert!(
+            out.paused.is_some() && out.failed.is_none(),
+            "a node-addressed node ignores keyed signals: paused={:?} failed={:?}",
+            out.paused,
+            out.failed
         );
     }
 
@@ -18980,7 +19181,10 @@ mod await_signal {
             nodes: vec![
                 Node {
                     id: gate(),
-                    kind: NodeKind::AwaitSignal { timeout: None },
+                    kind: NodeKind::AwaitSignal {
+                        timeout: None,
+                        key: None,
+                    },
                     deps: vec![],
                 },
                 Node {
@@ -19043,12 +19247,16 @@ mod await_signal {
             id: NodeId("timed".into()),
             kind: NodeKind::AwaitSignal {
                 timeout: Some(timeout),
+                key: None,
             },
             deps: vec![],
         };
         let indef = Node {
             id: NodeId("indef".into()),
-            kind: NodeKind::AwaitSignal { timeout: None },
+            kind: NodeKind::AwaitSignal {
+                timeout: None,
+                key: None,
+            },
             deps: vec![],
         };
         Graph {
@@ -19371,6 +19579,7 @@ mod await_signal {
                     id: gate(),
                     kind: NodeKind::AwaitSignal {
                         timeout: Some(Duration::seconds(HOUR)),
+                        key: None,
                     },
                     deps: vec![],
                 },
@@ -19439,7 +19648,10 @@ mod await_signal {
                 },
                 Node {
                     id: colliding.clone(),
-                    kind: NodeKind::AwaitSignal { timeout: None },
+                    kind: NodeKind::AwaitSignal {
+                        timeout: None,
+                        key: None,
+                    },
                     deps: vec![],
                 },
             ],
@@ -19714,11 +19926,12 @@ mod await_signal {
             id: gate(),
             kind: NodeKind::AwaitSignal {
                 timeout: Some(Duration::MAX),
+                key: None,
             },
             deps: vec![],
         };
         let exec_result = exec
-            .run_await_signal(run, &node, Some(Duration::MAX), &Fold::default())
+            .run_await_signal(run, &node, Some(Duration::MAX), None, &Fold::default())
             .await
             .expect("an unaddable timeout is a node failure, not an executor error");
 
@@ -19942,7 +20155,10 @@ mod waiting_node_helpers {
     fn gate_node() -> Node {
         Node {
             id: gate(),
-            kind: NodeKind::AwaitSignal { timeout: None },
+            kind: NodeKind::AwaitSignal {
+                timeout: None,
+                key: None,
+            },
             deps: vec![],
         }
     }
@@ -20149,6 +20365,7 @@ mod waiting_node_helpers {
             id: gate(),
             kind: NodeKind::AwaitSignal {
                 timeout: Some(Duration::milliseconds(1)),
+                key: None,
             },
             deps: vec![],
         };
@@ -20157,6 +20374,7 @@ mod waiting_node_helpers {
                 run,
                 &node,
                 Some(Duration::milliseconds(1)),
+                None,
                 &Fold::default(),
             )
             .await
@@ -23351,7 +23569,10 @@ mod human_loop_gate {
                 human_gated_loop_node(max_iters, menu()),
                 Node {
                     id: NodeId("after".into()),
-                    kind: NodeKind::AwaitSignal { timeout: None },
+                    kind: NodeKind::AwaitSignal {
+                        timeout: None,
+                        key: None,
+                    },
                     deps: vec![Dep::hard(lp())],
                 },
             ],

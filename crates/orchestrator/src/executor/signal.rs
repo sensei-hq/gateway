@@ -317,6 +317,7 @@ impl Executor {
         run: RunId,
         node: &Node,
         timeout: Option<chrono::Duration>,
+        key: Option<&str>,
         fold: &Fold,
     ) -> Result<NodeExec, OrchestratorError> {
         // 0. This gate has ALREADY failed ⇒ it stays failed. Shared with `HumanGate`, and
@@ -350,9 +351,22 @@ impl Executor {
         //    resumes, since a later drive re-completes this node from the fold and
         //    `claim_decided_hook` reads the bookkeeping row back. The hook gets the same
         //    redacted value the node outputs.
-        if let Some(payload) = fold.signal_for(&node.id) {
+        //
+        //    AG-8 #136: a node-addressed signal is MORE specific than a keyed one,
+        //    so it wins when both are folded; the keyed entry is consulted only
+        //    through the key this node declares (`key`, threaded from the node's
+        //    own `NodeKind` — the fold cannot resolve key→node without the graph).
+        let keyed_answer = key.and_then(|k| {
+            fold.keyed_signal_for(k)
+                .map(|p| (p, fold.keyed_decision_seq(k)))
+        });
+        let answer = fold
+            .signal_for(&node.id)
+            .map(|p| (p, fold.decision_seq(&node.id)))
+            .or(keyed_answer);
+        if let Some((payload, seq)) = answer {
             let output = self.redact(payload);
-            if let Some(h) = self.claim_decided_hook(run, &node.id, fold).await {
+            if let Some(h) = self.claim_decided_hook(run, &node.id, seq, fold).await {
                 h.on_signal_received(run, &node.id, &output).await;
             }
             return Ok(NodeExec::Completed(output));

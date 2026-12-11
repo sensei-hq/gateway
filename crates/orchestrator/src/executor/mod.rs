@@ -195,6 +195,12 @@ struct Fold {
     /// mistaken decision before the run resumes, so a later signal supersedes an earlier
     /// one for the same node.
     signals: HashMap<NodeId, serde_json::Value>,
+    /// AG-8 #136: business-level signals, folded per KEY from `SignalReceivedKey`
+    /// — the exact counterpart of [`Fold::signals`]: LAST delivery wins per key,
+    /// and an `AwaitSignal` consults this map through the `key` it declares on
+    /// itself. Newtype-free by design: the fold cannot resolve key→node (that
+    /// needs the graph), so the node does the lookup, not the fold.
+    keyed_signals: HashMap<String, serde_json::Value>,
     /// SP-6 s1: what each WAITING node recorded when it began waiting, folded from
     /// `SignalAwaited` and — since SP-6 s2, s3 and s4 — from `GateAwaited`,
     /// `AgentAwaited` and `LoopGateAwaited` too, so that "has this node begun asking?"
@@ -302,9 +308,15 @@ struct Fold {
     /// AG-2: the `Seq` of each node's CURRENT decision row — the `SignalReceived`,
     /// `GateDecided` or `AgentAnswered` that the LAST-wins fold of
     /// [`Fold::signals`]/[`Fold::gate_decisions`]/[`Fold::agent_answers`] honours. Read
-    /// only by [`Executor::claim_decided_hook`], to tell a replay of the decision already
-    /// reported from a correction honoured after it.
+    /// by the awaiting arms, which hand it to [`Executor::claim_decided_hook`] to tell a
+    /// replay of the decision already reported from a correction honoured after it.
     decision_seqs: HashMap<NodeId, Seq>,
+    /// AG-8 #136: the `Seq` of each KEY's CURRENT decision row — the counterpart of
+    /// [`Fold::decision_seqs`] for `SignalReceivedKey`, consulted by the
+    /// `AwaitSignal` arm that honoured the keyed payload (the fold cannot resolve
+    /// key→node, so the seq is recorded per key and the node reads it back through
+    /// the key it declares).
+    keyed_decision_seqs: HashMap<String, Seq>,
     /// AG-2 re-review: what every decision row SAID, by its `Seq` — so a marker for one
     /// row can be compared by content with the row the fold honours now. Without it, an
     /// identical redelivery (a retrying webhook, a double-submitted option) is a new `Seq`
@@ -635,6 +647,20 @@ impl Fold {
         self.signals.get(node)
     }
 
+    /// AG-8 #136: the folded business-level signal for `key`, if any. Read by the
+    /// `AwaitSignal` arm through the key the node itself declares — never by the
+    /// fold, which cannot resolve key→node without the graph.
+    fn keyed_signal_for(&self, key: &str) -> Option<&serde_json::Value> {
+        self.keyed_signals.get(key)
+    }
+
+    /// AG-8 #136: the `Seq` of `key`'s current keyed decision row — the caller
+    /// hands it to [`Executor::claim_decided_hook`] exactly as the per-node
+    /// [`Fold::decision_seq`] is handed over.
+    fn keyed_decision_seq(&self, key: &str) -> Option<Seq> {
+        self.keyed_decision_seqs.get(key).copied()
+    }
+
     /// SP-6 s1: what a waiting node recorded when it began waiting.
     ///
     /// Two layers, and they are not the same question:
@@ -863,11 +889,8 @@ impl Fold {
     /// row, or a row with IDENTICAL content (an identical redelivery decides nothing new,
     /// so it reports nothing). A marker for a row that said something else does not
     /// count: a correction appended after it is honoured again, and is reported again.
-    fn decided_hook_fired(&self, node: &NodeId) -> bool {
-        self.marker_covers(
-            self.decided_hooks_fired.get(node),
-            self.decision_seqs.get(node),
-        )
+    fn decided_hook_fired(&self, node: &NodeId, current: Option<Seq>) -> bool {
+        self.marker_covers(self.decided_hooks_fired.get(node), current.as_ref())
     }
 
     /// AG-2 × AG-15: the per-CALL twin of [`decided_hook_fired`](Self::decided_hook_fired)
@@ -1973,8 +1996,9 @@ impl Executor {
             NodeKind::Subgraph { .. } => self.run_subgraph(run, node, fold).await,
             NodeKind::Branch { .. } => self.run_branch(run, node, prior_outputs, fold).await,
             NodeKind::Expand { .. } => self.run_expand(run, node, fold).await,
-            NodeKind::AwaitSignal { timeout } => {
-                self.run_await_signal(run, node, *timeout, fold).await
+            NodeKind::AwaitSignal { timeout, key } => {
+                self.run_await_signal(run, node, *timeout, key.as_deref(), fold)
+                    .await
             }
             // SP-6 s2: the typed gate, over the SAME shared waiting machinery as
             // `AwaitSignal` above (`gate_precheck`/`wait_or_expire`/`pause_awaiting`).
@@ -2111,6 +2135,9 @@ impl Executor {
     /// AG-2: claim THIS drive's right to fire a human-in-the-loop node's "decided" hook
     /// (`on_signal_received`/`on_gate_decided`/`on_agent_answered`), returning the hooks
     /// to fire it on — or `None`, in which case the caller fires nothing.
+    /// `current` is the `Seq` of the decision row this drive is honouring (the
+    /// caller's folded per-node seq, or — AG-8 #136 — its folded per-key seq when it
+    /// completed through a business-level signal key).
     ///
     /// Called by `run_await_signal`, `run_human_gate` and `run_human_agent` at the moment
     /// they HONOUR an answer. Those kinds journal nothing when they complete, so every
@@ -2139,14 +2166,14 @@ impl Executor {
         &self,
         run: RunId,
         node: &NodeId,
+        current: Option<Seq>,
         fold: &Fold,
     ) -> Option<&Arc<dyn OrchestratorHooks>> {
         let hooks = self.hooks.as_ref()?;
-        if fold.decided_hook_fired(node) {
+        if fold.decided_hook_fired(node, current) {
             return None;
         }
-        self.mark_decided_hook(run, node, fold.decision_seq(node), None)
-            .await;
+        self.mark_decided_hook(run, node, current, None).await;
         Some(hooks)
     }
 

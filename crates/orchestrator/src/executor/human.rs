@@ -713,7 +713,10 @@ impl Executor {
             // redacted value the node outputs — once across resumes, since every later
             // drive re-completes this node from the fold and `claim_decided_hook` reads its
             // bookkeeping row back.
-            if let Some(h) = self.claim_decided_hook(run, node_id, fold).await {
+            if let Some(h) = self
+                .claim_decided_hook(run, node_id, fold.decision_seq(node_id), fold)
+                .await
+            {
                 let text = output["text"].as_str().unwrap_or_default();
                 let actor = output["actor"].as_str().unwrap_or_default();
                 h.on_agent_answered(run, node_id, text, actor).await;

@@ -91,7 +91,19 @@ pub enum NodeKind {
     /// at first execution, and journals it (`SignalAwaited`). On the deadline with no
     /// signal the node FAILS — never a silent self-approval, which is why there is no
     /// default-payload option (spec §4).
-    AwaitSignal { timeout: Option<chrono::Duration> },
+    ///
+    /// `key` (AG-8 #136) is an OPTIONAL business-level address: when set, a
+    /// `SignalReceivedKey` naming this key answers the node the same way a
+    /// `SignalReceived` naming the node id does — the producer targets a business
+    /// entity (an order, a case) instead of a node id. `None` = node-addressed, the
+    /// pre-key behavior. At most ONE `AwaitSignal` may declare a given key
+    /// (single subscriber; `validate_dag` rejects a shared key at load), and a node-
+    /// addressed signal still wins over a keyed one when both are folded.
+    AwaitSignal {
+        timeout: Option<chrono::Duration>,
+        #[serde(default)]
+        key: Option<String>,
+    },
     /// SP-6 s2: ask a human to pick one of an enumerated `options` menu — the TYPED
     /// layer over `AwaitSignal`, the way `Branch` layers a decision over an arbitrary
     /// predecessor output.
@@ -487,6 +499,16 @@ impl Graph {
     /// is the trivial DAG that [`validate_linear`](Self::validate_linear) also
     /// accepts.
     pub fn validate_dag(&self) -> Result<(), OrchestratorError> {
+        self.validate_dag_into(&mut std::collections::HashSet::new())
+    }
+
+    /// [`Self::validate_dag`]'s body, with the AwaitSignal signal-key set (AG-8
+    /// #136) threaded through the nested-graph recursion so a business-level key
+    /// resolves to one subscriber per RUN, not per nesting level.
+    fn validate_dag_into(
+        &self,
+        signal_keys: &mut std::collections::HashSet<String>,
+    ) -> Result<(), OrchestratorError> {
         use std::collections::{HashMap, HashSet};
 
         // 1. Distinct node ids.
@@ -643,26 +665,44 @@ impl Graph {
         // caller-controlled bytes (`torii run submit <graph.json>`, and an untrusted
         // `Expand` planner's plan via `plan::feasible`), so it is refused here, before
         // anything durable exists.
+        // AG-8 #136: business-level signal keys are single-subscriber — a key
+        // collected here twice is two nodes on one business address, which a
+        // keyed signal could not route unambiguously. The SET is the one
+        // validate_dag allocated and the nested recursion shares.
         for node in &self.nodes {
-            let NodeKind::AwaitSignal {
-                timeout: Some(timeout),
-            } = &node.kind
-            else {
+            let NodeKind::AwaitSignal { timeout, key } = &node.kind else {
                 continue;
             };
-            if *timeout <= chrono::Duration::zero() {
-                return Err(OrchestratorError::InvalidGraph(format!(
-                    "await_signal node {:?} has a non-positive timeout ({timeout}); \
-                     use `None` to wait indefinitely",
-                    node.id
-                )));
+            if let Some(timeout) = timeout {
+                if *timeout <= chrono::Duration::zero() {
+                    return Err(OrchestratorError::InvalidGraph(format!(
+                        "await_signal node {:?} has a non-positive timeout ({timeout}); \
+                         use `None` to wait indefinitely",
+                        node.id
+                    )));
+                }
+                if *timeout > MAX_AWAIT_SIGNAL_TIMEOUT {
+                    return Err(OrchestratorError::InvalidGraph(format!(
+                        "await_signal node {:?} has a timeout ({timeout}) beyond the \
+                         {MAX_AWAIT_SIGNAL_TIMEOUT} maximum; use `None` to wait indefinitely",
+                        node.id
+                    )));
+                }
             }
-            if *timeout > MAX_AWAIT_SIGNAL_TIMEOUT {
-                return Err(OrchestratorError::InvalidGraph(format!(
-                    "await_signal node {:?} has a timeout ({timeout}) beyond the \
-                     {MAX_AWAIT_SIGNAL_TIMEOUT} maximum; use `None` to wait indefinitely",
-                    node.id
-                )));
+            if let Some(key) = key {
+                if key.is_empty() {
+                    return Err(OrchestratorError::InvalidGraph(format!(
+                        "await_signal node {:?} has an empty signal key; \
+                         omit `key` to wait for a node-addressed signal",
+                        node.id
+                    )));
+                }
+                if !signal_keys.insert(key.clone()) {
+                    return Err(OrchestratorError::InvalidGraph(format!(
+                        "await_signal key {key:?} is declared by more than one node; \
+                         a business-level signal key has exactly one subscriber",
+                    )));
+                }
             }
         }
 
@@ -901,14 +941,14 @@ impl Graph {
         // into it (a `LoopBody::Expand` has no static graph, so no recursion).
         for node in &self.nodes {
             if let NodeKind::Subgraph { graph } = &node.kind {
-                graph.validate_dag()?;
+                graph.validate_dag_into(signal_keys)?;
             }
             if let NodeKind::Loop {
                 body: LoopBody::Subgraph(graph),
                 ..
             } = &node.kind
             {
-                graph.validate_dag()?;
+                graph.validate_dag_into(signal_keys)?;
             }
         }
 
@@ -931,9 +971,9 @@ impl Graph {
                     )));
                 }
                 for (_, g) in arms {
-                    g.validate_dag()?;
+                    g.validate_dag_into(signal_keys)?;
                 }
-                default.validate_dag()?;
+                default.validate_dag_into(signal_keys)?;
             }
         }
 
@@ -1246,6 +1286,91 @@ mod tests {
     /// That is a confusing failure for what is really an authoring mistake, so it is
     /// rejected loudly up front, exactly as `max_iters == 0` is.
     #[test]
+    fn validate_dag_rejects_an_empty_await_signal_key() {
+        let graph = Graph {
+            nodes: vec![Node {
+                id: NodeId("gate".into()),
+                kind: NodeKind::AwaitSignal {
+                    timeout: None,
+                    key: Some("".into()),
+                },
+                deps: vec![],
+            }],
+        };
+        let err = graph
+            .validate_dag()
+            .expect_err("an empty key would be a meaningless business-level signal");
+        assert!(
+            matches!(err, OrchestratorError::InvalidGraph(_)),
+            "expected InvalidGraph, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_dag_rejects_two_await_signal_nodes_sharing_a_key() {
+        // Single subscriber per key: an ambiguous key is a malformed graph, not a
+        // runtime surprise.
+        let mk = |id: &str| Node {
+            id: NodeId(id.into()),
+            kind: NodeKind::AwaitSignal {
+                timeout: None,
+                key: Some("order-42".into()),
+            },
+            deps: vec![],
+        };
+        let graph = Graph {
+            nodes: vec![mk("a"), mk("b")],
+        };
+        let err = graph.validate_dag().expect_err("two nodes on one key");
+        assert!(
+            matches!(err, OrchestratorError::InvalidGraph(_)),
+            "expected InvalidGraph, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_dag_accepts_distinct_keys_and_node_addressed_nodes() {
+        let mk = |id: &str, key: Option<&str>| Node {
+            id: NodeId(id.into()),
+            kind: NodeKind::AwaitSignal {
+                timeout: None,
+                key: key.map(str::to_string),
+            },
+            deps: vec![],
+        };
+        let graph = Graph {
+            nodes: vec![mk("a", Some("k1")), mk("b", Some("k2")), mk("c", None)],
+        };
+        graph
+            .validate_dag()
+            .expect("distinct keys and a node-addressed node coexist");
+    }
+
+    #[test]
+    fn await_signal_key_defaults_to_none_and_roundtrips() {
+        // Graphs submitted before the key existed have no `key` field — they parse
+        // as node-addressed, exactly today's behavior.
+        let old: NodeKind = serde_json::from_str(r#"{"AwaitSignal":{"timeout":null}}"#).unwrap();
+        assert!(matches!(
+            old,
+            NodeKind::AwaitSignal {
+                timeout: None,
+                key: None
+            }
+        ));
+
+        let keyed = NodeKind::AwaitSignal {
+            timeout: None,
+            key: Some("order-42".into()),
+        };
+        let back: NodeKind = serde_json::from_str(&serde_json::to_string(&keyed).unwrap()).unwrap();
+        assert!(matches!(
+            back,
+            NodeKind::AwaitSignal { timeout: None, key: Some(ref k) } if k == "order-42"
+        ));
+    }
+
+    #[test]
     fn validate_dag_rejects_a_non_positive_await_signal_timeout() {
         for bad in [
             chrono::Duration::seconds(-3600),
@@ -1255,7 +1380,10 @@ mod tests {
             let graph = Graph {
                 nodes: vec![Node {
                     id: NodeId("gate".into()),
-                    kind: NodeKind::AwaitSignal { timeout: Some(bad) },
+                    kind: NodeKind::AwaitSignal {
+                        timeout: Some(bad),
+                        key: None,
+                    },
                     deps: vec![],
                 }],
             };
@@ -1349,7 +1477,10 @@ mod tests {
             let graph = Graph {
                 nodes: vec![Node {
                     id: NodeId("gate".into()),
-                    kind: NodeKind::AwaitSignal { timeout: ok },
+                    kind: NodeKind::AwaitSignal {
+                        timeout: ok,
+                        key: None,
+                    },
                     deps: vec![],
                 }],
             };
@@ -2317,21 +2448,29 @@ mod tests {
     fn await_signal_timeout_roundtrips_as_a_chrono_duration() {
         let k = NodeKind::AwaitSignal {
             timeout: Some(chrono::Duration::seconds(3600)),
+            key: None,
         };
         let s = serde_json::to_string(&k).unwrap();
         let back: NodeKind = serde_json::from_str(&s).unwrap();
         match back {
-            NodeKind::AwaitSignal { timeout } => {
+            NodeKind::AwaitSignal { timeout, key } => {
                 assert_eq!(timeout, Some(chrono::Duration::seconds(3600)));
+                assert_eq!(key, None);
             }
             other => panic!("expected AwaitSignal, got {other:?}"),
         }
 
-        let none = NodeKind::AwaitSignal { timeout: None };
+        let none = NodeKind::AwaitSignal {
+            timeout: None,
+            key: None,
+        };
         let s = serde_json::to_string(&none).unwrap();
         assert!(matches!(
             serde_json::from_str::<NodeKind>(&s).unwrap(),
-            NodeKind::AwaitSignal { timeout: None }
+            NodeKind::AwaitSignal {
+                timeout: None,
+                key: None
+            }
         ));
     }
 

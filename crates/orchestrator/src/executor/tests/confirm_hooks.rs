@@ -36,7 +36,10 @@ fn n1() -> NodeId {
 fn hold() -> Node {
     Node {
         id: NodeId("hold".into()),
-        kind: NodeKind::AwaitSignal { timeout: None },
+        kind: NodeKind::AwaitSignal {
+            timeout: None,
+            key: None,
+        },
         deps: vec![],
     }
 }
