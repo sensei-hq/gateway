@@ -978,6 +978,21 @@ pub trait ExecutionJournal: Send + Sync {
     }
 }
 
+/// AG-8 #142: the `SignalAwaited` first-wins fold, exported for consumers that
+/// read the journal without driving it. See the test for the semantics; this
+/// mirrors the executor's incremental fold arms exactly — keep the two in step.
+pub fn signal_deadlines(
+    events: &[(Seq, JournalEvent)],
+) -> std::collections::HashMap<NodeId, Option<chrono::DateTime<chrono::Utc>>> {
+    let mut map = std::collections::HashMap::new();
+    for (_, event) in events {
+        if let JournalEvent::SignalAwaited { node, deadline } = event {
+            map.entry(node.clone()).or_insert(*deadline);
+        }
+    }
+    map
+}
+
 #[cfg(test)]
 mod tests {
     use super::{FORMAT_VERSION, ObservationMeta};
@@ -1862,6 +1877,63 @@ mod tests {
             offenders.is_empty(),
             "bare-name links to JournalEvent variants do not resolve; qualify them as \
              [`JournalEvent::<Variant>`]: {offenders:?}"
+        );
+    }
+    /// AG-8 #142: the `SignalAwaited` first-wins fold — the exported form of the
+    /// executor's incremental fold (`orchestrator::executor::support::fold_journal`),
+    /// for consumers that read the journal without driving it (torii's
+    /// run-signal/status surface kept its own copy; it calls this now).
+    ///
+    /// Semantics, mirroring the executor's arms exactly: the FIRST
+    /// `SignalAwaited` per node wins (`entry().or_insert`) — a later wait must
+    /// not push the deadline forward on every resume, or a run force-woken
+    /// every ten minutes with a one-hour timeout would never expire. A
+    /// deadline-LESS wait is a real value, `Some(node) -> None`, not a dropped
+    /// entry: the key answers "has this node begun waiting?", which is a
+    /// different question from "by when?". `events` must be in `load` order
+    /// (ascending `Seq`); non-signal events are ignored.
+    #[test]
+    fn signal_deadlines_is_first_wins_and_keeps_deadline_less_waits() {
+        let d = |s: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(s, 0).unwrap();
+        let ev = |seq: u64, node: &str, deadline: Option<i64>| {
+            (
+                seq,
+                JournalEvent::SignalAwaited {
+                    node: NodeId(node.into()),
+                    deadline: deadline.map(d),
+                },
+            )
+        };
+        let events = vec![
+            ev(1, "later", Some(100)),
+            (
+                2,
+                JournalEvent::RunStarted {
+                    version: "v1".into(),
+                    budget: None,
+                    money_budget: None,
+                },
+            ),
+            ev(3, "later", Some(999)),
+            ev(4, "forever", None),
+            ev(5, "forever", Some(50)),
+            (6, JournalEvent::RunCompleted),
+        ];
+        let got = super::signal_deadlines(&events);
+        assert_eq!(
+            got.get(&NodeId("later".into())),
+            Some(&Some(d(100))),
+            "first wait wins; the later one must not move the deadline"
+        );
+        assert_eq!(
+            got.get(&NodeId("forever".into())),
+            Some(&None),
+            "a deadline-less wait is a real value, folded as None"
+        );
+        assert_eq!(
+            got.get(&NodeId("other".into())),
+            None,
+            "nodes with no wait are absent"
         );
     }
 }
