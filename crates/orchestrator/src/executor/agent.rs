@@ -134,7 +134,7 @@ impl Executor {
         //    that must never use it. Every activation and unknown-ref rule still lives in
         //    `assemble_prompt_parts` alone, so the two paths cannot drift on what "the
         //    agent's prompt" means.
-        let parts = assemble_prompt_parts(&self.registry, agent, context, &query)?;
+        let parts = assemble_prompt_parts(&self.registry, agent, context, &query, None)?;
 
         // SP-6 s3: a human-backed role answers instead of a model. The branch sits HERE —
         // BEFORE `resolve_chain`, so no chain is resolved, no gateway is touched and zero

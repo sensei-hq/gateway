@@ -383,7 +383,7 @@ impl Executor {
             .agent(&agent_ref.0)
             .ok_or_else(|| OrchestratorError::UnknownAgent(agent_ref.0.clone()))?;
         let query = render_input(input);
-        let parts = assemble_prompt_parts(&self.registry, agent, context, &query)?;
+        let parts = assemble_prompt_parts(&self.registry, agent, context, &query, None)?;
         Ok((
             HumanQuestion::compose(
                 &parts.authored,

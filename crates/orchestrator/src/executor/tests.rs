@@ -21857,6 +21857,7 @@ mod human_agent {
             &reviewer(Some(Duration::hours(1)), skills),
             &[],
             "THE-ACME-MSA-2026",
+            None,
         )
         .expect("the model path assembles");
 

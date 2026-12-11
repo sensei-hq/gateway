@@ -416,14 +416,38 @@ fn host_covers(g: &str, n: &str) -> bool {
     }
 }
 
+/// Scores the similarity between an agent's query and a skill/tool's candidate text.
+///
+/// The similarity source behind [`Activation::OnSemantic`]. Only the mechanism is
+/// defined here; which embeddings (or any other model of similarity) back an
+/// implementation is data the config author chooses — see the docs on
+/// [`Activation::is_active_with`] for the determinism rule implementations are bound by.
+pub trait SemanticScorer {
+    /// Score `query` against `candidate`; higher means more similar.
+    ///
+    /// Returns `None` when the scorer cannot score the pair (e.g. no embeddings
+    /// available) — the candidate is then simply inactive, never an error.
+    fn score(&self, query: &str, candidate: &str) -> Option<f32>;
+}
+
 /// When a skill/tool is composed into the prompt (definition-level, §129).
 /// `Always` (default) = unconditional inclusion (today's behavior). `OnKeywords`
 /// = progressive disclosure: include only when the agent's input matches.
+/// `OnSemantic` = the same, but driven by a [`SemanticScorer`]'s similarity
+/// between the input and the candidate's text instead of a literal keyword hit.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum Activation {
     #[default]
     Always,
     OnKeywords(Vec<String>),
+    /// Active when a [`SemanticScorer`] scores the query against the candidate's
+    /// text at or above `threshold`. `threshold` must be finite and within
+    /// `[0.0, 1.0]` — anything else never matches (fail closed, never a match).
+    /// With no scorer available the candidate stays inactive; production passes
+    /// none until a similarity source is wired, so this is inert by default.
+    OnSemantic {
+        threshold: f32,
+    },
 }
 
 impl Activation {
@@ -431,13 +455,46 @@ impl Activation {
     /// `Always` → true. `OnKeywords` → true iff `query` contains ANY keyword,
     /// case-insensitively (an empty keyword list matches nothing; an empty
     /// keyword `""` never matches, so it can't accidentally match everything).
+    /// `OnSemantic` → false: without a scorer and a candidate there is nothing to
+    /// score, and [`Self::is_active_with`] is the entry point that carries them.
     pub fn is_active(&self, query: &str) -> bool {
+        self.is_active_with(query, "", None)
+    }
+
+    /// [`Self::is_active`] plus `OnSemantic`'s inputs: `candidate` is the text the
+    /// scorer compares the query against (a skill's body, a tool's description)
+    /// and `scorer` the similarity source, when one is available.
+    ///
+    /// `OnSemantic` fires iff the threshold is a finite number in `[0.0, 1.0]`, a
+    /// scorer is present, it returns a finite score, and the score is at or above
+    /// the threshold. Every other combination of those four is inactive — a
+    /// missing scorer, an unscorable pair, or a degenerate number degrades to
+    /// "hidden", never to an error or an accidental match.
+    ///
+    /// Implementations of [`SemanticScorer`] must be deterministic: the verdict
+    /// decides whether a skill body / tool schema enters the system prompt, which
+    /// is hashed into `agent_input_hash` and journaled, so a scorer that answers
+    /// differently on re-drive would make the same turn hash differently.
+    pub fn is_active_with(
+        &self,
+        query: &str,
+        candidate: &str,
+        scorer: Option<&dyn SemanticScorer>,
+    ) -> bool {
         match self {
             Activation::Always => true,
             Activation::OnKeywords(kw) => {
                 let q = query.to_lowercase();
                 kw.iter()
                     .any(|k| !k.is_empty() && q.contains(&k.to_lowercase()))
+            }
+            Activation::OnSemantic { threshold } => {
+                if !threshold.is_finite() || !(0.0..=1.0).contains(threshold) {
+                    return false;
+                }
+                scorer
+                    .and_then(|s| s.score(query, candidate))
+                    .is_some_and(|v| v.is_finite() && v >= *threshold)
             }
         }
     }
@@ -2756,6 +2813,74 @@ mod tests {
 
         // Default is Always.
         assert_eq!(Activation::default(), Activation::Always);
+    }
+
+    /// Test fake for [`SemanticScorer`]: one programmed score for every pair.
+    struct StubScorer(Option<f32>);
+
+    impl crate::registry::SemanticScorer for StubScorer {
+        fn score(&self, _query: &str, _candidate: &str) -> Option<f32> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn semantic_activation_needs_a_scorer_and_a_passing_score() {
+        let on = Activation::OnSemantic { threshold: 0.7 };
+
+        // No scorer (production default: none is wired yet) → inactive, never an error.
+        assert!(!on.is_active("anything"));
+        assert!(!on.is_active_with("anything", "candidate", None));
+
+        // Scorer unavailable (`None`) → inactive.
+        assert!(!on.is_active_with("anything", "candidate", Some(&StubScorer(None))));
+
+        // Below the threshold → inactive; at it → active; above → active.
+        assert!(!on.is_active_with("q", "c", Some(&StubScorer(Some(0.69)))));
+        assert!(on.is_active_with("q", "c", Some(&StubScorer(Some(0.7)))));
+        assert!(on.is_active_with("q", "c", Some(&StubScorer(Some(0.99)))));
+    }
+
+    #[test]
+    fn semantic_activation_rejects_degenerate_numbers() {
+        let on = Activation::OnSemantic { threshold: 0.7 };
+        // A NaN score never passes (NaN >= t is false anyway, pinned explicit).
+        assert!(!on.is_active_with("q", "c", Some(&StubScorer(Some(f32::NAN)))));
+        // Non-finite or out-of-range thresholds never match, whatever the score.
+        for t in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1, 1.1] {
+            let a = Activation::OnSemantic { threshold: t };
+            assert!(
+                !a.is_active_with("q", "c", Some(&StubScorer(Some(1.0)))),
+                "threshold {t} must never activate"
+            );
+        }
+        // Boundary thresholds are valid: 0.0 matches any real score, 1.0 only a perfect one.
+        assert!(Activation::OnSemantic { threshold: 0.0 }.is_active_with(
+            "q",
+            "c",
+            Some(&StubScorer(Some(0.0)))
+        ));
+        assert!(Activation::OnSemantic { threshold: 1.0 }.is_active_with(
+            "q",
+            "c",
+            Some(&StubScorer(Some(1.0)))
+        ));
+    }
+
+    #[test]
+    fn semantic_activation_serde_round_trips_and_defaults() {
+        let a: Activation = serde_json::from_str(r#"{"OnSemantic":{"threshold":0.8}}"#).unwrap();
+        assert_eq!(a, Activation::OnSemantic { threshold: 0.8 });
+        assert_eq!(
+            serde_json::to_string(&a).unwrap(),
+            r#"{"OnSemantic":{"threshold":0.8}}"#
+        );
+        // ToolSpec carries it through its `activation` field.
+        let t: ToolSpec = serde_json::from_str(
+            r#"{"name":"t","input_schema":{},"effect_class":"Pure","activation":{"OnSemantic":{"threshold":0.8}}}"#,
+        )
+        .unwrap();
+        assert_eq!(t.activation, Activation::OnSemantic { threshold: 0.8 });
     }
 
     #[test]
