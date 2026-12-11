@@ -1,7 +1,7 @@
 //! Prompt assembly + per-turn window budgeting for the agent runtime.
 
 use kernel::types::request::ToolDefinition;
-use orchestrator_core::{AgentDefinition, ContextKey, OrchestratorError, Registry};
+use orchestrator_core::{AgentDefinition, ContextKey, OrchestratorError, Registry, SemanticScorer};
 
 /// An assembled prompt with its two halves still SEPARATE.
 ///
@@ -159,6 +159,7 @@ pub fn assemble_prompt_parts(
     agent: &AgentDefinition,
     context: &[(ContextKey, serde_json::Value)],
     query: &str,
+    scorer: Option<&dyn SemanticScorer>,
 ) -> Result<PromptParts, OrchestratorError> {
     let mut authored = agent.system_prompt.clone();
     for skill_name in &agent.skills {
@@ -169,7 +170,7 @@ pub fn assemble_prompt_parts(
                     agent: agent.name.clone(),
                     skill: skill_name.clone(),
                 })?;
-        if !skill.activation.is_active(query) {
+        if !skill.activation.is_active_with(query, &skill.body, scorer) {
             continue;
         }
         authored.push_str("\n\n");
@@ -193,7 +194,10 @@ pub fn assemble_prompt_parts(
                 agent: agent.name.clone(),
                 tool: tool_name.clone(),
             })?;
-        if !spec.activation.is_active(query) {
+        if !spec
+            .activation
+            .is_active_with(query, spec.description.as_deref().unwrap_or(""), scorer)
+        {
             continue;
         }
         tools.push(ToolDefinition {
@@ -239,7 +243,7 @@ pub fn render_context_section(entries: &[(String, String)]) -> String {
 /// Assemble an agent's system prompt (body + each listed skill body, in order, +
 /// a `## Context` section of resolved dependency outputs when `context` is
 /// non-empty) and its tool schemas. A listed skill's body / tool's schema is
-/// included only when its `activation.is_active(query)` (progressive disclosure;
+/// included only when its activation passes for `query` (progressive disclosure;
 /// `Always` — the default — always includes, so all-default agents are
 /// byte-identical to the pre-activation prompt). Unknown skill/tool refs are a
 /// loud error (defensive — `Registry::validate` should have caught them at load).
@@ -251,13 +255,19 @@ pub fn render_context_section(entries: &[(String, String)]) -> String {
 /// as one expression, for callers (and tests) that want the joined string; the executor
 /// keeps the halves apart only because it must choose between the model and human renderers
 /// in between.
+///
+/// `scorer` is the [`SemanticScorer`] consulted for `OnSemantic`-activated skills
+/// and tools (scored against each skill's body and each tool's description); `None`
+/// — what production passes until a similarity source is wired — leaves those
+/// inactive, exactly as before this mechanism existed.
 pub fn assemble_prompt(
     registry: &Registry,
     agent: &AgentDefinition,
     context: &[(ContextKey, serde_json::Value)],
     query: &str,
+    scorer: Option<&dyn SemanticScorer>,
 ) -> Result<(String, Vec<ToolDefinition>), OrchestratorError> {
-    Ok(assemble_prompt_parts(registry, agent, context, query)?.join())
+    Ok(assemble_prompt_parts(registry, agent, context, query, scorer)?.join())
 }
 
 /// The joined `system` string WITHOUT consuming the parts — for PRICING a prompt before
@@ -1121,7 +1131,7 @@ mod tests {
     #[test]
     fn assemble_composes_body_then_skills_in_order_and_compiles_tool_schemas() {
         let (reg, agent) = registry();
-        let (system, tools) = assemble_prompt(&reg, &agent, &[], "").expect("assembles");
+        let (system, tools) = assemble_prompt(&reg, &agent, &[], "", None).expect("assembles");
         assert_eq!(system, "BODY\n\nSKILL_CONCISE\n\nSKILL_CITE");
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "calc");
@@ -1135,13 +1145,13 @@ mod tests {
             orchestrator_core::ContextKey("A".into()),
             serde_json::json!("PRIOR"),
         )];
-        let (system, _t) = assemble_prompt(&reg, &agent, &ctx, "").unwrap();
+        let (system, _t) = assemble_prompt(&reg, &agent, &ctx, "", None).unwrap();
         assert!(
             system.contains("## Context") && system.contains("### A") && system.contains("PRIOR"),
             "context rendered: {system}"
         );
         // Empty context ⇒ no section (byte-identical to the no-context prompt).
-        let (plain, _t) = assemble_prompt(&reg, &agent, &[], "").unwrap();
+        let (plain, _t) = assemble_prompt(&reg, &agent, &[], "", None).unwrap();
         assert!(!plain.contains("## Context"));
         assert_eq!(plain, "BODY\n\nSKILL_CONCISE\n\nSKILL_CITE");
     }
@@ -1159,7 +1169,8 @@ mod tests {
         agent.skills.push("gated".into());
 
         // Query hits the keyword → gated skill body present.
-        let (system_hit, _t) = assemble_prompt(&reg, &agent, &[], "please summarize this").unwrap();
+        let (system_hit, _t) =
+            assemble_prompt(&reg, &agent, &[], "please summarize this", None).unwrap();
         assert!(
             system_hit.contains("GATED_BODY"),
             "activated skill included: {system_hit}"
@@ -1167,12 +1178,66 @@ mod tests {
         assert!(system_hit.contains("SKILL_CONCISE") && system_hit.contains("SKILL_CITE"));
 
         // Query misses → gated skill body absent, Always skills still present.
-        let (system_miss, _t) = assemble_prompt(&reg, &agent, &[], "translate to french").unwrap();
+        let (system_miss, _t) =
+            assemble_prompt(&reg, &agent, &[], "translate to french", None).unwrap();
         assert!(
             !system_miss.contains("GATED_BODY"),
             "inactive skill omitted: {system_miss}"
         );
         assert!(system_miss.contains("SKILL_CONCISE"));
+    }
+
+    /// Test fake for [`SemanticScorer`]: every candidate scores the same.
+    struct SemanticStub(Option<f32>);
+
+    impl SemanticScorer for SemanticStub {
+        fn score(&self, _query: &str, _candidate: &str) -> Option<f32> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn assemble_filters_by_semantic_activation_given_a_scorer() {
+        let (mut reg, mut agent) = registry();
+        reg = reg.with_skill(SkillDef {
+            name: "semantic".into(),
+            description: None,
+            body: "SEMANTIC_BODY".into(),
+            activation: Activation::OnSemantic { threshold: 0.7 },
+        });
+        reg = reg.with_tool(ToolSpec {
+            name: "semtool".into(),
+            description: Some("semantic tool".into()),
+            input_schema: serde_json::json!({"type":"object"}),
+            effect_class: EffectClass::Pure,
+            ttl_secs: None,
+            source: None,
+            permissions: Permissions::default(),
+            activation: Activation::OnSemantic { threshold: 0.7 },
+            credentials: vec![],
+            llm_retry_on_failure: false,
+        });
+        agent.skills.push("semantic".into());
+        agent.tools.push("semtool".into());
+
+        // A scorer that passes it: skill body composed, tool schema exposed.
+        let passing = SemanticStub(Some(0.9));
+        let parts_on =
+            assemble_prompt_parts(&reg, &agent, &[], "any query", Some(&passing)).unwrap();
+        assert!(parts_on.authored.contains("SEMANTIC_BODY"));
+        assert!(parts_on.tools.iter().any(|t| t.name == "semtool"));
+
+        // Below threshold: both stay out, exactly as keyword-inactive ones do.
+        let failing = SemanticStub(Some(0.1));
+        let parts_off =
+            assemble_prompt_parts(&reg, &agent, &[], "any query", Some(&failing)).unwrap();
+        assert!(!parts_off.authored.contains("SEMANTIC_BODY"));
+        assert!(!parts_off.tools.iter().any(|t| t.name == "semtool"));
+
+        // No scorer (production default): both stay out.
+        let parts_none = assemble_prompt_parts(&reg, &agent, &[], "any query", None).unwrap();
+        assert!(!parts_none.authored.contains("SEMANTIC_BODY"));
+        assert!(!parts_none.tools.iter().any(|t| t.name == "semtool"));
     }
 
     #[test]
@@ -1192,12 +1257,12 @@ mod tests {
         });
         agent.tools.push("sql".into());
 
-        let (_s, tools_hit) = assemble_prompt(&reg, &agent, &[], "run a query").unwrap();
+        let (_s, tools_hit) = assemble_prompt(&reg, &agent, &[], "run a query", None).unwrap();
         assert!(
             tools_hit.iter().any(|t| t.name == "sql"),
             "activated tool exposed"
         );
-        let (_s, tools_miss) = assemble_prompt(&reg, &agent, &[], "hello").unwrap();
+        let (_s, tools_miss) = assemble_prompt(&reg, &agent, &[], "hello", None).unwrap();
         assert!(
             !tools_miss.iter().any(|t| t.name == "sql"),
             "inactive tool hidden"
@@ -1219,7 +1284,7 @@ mod tests {
         });
         // Order: concise, mid, cite  (mid is gated but active for this query)
         agent.skills = vec!["concise".into(), "mid".into(), "cite".into()];
-        let (system, _t) = assemble_prompt(&reg, &agent, &[], "go now").unwrap();
+        let (system, _t) = assemble_prompt(&reg, &agent, &[], "go now", None).unwrap();
         let c = system.find("SKILL_CONCISE").unwrap();
         let m = system.find("MID_BODY").unwrap();
         let t = system.find("SKILL_CITE").unwrap();
