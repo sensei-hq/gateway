@@ -324,8 +324,9 @@ async fn a_state_too_large_for_a_short_context_model_skips_it_without_dispatch()
         .expect("small state served by the primary");
     assert_eq!((ollama.calls(), openrouter.calls()), (1, 0));
 
-    // A 4096-char state (~1366 tokens) cannot fit: skipped without dispatch.
-    gw.execute(&text_only(json!("x".repeat(4096))))
+    // A 20000-char state (~2500 cl100k tokens) cannot fit: skipped without
+    // dispatch. (A run of one byte merges ~8 per token.)
+    gw.execute(&text_only(json!("x".repeat(20_000))))
         .await
         .expect("served by the large-window candidate");
     assert_eq!(ollama.calls(), 1, "the 1024-token candidate was gated out");
