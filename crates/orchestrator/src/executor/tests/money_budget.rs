@@ -8,7 +8,8 @@
 
 use super::*;
 use crate::test_support::{
-    price_single_chain, price_single_chain_with_fee, price_single_chain_with_output_limit,
+    price_chain_with_second_model, price_single_chain, price_single_chain_with_fee,
+    price_single_chain_with_output_limit,
 };
 use orchestrator_core::{MoneyBudget, RunBudget};
 
@@ -877,4 +878,36 @@ async fn a_free_output_chain_still_refuses_a_call_whose_input_alone_exceeds_the_
     );
     let pause = out.paused.as_ref().expect("the floor pauses the run");
     assert!(pause.reason.starts_with("budget: "), "{}", pause.reason);
+}
+
+/// AG-8 #155: the money clamp prices at the SERVING model's output price, not
+/// the chain's worst case. Chain `[m (p1, $0.2/1k), m2 (p2, $0.4/1k)]`: p1
+/// serves, so the first call's `max_tokens` is the remaining dollars converted
+/// at 200 micro/token — double what the worst-case clamp (400) would allow.
+#[tokio::test]
+async fn the_money_clamp_prices_at_the_selected_candidate_not_the_worst_case() {
+    let (gateway, seen, ests) = window_watching_clamp_gateway(10, 100).await;
+    price_chain_with_second_model(&gateway, IN_PER_1K, OUT_PER_1K, 0.4).await;
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1");
+
+    let cap = 100_000;
+    exec.run_with_budget(run, &chain_of(1), money(cap))
+        .await
+        .expect("drives");
+
+    let est = u64::from(ests.lock().unwrap()[0]);
+    let affordable_selected = (cap - est * IN_MICRO) / OUT_MICRO;
+    let affordable_worst = (cap - est * IN_MICRO) / (OUT_MICRO * 2);
+    assert!(
+        affordable_selected > affordable_worst,
+        "fixture makes the two prices distinguishable"
+    );
+    assert!(affordable_selected < u64::from(FIXTURE_MAX_OUTPUT_TOKENS));
+    assert_eq!(
+        seen.lock().unwrap()[0],
+        Some(affordable_selected as u32),
+        "max_tokens converts remaining dollars at the SERVING model's price"
+    );
 }

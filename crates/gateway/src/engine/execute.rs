@@ -67,59 +67,10 @@ impl super::Gateway {
         // getting an order it cannot account for (see `engine::util::validate_routing`).
         super::util::validate_routing(request.routing.as_ref())?;
 
-        // 2. Build SelectionCriteria from request. TWO size estimates over one payload,
-        // for two gates that want opposite biases: `input_tokens` is the cost figure the
-        // `BudgetGate` prices from, and `input_tokens_pessimistic` is the window figure
-        // the `ContextWindowGate` judges fit by. They must not be swapped — the cost one
-        // omits tool schemas and divides by 4, so feeding it to the window gate admits
-        // exactly the requests that gate exists to catch, and it compiles. Pinned by
-        // `tests::the_engine_selects_on_the_pessimistic_estimate_not_the_cost_one`.
+        // 2. Build SelectionCriteria from request — the ONE construction site
+        // (shared with streaming and the `selected_pricing` probe).
         let input_tokens = estimate_input_tokens(&request.payload);
-        let input_tokens_pessimistic = estimate_input_tokens_pessimistic(&request.payload);
-        // The request's output cap feeds the budget estimate (gh#107): price
-        // the output the caller will actually buy, not the model ceiling.
-        let max_output_tokens = match &request.payload {
-            crate::types::request::Payload::Chat { max_tokens, .. } => *max_tokens,
-            _ => None,
-        };
-        // Feature needs for the capability gate (gh#97/#103): schema-constrained,
-        // tool-bearing, or image-bearing requests only admit models that honor them.
-        let (needs_structured_output, needs_tool_calling, needs_vision) = match &request.payload {
-            crate::types::request::Payload::Chat {
-                messages,
-                response_format,
-                tools,
-                ..
-            } => {
-                use crate::types::request::MediaAttachment;
-                let has_image = messages.iter().any(|m| {
-                    m.attachments
-                        .iter()
-                        .any(|a| matches!(a, MediaAttachment::Image { .. }))
-                });
-                (response_format.is_some(), !tools.is_empty(), has_image)
-            }
-            _ => (false, false, false),
-        };
-        let criteria = SelectionCriteria {
-            capability: request.capability.clone(),
-            model: request.model.clone(),
-            router: request.router.clone(),
-            chain: request.chain.clone(),
-            budget: request.budget,
-            input_tokens: Some(input_tokens),
-            input_tokens_pessimistic: Some(input_tokens_pessimistic),
-            max_output_tokens,
-            needs_structured_output,
-            needs_tool_calling,
-            needs_vision,
-            // One of the TWO sites (with `stream.rs`) where a caller's routing
-            // preferences enter selection. `None` here made the whole of
-            // SP-ROUTE-1 inert with a green suite — `only`/`ignore` never
-            // reached the `RoutingPolicyGate` and no `sort` selected anything.
-            // Pinned by `tests::a_requests_routing_preferences_reach_selection`.
-            preferences: request.routing.clone(),
-        };
+        let criteria = Self::selection_criteria_for(request);
 
         // 3. Select all candidates
         let svc = self.selection_service(&config);
