@@ -6071,6 +6071,91 @@ fn loop_gate_agent_graph() -> Graph {
     }
 }
 
+/// AG-8 #139 — the same Loop, gated by `GateSpec::AgentReasoning`: the gate agent's
+/// free-text answer carries the stop marker that converges the loop.
+fn loop_gate_agent_reasoning_graph() -> Graph {
+    Graph {
+        nodes: vec![Node {
+            id: NodeId("lp".into()),
+            kind: NodeKind::Loop {
+                body: LoopBody::ModelCall { chain: "c".into() },
+                input: serde_json::json!({ "prompt": "start" }),
+                gate: GateSpec::AgentReasoning {
+                    agent: AgentRef("a".into()),
+                    stop_marker: "STOP".into(),
+                },
+                max_iters: 3,
+            },
+            deps: vec![],
+        }],
+    }
+}
+
+#[tokio::test]
+async fn loop_gate_agent_reasoning_decides_stop_by_the_marker() {
+    let (gw, calls) = scripted_gateway(vec![
+        final_response("body draft v0"),
+        final_response("rationales here, keep going"),
+        final_response("body draft v1"),
+        final_response("all checks done — STOP"),
+    ])
+    .await;
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let out = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+        .with_registry(agent_registry("c"))
+        .with_tools(Arc::new(ToolRegistry::default()))
+        .run(run, &loop_gate_agent_reasoning_graph())
+        .await
+        .expect("run");
+    assert!(out.failed.is_none(), "{:?}", out.failed);
+    let o = &out.outputs[&NodeId("lp".into())];
+    assert_eq!(
+        o["converged"], true,
+        "the marker in the reasoning converged it"
+    );
+    assert_eq!(o["iterations"], 2);
+    assert_eq!(calls.lock().unwrap().len(), 4);
+    let labels: Vec<String> = journal
+        .load(run)
+        .await
+        .unwrap()
+        .iter()
+        .map(|(_, e)| label(e))
+        .collect();
+    assert!(
+        labels.iter().any(|l| l == "NodeStarted(lp/1/__gate__)"),
+        "the gate-agent turned under the reserved __gate__ path: {labels:?}"
+    );
+}
+
+/// Without the marker the reasoning never converges the loop: it runs to the cap.
+#[tokio::test]
+async fn loop_gate_agent_reasoning_without_the_marker_runs_to_the_cap() {
+    let (gw, calls) = scripted_gateway(vec![
+        final_response("draft a"),
+        final_response("more work needed"),
+        final_response("draft b"),
+        final_response("still thinking"),
+        final_response("draft c"),
+        final_response("not yet done"),
+    ])
+    .await;
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let out = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+        .with_registry(agent_registry("c"))
+        .with_tools(Arc::new(ToolRegistry::default()))
+        .run(run, &loop_gate_agent_reasoning_graph())
+        .await
+        .expect("run");
+    assert!(out.failed.is_none(), "{:?}", out.failed);
+    let o = &out.outputs[&NodeId("lp".into())];
+    assert_eq!(o["converged"], false, "no marker anywhere: no convergence");
+    assert_eq!(o["iterations"], 3);
+    assert_eq!(calls.lock().unwrap().len(), 6);
+}
+
 /// AC5 — a `GateSpec::Agent` gate drives a gate-agent over each iteration's output and
 /// applies the pure `stop_when` to the AGENT's answer (not the body output). The
 /// gate-agent answers "keep going" at iter 0 (continue) then "…STOP" at iter 1 (stop),

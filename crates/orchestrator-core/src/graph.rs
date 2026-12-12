@@ -243,6 +243,16 @@ pub enum GateSpec {
         agent: crate::registry::AgentRef,
         stop_when: LoopGate,
     },
+    /// AG-8 #139: free-text reasoning gate. The gate agent drives over the iteration
+    /// output exactly like [`GateSpec::Agent`], but instead of a pure `stop_when`
+    /// predicate the stop verdict is a `stop_marker` substring of the agent's
+    /// reasoning text: the agent writes its working (the auditable artifact,
+    /// memoized under the `__gate__` path) and the loop stops iff the marker
+    /// appears. Purely additive — `GateSpec::Agent` and its JSON are untouched.
+    AgentReasoning {
+        agent: crate::registry::AgentRef,
+        stop_marker: String,
+    },
     /// SP-6 s4. The `AgentRef` supplies the QUESTION (its `system_prompt` and activated
     /// skills) and the SLA (its `backed_by: human { timeout }`); the `menu` supplies the
     /// DECISION and lives on the graph, not the registry, so `validate_dag` can reject a
@@ -841,6 +851,28 @@ impl Graph {
             }
         }
 
+        // 2b-ter-ter. AG-8 #139: an `AgentReasoning` marker must be non-empty. An
+        // empty string is a substring of EVERY text, so the loop would stop on
+        // iteration 0 whatever the reasoning said — silently. Same degenerate-node
+        // principle as `max_iters == 0` above: reject loudly up front.
+        for node in &self.nodes {
+            let NodeKind::Loop {
+                gate: GateSpec::AgentReasoning { stop_marker, .. },
+                ..
+            } = &node.kind
+            else {
+                continue;
+            };
+            if stop_marker.is_empty() {
+                return Err(OrchestratorError::InvalidGraph(format!(
+                    "loop node {:?} has an empty reasoning stop marker, which appears in \
+                     every text, so the loop would stop on iteration 0 regardless of the \
+                     reasoning; name the marker the agent writes to converge",
+                    node.id
+                )));
+            }
+        }
+
         // 2b-quater. SP-6 s2: CONDITIONAL exhaustiveness. Only when the author has
         // already coupled a `Branch` to a `HumanGate` do we require the arms to cover
         // every `Complete` option, and forbid an arm naming an option that was never
@@ -1368,6 +1400,60 @@ mod tests {
             back,
             NodeKind::AwaitSignal { timeout: None, key: Some(ref k) } if k == "order-42"
         ));
+    }
+
+    #[test]
+    fn validate_dag_rejects_an_empty_agent_reasoning_stop_marker() {
+        let graph = Graph {
+            nodes: vec![Node {
+                id: NodeId("lp".into()),
+                kind: NodeKind::Loop {
+                    body: LoopBody::Subgraph(Box::new(Graph {
+                        nodes: vec![Node {
+                            id: NodeId("inner".into()),
+                            kind: NodeKind::ModelCall {
+                                chain: "c".into(),
+                                payload: serde_json::json!({}),
+                            },
+                            deps: vec![],
+                        }],
+                    })),
+                    input: serde_json::json!({}),
+                    gate: GateSpec::AgentReasoning {
+                        agent: crate::registry::AgentRef("a".into()),
+                        stop_marker: "".into(),
+                    },
+                    max_iters: 3,
+                },
+                deps: vec![],
+            }],
+        };
+        let err = graph
+            .validate_dag()
+            .expect_err("an empty marker stops every loop on iteration 0");
+        assert!(
+            matches!(err, OrchestratorError::InvalidGraph(_)),
+            "expected InvalidGraph, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn agent_reasoning_serde_roundtrips_and_agent_stays_parseable() {
+        let g = GateSpec::AgentReasoning {
+            agent: crate::registry::AgentRef("a".into()),
+            stop_marker: "STOP".into(),
+        };
+        let s = serde_json::to_string(&g).unwrap();
+        let back: GateSpec = serde_json::from_str(&s).unwrap();
+        assert!(matches!(
+            back,
+            GateSpec::AgentReasoning { ref stop_marker, .. } if stop_marker == "STOP"
+        ));
+        // The pre-existing Agent variant's JSON still parses untouched.
+        let old: GateSpec =
+            serde_json::from_str(r#"{"Agent":{"agent":"a","stop_when":{"TextContains":"STOP"}}}"#)
+                .unwrap();
+        assert!(matches!(old, GateSpec::Agent { .. }));
     }
 
     #[test]
@@ -2679,7 +2765,7 @@ mod tests {
             .collect();
         assert_eq!(
             variants,
-            vec!["Pure", "Agent", "Human"],
+            vec!["Pure", "Agent", "AgentReasoning", "Human"],
             "the variant scrape broke, or a gate kind was added/renamed — update this \
              expectation together with the feature doc"
         );

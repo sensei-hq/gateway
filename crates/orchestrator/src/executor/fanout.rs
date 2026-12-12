@@ -645,6 +645,32 @@ impl Executor {
                         AgentStep::Paused(reason) => return Ok(NodeExec::Paused { reason }),
                     }
                 }
+                // AG-8 #139: the reasoning gate. Same drive at the same marked path as
+                // `GateSpec::Agent` — the turn is memoized there, so a resume replays
+                // the identical Stop/Continue decision — but the stop read is the
+                // stop marker in the reasoning text, not a pure predicate.
+                GateSpec::AgentReasoning { agent, stop_marker } => {
+                    let gate_path = NodeId(format!("{path}/__gate__"));
+                    match self
+                        .drive_agent(run, &gate_path, agent, &output, &[], fold, None, false)
+                        .await?
+                    {
+                        AgentStep::Completed(ans) => ans
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|t| t.contains(stop_marker.as_str())),
+                        // A gate-agent failure fails the Loop (like a body-iteration failure).
+                        AgentStep::Failed(m) => {
+                            let msg = format!(
+                                "loop {:?} gate agent failed at iteration {i}: {m}",
+                                loop_node.id
+                            );
+                            return self.fail_loop(run, &loop_node.id, msg, fold).await;
+                        }
+                        // A gate-agent pause (in-doubt Mutation / quota) pauses the Loop.
+                        AgentStep::Paused(reason) => return Ok(NodeExec::Paused { reason }),
+                    }
+                }
                 // SP-6 s4: a PERSON decides. Same reserved `"{loop}/{i}/__gate__"` path as
                 // the gate-agent above, but no agent is driven at all —
                 // `run_human_loop_gate` resolves no chain and never reaches the gateway, so

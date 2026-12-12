@@ -61,6 +61,9 @@ source: crates/orchestrator*
 > `"{loop}/{i}/__gate__"` whose journaled answer feeds a pure `stop_when` predicate (the
 > semantic Continue|Stop is an LLM decision, memoized ⇒ a resume replays it; graph bodies
 > converge via the gate-agent, since a pure gate can't match a nested sink map) — or
+> **`AgentReasoning { agent, stop_marker }`** (AG-8 #139), the same gate-agent
+> drive where the stop verdict is `stop_marker` in the agent's reasoning text
+> instead of a predicate — or
 > **`Human { agent, menu }`** (SP-6 s4), where a PERSON picks from an enumerated
 > `menu: Vec<LoopGateOption { name, stops }>` at that same reserved path, once per
 > iteration, and the chosen option's `stops` is the decision (`true` converges, `false`
