@@ -16,6 +16,16 @@ pub enum JournalError {
         stored: i32,
         expected: i32,
     },
+    /// A journal append whose signal payload exceeds
+    /// [`MAX_SIGNAL_PAYLOAD_BYTES`](crate::journal::MAX_SIGNAL_PAYLOAD_BYTES) (AG-8
+    /// #138). The append writes nothing — a caller-caused refusal, not a backend
+    /// fault, so it is terminal under the scheduler's retry allowlist.
+    #[error("signal payload for run {run:?} is {bytes} bytes, over the {cap}-byte journal cap")]
+    PayloadTooLarge {
+        run: RunId,
+        bytes: usize,
+        cap: usize,
+    },
 }
 
 /// A top-level orchestrator error.
