@@ -73,6 +73,24 @@ pub const MAX_HUMAN_TEXT_BYTES: usize = 4096;
 /// `MAX_HUMAN_TEXT_BYTES + MAX_HUMAN_CONTEXT_BYTES`.
 pub const MAX_HUMAN_CONTEXT_BYTES: usize = 32 * 1024;
 
+/// The largest signal payload (AG-8 #138), in JSON bytes — the `payload` of a
+/// `SignalReceived` or `SignalReceivedKey`, measured on its serialized form.
+///
+/// Same argument as the question bounds above: a signal payload is a durable
+/// journal row that is re-decoded by every drive, every fold and every
+/// `torii run list-paused` for the life of the run, and it becomes the awaiting
+/// node's output — so an unbounded payload is both a blob and a context-window
+/// risk downstream. And the same RULE as the authored half of a question, not
+/// the context half's truncation: an operator's decision is never silently cut
+/// — an oversized append fails loudly ([`JournalError::PayloadTooLarge`]) and
+/// nothing is written. This is an append-time bound, not a serialization
+/// change: [`FORMAT_VERSION`] is untouched and old journals load unchanged;
+/// the cap binds new writes only (rows already journaled oversized still fold).
+///
+/// 4 KiB matches [`MAX_HUMAN_TEXT_BYTES`] and torii's `MAX_PAYLOAD_BYTES` — one
+/// number for "a human-supplied answer" everywhere.
+pub const MAX_SIGNAL_PAYLOAD_BYTES: usize = 4096;
+
 /// A compacted per-child record (§5.3): after a `Map`'s `Consolidate` completes,
 /// each child's full `EffectRecorded` collapses to this small shape and leaves
 /// the hot fold path. The child's content stays retrievable from the
@@ -875,6 +893,34 @@ pub enum JournalEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effect_id: Option<EffectId>,
     },
+}
+
+impl JournalEvent {
+    /// AG-8 #138: the durable-write caps on this event: today's is the signal
+    /// payload cap ([`MAX_SIGNAL_PAYLOAD_BYTES`]) on `SignalReceived` and
+    /// `SignalReceivedKey`. Returns [`JournalError::PayloadTooLarge`] when the
+    /// payload renders to more than the cap in JSON bytes — the append must
+    /// then write nothing, never truncate.
+    ///
+    /// Every [`ExecutionJournal`] implementation calls this before pushing, and
+    /// external writers (torii's `PgJournal`) should too: the method is the
+    /// enforcement, the caller's `run` is only carried into the error.
+    pub fn check_caps(&self, run: RunId) -> Result<(), JournalError> {
+        let payload = match self {
+            JournalEvent::SignalReceived { payload, .. }
+            | JournalEvent::SignalReceivedKey { payload, .. } => payload,
+            _ => return Ok(()),
+        };
+        let bytes = payload.to_string().len();
+        if bytes > MAX_SIGNAL_PAYLOAD_BYTES {
+            return Err(JournalError::PayloadTooLarge {
+                run,
+                bytes,
+                cap: MAX_SIGNAL_PAYLOAD_BYTES,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// A round-boundary checkpoint of a run's state (§7.4). Written to the journal's

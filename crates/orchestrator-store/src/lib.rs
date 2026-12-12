@@ -49,6 +49,10 @@ impl InMemoryJournal {
 #[async_trait::async_trait]
 impl ExecutionJournal for InMemoryJournal {
     async fn append(&self, run: RunId, event: JournalEvent) -> Result<Seq, JournalError> {
+        // AG-8 #138: the durable-write caps (signal payload bounds) are checked
+        // before anything is written — an oversized append fails loudly and
+        // consumes no Seq.
+        event.check_caps(run)?;
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         self.runs
             .lock()
@@ -124,6 +128,70 @@ mod tests {
         JournalEvent::NodeStarted {
             node: NodeId("n".into()),
         }
+    }
+
+    /// AG-8 #138: a signal payload over the journal cap is rejected LOUDLY at
+    /// append — never written, never truncated into the journal.
+    #[tokio::test]
+    async fn an_oversized_signal_payload_is_rejected_at_append() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let oversized = "x".repeat(orchestrator_core::MAX_SIGNAL_PAYLOAD_BYTES + 1);
+
+        for event in [
+            JournalEvent::SignalReceived {
+                node: NodeId("n".into()),
+                payload: serde_json::json!({ "decision": oversized }),
+            },
+            JournalEvent::SignalReceivedKey {
+                key: "order-42".into(),
+                payload: serde_json::json!({ "decision": oversized }),
+            },
+        ] {
+            let err = journal
+                .append(run, event)
+                .await
+                .expect_err("an oversized signal payload must not be journaled");
+            assert!(
+                matches!(err, orchestrator_core::JournalError::PayloadTooLarge { .. }),
+                "a loud, typed rejection — not a backend failure: {err:?}"
+            );
+        }
+
+        let loaded = journal.load(run).await.unwrap();
+        assert!(
+            loaded.is_empty(),
+            "a rejected append writes nothing: {loaded:?}"
+        );
+    }
+
+    /// AG-8 #138: a payload exactly AT the cap still fits.
+    #[tokio::test]
+    async fn a_signal_payload_at_the_cap_still_appends() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        // JSON string markup: quotes around the body. Size the body so the whole
+        // payload renders to exactly the cap.
+        let body = "x".repeat(orchestrator_core::MAX_SIGNAL_PAYLOAD_BYTES - 2);
+        let payload = serde_json::json!(body);
+        assert_eq!(
+            payload.to_string().len(),
+            orchestrator_core::MAX_SIGNAL_PAYLOAD_BYTES
+        );
+
+        let seq = journal
+            .append(
+                run,
+                JournalEvent::SignalReceived {
+                    node: NodeId("n".into()),
+                    payload,
+                },
+            )
+            .await
+            .expect("a payload at the cap fits");
+        let loaded = journal.load(run).await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0, seq);
     }
 
     #[tokio::test]
