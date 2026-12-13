@@ -18,7 +18,7 @@ use crate::pruning::{Availability, ChainWarning};
 use crate::selection::{ModelSelectionService, SelectionCriteria};
 use crate::store::{CallStatus, GatewayStore, InferenceCall, StoredTrace, UsageTotals};
 use crate::types::capability::Capability;
-use crate::types::config::{GatewayConfig, QuotaLimit, Window};
+use crate::types::config::{FallbackChainConfig, GatewayConfig, QuotaLimit, Window};
 use crate::types::cost::{Cost, TokenUsage};
 use crate::types::error::GatewayError;
 use crate::types::request::{InferenceRequest, InferenceResponse, StreamEvent};
@@ -842,6 +842,15 @@ impl Gateway {
     /// Return a sorted list of all registered adapter ids.
     pub async fn list_adapters(&self) -> Vec<String> {
         self.adapters.list().await
+    }
+
+    /// The configured fallback chains (AG-8 #151), by chain id — a live clone
+    /// of `config.chains`, mirroring `list_models`/`list_adapters`: read under
+    /// the same lock, so a config swapped via `update_config` is what the next
+    /// call returns. Each chain carries its full config (capability, models,
+    /// fallback triggers), so enumeration and inspection go through one call.
+    pub async fn chains(&self) -> HashMap<String, FallbackChainConfig> {
+        self.config.read().await.chains.clone()
     }
 
     /// Flat list of all configured models, each entry router-qualified.
