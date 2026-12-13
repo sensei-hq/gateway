@@ -9,7 +9,7 @@ use crate::types::config::{
     ModelConfig, ModelPricing, QuotaLimit, RouterConfig, TierConstraints, Window,
 };
 use crate::types::cost::TokenUsage;
-use crate::types::request::{AuthContext, Message, MessageRole, Payload};
+use crate::types::request::{AuthContext, Message, MessageContent, MessageRole, Payload};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -5592,9 +5592,9 @@ fn window_chain_config(big: u32, small: u32) -> GatewayConfig {
     }
 }
 
-/// A chat payload whose bulk is entirely TOOL SCHEMAS: 80 tools at ~410 bytes of
-/// serialized schema each, ~35 KB of JSON, against 14 bytes of prose. The same shape as
-/// `util::tool_schemas_alone_push_a_request_over_a_small_candidates_window`.
+/// A chat payload whose bulk is entirely TOOL CALLS: 40 assistant turns each
+/// carrying a `fs_write` call with ~2000 bytes of arguments, against 14 bytes
+/// of prose. The shape the ReAct loop produces (`executor/agent.rs`).
 ///
 /// This is the payload that separates the two estimates, and the assertions here are
 /// the fixture's own contract: the COST figure fits an 8192-token window and the
@@ -5603,33 +5603,36 @@ fn window_chain_config(big: u32, small: u32) -> GatewayConfig {
 /// call sites. If a future change to either estimator collapses the gap, these fire and
 /// name the reason instead of the callers silently losing their discriminating power.
 fn schema_heavy_chat_payload() -> Payload {
-    use crate::types::request::ToolDefinition;
-
-    // 60 tools (was 80): the cost estimate now counts tool schemas too
-    // (gh#107), so 80 pushes cost over 8192 and the fixture stops
-    // discriminating the two estimators. 60 keeps cost < 8192 < pessimistic
-    // (the /3 vs /4 gap still separates them).
-    let tools: Vec<ToolDefinition> = (0..60)
-        .map(|i| ToolDefinition {
-            name: format!("tool_{i}"),
-            description: Some("does a thing".into()),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "description": "an absolute path to the file this tool should operate on, which must exist" },
-                    "contents": { "type": "string", "description": "the bytes to write, encoded as UTF-8 text, with no length limit imposed here" },
-                    "mode": { "type": "string", "enum": ["append", "overwrite", "create"], "description": "how an existing file is treated" }
-                },
-                "required": ["path", "contents"]
-            }),
-        })
-        .collect();
+    // 40 calls at ~250 argument tokens each: ~10k pessimistic tokens. The cost
+    // estimate counts only the prose (~3 tokens) — an assistant turn's
+    // `as_text()` is empty, so its tool calls are invisible to it. With the
+    // real tokenizer (AG-8 #153) the old /4-vs-/3 schema gap is gone, and
+    // tool-call coverage is what separates the two figures now.
+    let mut messages = vec![Message::text(MessageRole::User, "write the file")];
+    let arguments = format!(
+        "{{\"path\":\"src/main.rs\",\"contents\":\"{}\"}}",
+        "x".repeat(2_000)
+    );
+    for i in 0..40 {
+        messages.push(Message {
+            role: MessageRole::Assistant,
+            content: MessageContent::Text {
+                text: String::new(),
+            },
+            tool_calls: vec![crate::types::request::ToolCall {
+                id: format!("call_{i}"),
+                name: "fs_write".into(),
+                arguments: arguments.clone(),
+            }],
+            attachments: Vec::new(),
+        });
+    }
     let payload = Payload::Chat {
-        messages: vec![Message::text(MessageRole::User, "write the file")],
+        messages,
         system: None,
         max_tokens: None,
         temperature: None,
-        tools,
+        tools: Vec::new(),
         response_format: None,
         tool_choice: None,
         top_p: None,
@@ -5747,10 +5750,10 @@ async fn an_over_window_candidate_whose_breaker_is_open_still_lets_the_run_pause
         cb,
     );
 
-    // 600 KB ⇒ 200 000 tokens: over BOTH windows, so `big` is terminal-gated and
+    // 1.5 MB of repeated x's ⇒ ~187k cl100k tokens (~8 per token): over BOTH windows, so `big` is terminal-gated and
     // `small` is gated twice over.
     let err = gw
-        .execute(&chat_request_of_length(600_000))
+        .execute(&chat_request_of_length(1_500_000))
         .await
         .expect_err("nothing in the chain can hold 200k tokens");
     let GatewayError::AllGated {
@@ -5807,8 +5810,8 @@ async fn a_request_over_every_window_is_all_gated_with_the_numbers() {
 
     let gw = ab_gateway(window_chain_config(128_000, 8_192));
     register_noop(&gw).await;
-    // 600 KB of prose ⇒ 200 000 tokens at ceil(bytes/3), over both windows.
-    let req = chat_request_of_length(600_000);
+    // 1.5 MB of repeated x's ⇒ ~187k cl100k tokens (~8 per token), over both windows.
+    let req = chat_request_of_length(1_500_000);
     let err = gw
         .execute(&req)
         .await
@@ -5907,7 +5910,7 @@ async fn execute_stream_gates_on_the_context_window_like_execute() {
     );
 
     // (b) A request NO candidate can hold never starts a stream at all.
-    match gw.execute_stream(&chat_request_of_length(600_000)).await {
+    match gw.execute_stream(&chat_request_of_length(1_500_000)).await {
         Err(GatewayError::AllGated {
             human_action,
             skipped,

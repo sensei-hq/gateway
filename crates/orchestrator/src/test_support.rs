@@ -570,6 +570,43 @@ async fn price_single_chain_full(
     gateway.update_config(config).await;
 }
 
+/// AG-8 #155: chain `\"c\"` becomes `[\"m\" (priority 1), \"m2\" (priority 2)]`,
+/// `\"m\"` priced at `out_first / 1k` output and `\"m2\"` at `out_second / 1k`.
+/// Priority 1 serves by default, so a selected-candidate clamp prices at
+/// `out_first` where a worst-case clamp priced at `max(out_first, out_second)`.
+pub async fn price_chain_with_second_model(
+    gateway: &Gateway,
+    input_per_1k: f64,
+    out_first: f64,
+    out_second: f64,
+) {
+    let mut config = single_chain_config();
+    let mut m2 = config.models.get("m").unwrap().clone();
+    m2.id = "m2".into();
+    config.models.insert("m2".into(), m2);
+    for (id, out) in [("m", out_first), ("m2", out_second)] {
+        config.models.get_mut(id).unwrap().pricing = Some(kernel::types::config::ModelPricing {
+            input_per_1k,
+            output_per_1k: out,
+            per_request: None,
+            cached_input_per_1k: None,
+        });
+    }
+    config
+        .chains
+        .get_mut("c")
+        .unwrap()
+        .models
+        .push(kernel::types::config::ChainEntry {
+            model: "m2".into(),
+            router: Some("r".into()),
+            api_model_id: None,
+            priority: 2,
+            plane: Default::default(),
+        });
+    gateway.update_config(config).await;
+}
+
 /// Build a minimal gateway whose chain `"c"` resolves `TextChat` to the
 /// recording adapter (router `"r"`, model `"m"`), returning the gateway and the
 /// shared call log. `fail_after` is threaded into the adapter's crash injector.

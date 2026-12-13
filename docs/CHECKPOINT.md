@@ -1,38 +1,9 @@
-# Checkpoint
+# docs/CHECKPOINT.md — current state (update per commit, overwrite, <40 lines)
 
-**Slice:** resolve GitHub issues #36, #37, #38, #88. **Branch:** merged to `main`.
-**Release:** v0.15.0 tagged on `main` (PR #121 + #132).
-
-## Done
-
-- #37 (PR #134): Plane on ChainEntry + ExecutionLocation on
-  Attempt/ExecutionTrace.
-- #38 (PR #133): vault epic done in-repo (V1–V5 verified); per-use
-  decrypt audit hook added. V6 is sensei-plane.
-- #88: split into #135–#168 (34 sub-issues); 4 bullets already done.
-- #36 (PR #169): RouterConfig.bearer_token + GatewayError::TokenExpired
-  (refresh signal, no fallback/lockout) for bearer-marked routers;
-  BYOK unchanged. Also fixed CI concurrency: per-event groups (push and
-  pull_request runs were cancelling each other).
-
-## Open
-
-- Backlog: #135–#168 (AG-8 sub-issues, lower priority). No blocking
-  original issues remain.
-
-## Next
-
-Pick an AG-8 sub-issue when ready, or work the audit RUSTSECs
-(serde_json, url, tokio, rustix — check for patched releases).
-
-## Open questions
-
-- None blocking. MCP server in repo is a mock; real-server
-  integration not exercised.
-
-## Known-broken
-
-- `cargo audit` fails (pre-existing ecosystem RUSTSECs), same on
-  `main` pre-slice. Required checks do not include audit.
-- `--all-features` fails on deferred fastembed feature (gh#7).
-- macOS CI jobs intermittently cancel (runner flakiness); rerun works.
+Slice: AG-8 backlog (#135–#168, split from #88).
+Done: #168, #137, #150/#147, #152, #154, #155, #142, #153, #135, #136, #138, #139, #140, #141, #143 (loop budget backstop; merged #184).
+Remaining: #144–#146, #148, #149, #151, #160–#166 (all design-first).
+Next command: design + implement #144 (coordinator replan on failed iteration: needs failure-scope + replan-bound question).
+Open questions: torii PgJournal adoption of check_caps (torii-side); torii C3/C5 content (external, #135 follow-up/#167); Cloudflare key for #167.
+Known-broken: none in repo (macOS CI runner flake known).
+Note: tiktoken pinned =5.1.0 (5.0.0 recurses/overflows; 5.2.0+ needs unstable std API on MSRV 1.91.1).

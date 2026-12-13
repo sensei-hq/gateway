@@ -67,53 +67,14 @@ impl super::Gateway {
         // (`engine::util::validate_routing`).
         super::util::validate_routing(request.routing.as_ref())?;
 
-        // 3. Build SelectionCriteria from request (same as `execute`, including BOTH
-        // size estimates — the cost one for the `BudgetGate` and the pessimistic one for
-        // the `ContextWindowGate`). Streaming is where an unfit candidate is worst: the
-        // provider's 400 arrives after the caller has already committed to a stream,
-        // whereas `execute` can still return an error. Parity pinned by
+        // 3. Build SelectionCriteria from request — the ONE construction site
+        // (shared with `execute` and the `selected_pricing` probe). Streaming
+        // is where an unfit candidate is worst: the provider's 400 arrives
+        // after the caller has already committed to a stream, whereas
+        // `execute` can still return an error. Parity pinned by
         // `tests::execute_stream_gates_on_the_context_window_like_execute`.
         let input_tokens = estimate_input_tokens(&request.payload);
-        let max_output_tokens = match &request.payload {
-            crate::types::request::Payload::Chat { max_tokens, .. } => *max_tokens,
-            _ => None,
-        };
-        // Feature needs for the capability gate (gh#97/#103): schema-constrained,
-        // tool-bearing, or image-bearing requests only admit models that honor them.
-        let (needs_structured_output, needs_tool_calling, needs_vision) = match &request.payload {
-            crate::types::request::Payload::Chat {
-                messages,
-                response_format,
-                tools,
-                ..
-            } => {
-                use crate::types::request::MediaAttachment;
-                let has_image = messages.iter().any(|m| {
-                    m.attachments
-                        .iter()
-                        .any(|a| matches!(a, MediaAttachment::Image { .. }))
-                });
-                (response_format.is_some(), !tools.is_empty(), has_image)
-            }
-            _ => (false, false, false),
-        };
-        let criteria = SelectionCriteria {
-            capability: request.capability.clone(),
-            model: request.model.clone(),
-            router: request.router.clone(),
-            chain: request.chain.clone(),
-            budget: request.budget,
-            input_tokens: Some(input_tokens),
-            input_tokens_pessimistic: Some(estimate_input_tokens_pessimistic(&request.payload)),
-            max_output_tokens,
-            needs_structured_output,
-            needs_tool_calling,
-            needs_vision,
-            // The streaming half of the same wiring as `execute.rs` — a caller's
-            // preferences must not depend on which entry point they came in
-            // through.
-            preferences: request.routing.clone(),
-        };
+        let criteria = Self::selection_criteria_for(request);
 
         // 4. Select all candidates.
         let svc = self.selection_service(&config);

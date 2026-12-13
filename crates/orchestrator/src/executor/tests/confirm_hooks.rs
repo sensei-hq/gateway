@@ -36,7 +36,10 @@ fn n1() -> NodeId {
 fn hold() -> Node {
     Node {
         id: NodeId("hold".into()),
-        kind: NodeKind::AwaitSignal { timeout: None },
+        kind: NodeKind::AwaitSignal {
+            timeout: None,
+            key: None,
+        },
         deps: vec![],
     }
 }
@@ -123,6 +126,7 @@ fn probe_agent() -> AgentDefinition {
         name: "p".into(),
         tools: vec!["probe".into()],
         confirm_tools: vec!["probe".into()],
+        min_output_tokens: None,
         ..agent_def("c")
     }
 }
@@ -132,6 +136,7 @@ fn role(name: &str, hours: i64, to: Option<&str>) -> AgentDefinition {
     AgentDefinition {
         name: name.into(),
         escalate_to: to.map(str::to_string),
+        min_output_tokens: None,
         ..reviewer(Some(Duration::hours(hours)), vec![])
     }
 }

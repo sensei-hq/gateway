@@ -1596,6 +1596,7 @@ mod planner_tool_tests {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: name.into(),
             area: "research".into(),
             kind: "reasoning".into(),

@@ -131,7 +131,10 @@ fn check_agent_refs(graph: &Graph, registry: &Registry, errs: &mut Vec<PlanError
                 // never call this function. A copy here would guard the one path that is
                 // already guarded, and drift from the copy that guards both.
                 match gate {
-                    GateSpec::Agent { agent, .. } | GateSpec::Human { agent, .. } => {
+                    GateSpec::Agent { agent, .. }
+                    | GateSpec::AgentReasoning { agent, .. }
+                    | GateSpec::Human { agent, .. }
+                    | GateSpec::HumanOnce { agent, .. } => {
                         if registry.agent(&agent.0).is_none() {
                             errs.push(PlanError::UnknownAgent(agent.0.clone()));
                         }
@@ -281,6 +284,7 @@ mod tests {
             skills: vec![],
             system_prompt: "r".into(),
             backed_by: AgentBacking::Model,
+            min_output_tokens: None,
         })
     }
     fn mc(id: &str, dep: Option<&str>) -> Node {
@@ -454,6 +458,8 @@ mod tests {
                             }],
                         },
                         max_iters: 3,
+                        budget_micro_usd: None,
+                        synthesis_reserve_micro_usd: None,
                     },
                     deps: vec![],
                 }],
@@ -797,6 +803,8 @@ mod tests {
                         input: serde_json::json!({}),
                         gate,
                         max_iters: 3,
+                        budget_micro_usd: None,
+                        synthesis_reserve_micro_usd: None,
                     },
                     deps: vec![],
                 }],

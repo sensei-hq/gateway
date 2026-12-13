@@ -93,12 +93,25 @@ pub(super) fn call_estimate(unit: MeterUnit, input_tokens: u32) -> u64 {
     }
 }
 
+/// Count `text` in cl100k BPE tokens (AG-8 #153: a real tokenizer, not a
+/// chars heuristic). Exact for GPT-family models; for other families cl100k
+/// is the single consistent encoding (the model family label is a free
+/// regional tag, not a tokenizer key — see `ModelConfig.family`). The
+/// encoding is resolved once per call from `tiktoken`'s static cache.
+fn count_tokens(text: &str) -> usize {
+    tiktoken::get_encoding("cl100k_base")
+        .map(|bpe| bpe.encode(text).len())
+        .unwrap_or(0)
+}
+
 /// Estimate input token count from the request payload.
 ///
-/// Rough heuristic: 1 token ~ 4 characters. Tool schemas and attachments
-/// are counted too (gh#107): tool definitions ride every request, and image
-/// bytes are billed as vision tokens — ignoring either under-prices a
-/// tool-heavy or image request against the budget.
+/// Tool schemas and attachments are counted too (gh#107): tool definitions
+/// ride every request, and image bytes are billed as vision tokens —
+/// ignoring either under-prices a tool-heavy or image request against the
+/// budget. Coverage is deliberate per piece (messages+system+schemas, not
+/// tool calls); the window estimator counts a LARGER set (tool calls too),
+/// so window >= cost structurally. See `estimate_input_tokens_pessimistic`.
 pub(super) fn estimate_input_tokens(payload: &Payload) -> u32 {
     match payload {
         Payload::Chat {
@@ -107,41 +120,45 @@ pub(super) fn estimate_input_tokens(payload: &Payload) -> u32 {
             tools,
             ..
         } => {
-            let msg_chars: usize = messages.iter().map(|m| m.as_text().len()).sum();
-            let sys_chars: usize = system.as_ref().map(|s| s.len()).unwrap_or(0);
-            let tool_chars: usize = tools
+            let msg_tokens: usize = messages.iter().map(|m| count_tokens(m.as_text())).sum();
+            let sys_tokens: usize = system.as_ref().map(|s| count_tokens(s)).unwrap_or(0);
+            let tool_tokens: usize = tools
                 .iter()
                 .map(|t| {
-                    t.name.len()
-                        + t.description.as_ref().map(|d| d.len()).unwrap_or(0)
-                        + t.input_schema.to_string().len()
+                    count_tokens(&t.name)
+                        + t.description.as_ref().map(|d| count_tokens(d)).unwrap_or(0)
+                        + count_tokens(&t.input_schema.to_string())
                 })
                 .sum();
             let attachment_tokens: usize = messages
                 .iter()
                 .map(|m| m.attachments.len() * MAX_TOKENS_PER_ATTACHMENT as usize)
                 .sum();
-            ((msg_chars + sys_chars + tool_chars) / 4) as u32 + attachment_tokens as u32
+            u32::try_from(msg_tokens + sys_tokens + tool_tokens + attachment_tokens)
+                .unwrap_or(u32::MAX)
         }
         Payload::Embed { texts } => {
-            let total_chars: usize = texts.iter().map(|t| t.len()).sum();
-            (total_chars / 4) as u32
+            let total: usize = texts.iter().map(|t| count_tokens(t)).sum();
+            u32::try_from(total).unwrap_or(u32::MAX)
         }
         // STT has no meaningful text input to estimate.
         Payload::Stt { .. } => 0,
-        // For TTS, rough heuristic on text length.
-        Payload::Tts { text, .. } => (text.len() / 4) as u32,
+        Payload::Tts { text, .. } => u32::try_from(count_tokens(text)).unwrap_or(u32::MAX),
         // Image generation: estimate based on prompt length.
-        Payload::ImageGenerate { prompt, .. } => (prompt.len() / 4) as u32,
+        Payload::ImageGenerate { prompt, .. } => {
+            u32::try_from(count_tokens(prompt)).unwrap_or(u32::MAX)
+        }
         // Video generation: estimate based on prompt length.
-        Payload::VideoGenerate { prompt, .. } => (prompt.len() / 4) as u32,
+        Payload::VideoGenerate { prompt, .. } => {
+            u32::try_from(count_tokens(prompt)).unwrap_or(u32::MAX)
+        }
         // Billed per question: the provider scores each question in its own
         // prompt, and every prompt carries the whole set ("shared context is
         // counted again when the model scores questions separately").
         Payload::Decision {
             state, questions, ..
         } => {
-            let per_prompt = u32::try_from(decision_chars(state, questions) / 4)
+            let per_prompt = u32::try_from(decision_tokens(state, questions))
                 .unwrap_or(u32::MAX)
                 .saturating_add(decision_prompt_overhead(questions.len()));
             u32::try_from(questions.len())
@@ -165,52 +182,54 @@ fn decision_prompt_overhead(questions: usize) -> u32 {
         .saturating_add(PREAMBLE)
 }
 
-/// Characters a decision call puts in front of the model in ONE prompt: the
+/// Tokens a decision call puts in front of the model in ONE prompt: the
 /// shared state plus EVERY question — its name, instructions and criteria —
 /// since each scoring prompt carries the whole question set (gh#72).
-fn decision_chars(state: &DecisionContent, questions: &DecisionQuestions) -> usize {
-    fn content_chars(c: &DecisionContent) -> usize {
+fn decision_tokens(state: &DecisionContent, questions: &DecisionQuestions) -> usize {
+    fn content_tokens(c: &DecisionContent) -> usize {
         match c {
-            serde_json::Value::String(s) => s.len(),
-            other => other.to_string().len(),
+            serde_json::Value::String(s) => count_tokens(s),
+            other => count_tokens(&other.to_string()),
         }
     }
-    let question_chars: usize = questions
+    let question_tokens: usize = questions
         .iter()
         .map(|(name, q)| {
-            name.len()
+            count_tokens(name)
                 + match q {
                     DecisionQuestion::Choice {
                         instructions,
                         criteria,
                     } => {
-                        content_chars(instructions)
+                        content_tokens(instructions)
                             + criteria
                                 .iter()
-                                .map(|(k, v)| k.len() + v.as_ref().map_or(0, String::len))
+                                .map(|(k, v)| {
+                                    count_tokens(k) + v.as_ref().map_or(0, |s| count_tokens(s))
+                                })
                                 .sum::<usize>()
                     }
                     DecisionQuestion::Noul {
                         instructions,
                         criteria,
                     } => {
-                        content_chars(instructions)
+                        content_tokens(instructions)
                             + criteria.as_ref().map_or(0, |c| {
-                                c.r#false.as_ref().map_or(0, String::len)
-                                    + c.r#true.as_ref().map_or(0, String::len)
+                                c.r#false.as_ref().map_or(0, |s| count_tokens(s))
+                                    + c.r#true.as_ref().map_or(0, |s| count_tokens(s))
                             })
                     }
                     DecisionQuestion::Score {
                         instructions,
                         criteria,
                     } => {
-                        content_chars(instructions)
-                            + criteria.iter().map(String::len).sum::<usize>()
+                        content_tokens(instructions)
+                            + criteria.iter().map(|s| count_tokens(s)).sum::<usize>()
                     }
                 }
         })
         .sum();
-    content_chars(state) + question_chars
+    content_tokens(state) + question_tokens
 }
 
 /// What one [`MediaAttachment`] is charged against a candidate's context window.
@@ -461,7 +480,7 @@ pub const MAX_TOKENS_PER_ATTACHMENT: u32 = 4784;
 /// THIS function on the request that actually went out. Both were red before the
 /// unification, in the two different ways a subset relation fails.
 pub fn estimate_input_tokens_pessimistic(payload: &Payload) -> u32 {
-    let chars: usize = match payload {
+    let text_tokens: usize = match payload {
         Payload::Chat {
             messages,
             system,
@@ -475,35 +494,35 @@ pub fn estimate_input_tokens_pessimistic(payload: &Payload) -> u32 {
             // clamp's deleted `executor/dispatch.rs::est_input_tokens` counted the same
             // two parts of a call (`name` + `arguments`) for the same reason; the clamp
             // now reaches this line instead of mirroring it.
-            let msg_chars: usize = messages
+            let msg_tokens: usize = messages
                 .iter()
                 .map(|m| {
-                    m.as_text().len()
+                    count_tokens(m.as_text())
                         + m.tool_calls
                             .iter()
-                            .map(|c| c.name.len() + c.arguments.len())
+                            .map(|c| count_tokens(&c.name) + count_tokens(&c.arguments))
                             .sum::<usize>()
                 })
                 .sum();
-            let sys_chars: usize = system.as_ref().map(|s| s.len()).unwrap_or(0);
+            let sys_tokens: usize = system.as_ref().map(|s| count_tokens(s)).unwrap_or(0);
             // `to_string()` on the schema is the closest cheap stand-in for what the
             // adapter actually puts on the wire: providers all receive the JSON Schema
             // document verbatim (see `ToolDefinition`), so its serialized length is the
             // thing occupying the window, not the struct's in-memory size.
-            let tool_chars: usize = tools
+            let tool_tokens: usize = tools
                 .iter()
                 .map(|t| {
-                    t.name.len()
-                        + t.description.as_ref().map(|d| d.len()).unwrap_or(0)
-                        + t.input_schema.to_string().len()
+                    count_tokens(&t.name)
+                        + t.description.as_ref().map(|d| count_tokens(d)).unwrap_or(0)
+                        + count_tokens(&t.input_schema.to_string())
                 })
                 .sum();
-            msg_chars + sys_chars + tool_chars
+            msg_tokens + sys_tokens + tool_tokens
         }
         // The LARGEST input, not their sum: the window bounds one array element. See the
         // arm-by-arm section above — `estimate_input_tokens` sums the same texts, and
         // that is right for COST and wrong for the window.
-        Payload::Embed { texts } => texts.iter().map(|t| t.len()).max().unwrap_or(0),
+        Payload::Embed { texts } => texts.iter().map(|t| count_tokens(t)).max().unwrap_or(0),
         // The four payload kinds a `context_window` does not bound. Written out rather
         // than left to a `_ => 0` catch-all so that adding a seventh `Payload` variant is
         // a compile error here, and whoever adds it has to answer the window question for
@@ -516,11 +535,11 @@ pub fn estimate_input_tokens_pessimistic(payload: &Payload) -> u32 {
         // bounds — the short-context constraint of gh#72 is enforced right here.
         Payload::Decision {
             state, questions, ..
-        } => decision_chars(state, questions),
+        } => decision_tokens(state, questions),
     };
-    // SP-7a.1: media is priced in TOKENS, so it is added AFTER the divide below — running a
-    // published per-image token figure back through the `/3` bytes heuristic would
-    // silently charge a third of the ceiling.
+    // SP-7a.1: media is priced in TOKENS, so it is added after the text count
+    // below — a published per-image token figure is not text and must not be
+    // charged at the text rate.
     //
     // An exhaustive match, not `attachments.len() * K`: adding an `Audio` or `Document`
     // variant must fail to compile here rather than inherit a silent 0. Pricing a new
@@ -549,11 +568,10 @@ pub fn estimate_input_tokens_pessimistic(payload: &Payload) -> u32 {
             // which payloads happen to have a media field.
             _ => 0,
         };
-    // Saturate rather than wrap. `estimate_input_tokens` uses `as u32`, which is harmless
-    // there because an overflowed cost estimate only mis-prices; here a wrap would turn a
-    // 4-GiB payload into a tiny number and ADMIT it, which is precisely the failure this
-    // estimate exists to prevent. `u32::MAX` skips every candidate instead, loudly.
-    u32::try_from(chars.div_ceil(3))
+    // Saturate rather than wrap: a wrap would turn a 4-GiB payload into a
+    // tiny number and ADMIT it, which is precisely the failure this estimate
+    // exists to prevent. `u32::MAX` skips every candidate instead, loudly.
+    u32::try_from(text_tokens)
         .unwrap_or(u32::MAX)
         .saturating_add(attachment_tokens)
 }
@@ -955,9 +973,9 @@ mod tests {
     /// can carry this over an 8 k window is the schemas.
     #[test]
     fn tool_schemas_alone_push_a_request_over_a_small_candidates_window() {
-        // 80 tools at ~410 bytes of serialized schema each: ~35 KB of JSON in all,
-        // 11531 tokens at /3 — over an 8 k window and well under a 128 k one.
-        let tools: Vec<ToolDefinition> = (0..80)
+        // 95 tools at ~410 bytes of serialized schema each: ~39 KB of JSON in
+        // all, ~8.9k cl100k tokens — over an 8 k window and well under a 128 k one.
+        let tools: Vec<ToolDefinition> = (0..95)
             .map(|i| ToolDefinition {
                 name: format!("tool_{i}"),
                 description: Some("does a thing".into()),
@@ -1065,15 +1083,17 @@ mod tests {
     /// separates the two.
     #[test]
     fn a_single_oversized_embed_input_is_gated_by_the_window_like_a_chat() {
+        // 100k repeated x's tokenize to ~12.5k cl100k tokens: over an 8 k
+        // window, under a 128 k one. (A run of one byte merges ~8 per token.)
         let payload = Payload::Embed {
-            texts: vec!["x".repeat(30_000), "y".repeat(30_000)],
+            texts: vec!["x".repeat(100_000), "y".repeat(100_000)],
         };
         assert!(
             matches!(
                 gate_verdict_for(&payload, 8_192),
                 crate::gates::GateVerdict::Skip(SkipReason::OverContextWindow { .. })
             ),
-            "one 30 KB text is 10k tokens on its own and does not fit an 8192-token \
+            "one 100 KB text is ~12.5k tokens on its own and does not fit an 8192-token \
              embedding model"
         );
         assert!(
@@ -1092,8 +1112,9 @@ mod tests {
     /// `texts` verbatim and every embeddings API applies its max-input-tokens limit per
     /// array ELEMENT (the aggregate per-request limit is a separate figure, orders of
     /// magnitude larger). So summing the batch and comparing that to the window refuses
-    /// a perfectly serviceable request — 100 RAG chunks of 300 bytes here, each ~100
-    /// tokens against an 8192-token model, ~1.2% of the window apiece.
+    /// a perfectly serviceable request — 100 RAG chunks of 300 repeated characters
+    /// here, each 38 cl100k tokens against an 8192-token model, under 1% of the
+    /// window apiece.
     ///
     /// This is the case the sibling test below CANNOT see: its two texts EACH exceed the
     /// window, so it passes under either rule. This one passes only under the per-item
@@ -1104,10 +1125,10 @@ mod tests {
             texts: vec!["x".repeat(300); 100],
         };
         assert_eq!(
-            estimate_input_tokens_pessimistic(&payload),
-            100,
-            "the figure the window bounds is the LARGEST single input (300 bytes ⇒ 100 \
-             tokens), not the batch total (30 000 bytes ⇒ 10 000 tokens)"
+            estimate_input_tokens_pessimistic(&payload) as usize,
+            count_tokens(&"x".repeat(300)),
+            "the figure the window bounds is the LARGEST single input (300 repeated \
+             characters ⇒ 38 tokens), not the batch total (100 of them)"
         );
         assert!(
             matches!(
@@ -1258,15 +1279,15 @@ mod tests {
             texts: vec!["some text to embed".into(), "and another".into()],
         };
         assert_eq!(
-            estimate_input_tokens_pessimistic(&embed),
-            6,
-            "the largest of the two texts is 18 bytes ⇒ 6 tokens; the SUM would be 29 \
-             bytes ⇒ 10, and that is the figure the provider does not apply"
+            estimate_input_tokens_pessimistic(&embed) as usize,
+            count_tokens("some text to embed"),
+            "the largest of the two texts, in real tokens — not the SUM (both \
+             texts), and that sum is the figure the provider does not apply"
         );
         assert_eq!(
-            estimate_input_tokens(&embed),
-            7,
-            "while the COST estimate does sum them (29/4) — the two functions measure \
+            estimate_input_tokens(&embed) as usize,
+            count_tokens("some text to embed") + count_tokens("and another"),
+            "while the COST estimate DOES sum them — the two functions measure \
              different quantities here, deliberately, and this pins that they do"
         );
 
@@ -1343,6 +1364,9 @@ mod tests {
              term from a name term: schema {schema_bytes} vs name+description \
              {name_and_description}"
         );
+        let want = count_tokens(&tool.name)
+            + tool.description.as_deref().map_or(0, count_tokens)
+            + count_tokens(&tool.input_schema.to_string());
 
         let payload = Payload::Chat {
             messages: Vec::new(),
@@ -1357,8 +1381,8 @@ mod tests {
             seed: None,
         };
         assert_eq!(
-            estimate_input_tokens_pessimistic(&payload),
-            (name_and_description + schema_bytes).div_ceil(3) as u32,
+            estimate_input_tokens_pessimistic(&payload) as usize,
+            want,
             "a tool definition contributes its name, its description AND its serialized \
              schema — the schema is what the provider receives verbatim and what \
              occupies the window"
@@ -1399,8 +1423,8 @@ mod tests {
             seed: None,
         };
         assert_eq!(
-            estimate_input_tokens_pessimistic(&payload),
-            system.len().div_ceil(3) as u32,
+            estimate_input_tokens_pessimistic(&payload) as usize,
+            count_tokens(system),
             "a payload whose only content is a system prompt estimates at that prompt's \
              own size — the system half of what the provider is sent is not free"
         );
@@ -1421,45 +1445,23 @@ mod tests {
             seed: None,
         };
         assert_eq!(
-            estimate_input_tokens_pessimistic(&both),
-            (system.len() + user.len()).div_ceil(3) as u32,
-            "the system prompt and the messages are SUMMED, and the sum is rounded once"
+            estimate_input_tokens_pessimistic(&both) as usize,
+            count_tokens(system) + count_tokens(user),
+            "the system prompt and the messages are SUMMED"
         );
     }
 
-    /// The unit is `ceil(UTF-8 BYTES / 3)`, and both halves of that are load-bearing.
-    ///
-    /// `/3` rather than the prose `/4` is half the margin this estimate is built on, and
-    /// `div_ceil` rather than `/` is what keeps a short payload from estimating zero.
-    /// Neither is visible to a test that only compares two estimates to each other —
-    /// reverting the divisor to 4 leaves every ordering intact — so one absolute figure
-    /// pins both.
-    ///
-    /// BYTES rather than characters is deliberate too, and it is the unit the budget
-    /// clamp inherited when the two estimators became one function. Its predecessor,
-    /// `agent::prompt::est_tokens_pessimistic`, counted `chars().count()`; bytes ≥ chars
-    /// always, so the difference is more margin, and it is largest exactly where a
-    /// chars-per-token heuristic is weakest: CJK text is 3 bytes per character and
-    /// tokenizes near 1 token per character, so the byte count lands close to the truth
-    /// where the character count was a third of it. The CJK case below is that claim.
-    ///
-    /// The EMPTY payload is asserted here too, and it is the boundary the clamp cares
-    /// about most: `allowance = remaining − est`, so rounding up — right for every
-    /// non-empty input — must not charge a token for a system prompt that is not there.
-    /// A `div_ceil` over a length that had been nudged (a `+1`, a `max(1)`) passes both
-    /// figures above and fails this one. It carries what
-    /// `agent::prompt::the_pessimistic_estimate_of_nothing_is_zero` used to.
+    /// AG-8 #153: the window estimate counts REAL BPE tokens (cl100k), not a
+    /// bytes heuristic. "0123456789" is 4 cl100k tokens — the old /3 figure
+    /// happened to agree on ASCII digits; the CJK case does not.
     #[test]
-    fn the_estimate_is_ceil_of_utf8_bytes_over_three() {
+    fn the_estimate_counts_real_bpe_tokens() {
         assert_eq!(
-            estimate_input_tokens_pessimistic(&chat_of(Vec::new())),
-            0,
-            "a payload with nothing in it costs nothing"
-        );
-        assert_eq!(
-            estimate_input_tokens_pessimistic(&chat_of(vec![Message::text(MessageRole::User, "")])),
-            0,
-            "and neither does an empty message body"
+            estimate_input_tokens_pessimistic(&chat_of(vec![Message::text(
+                MessageRole::User,
+                "hi"
+            )])),
+            1
         );
         assert_eq!(
             estimate_input_tokens_pessimistic(&chat_of(vec![Message::text(
@@ -1467,23 +1469,41 @@ mod tests {
                 "0123456789"
             )])),
             4,
-            "10 bytes is 3.33 tokens at /3, and it must round UP: /4 would give 2 and a \
-             truncating /3 would give 3"
+            "cl100k counts 4"
         );
-        // 9 CJK characters, 27 UTF-8 bytes.
-        let cjk = "日本語日本語日本語";
-        assert_eq!(cjk.chars().count(), 9);
-        assert_eq!(cjk.len(), 27);
+        // 9 CJK characters tokenize at more than one token per character under
+        // cl100k — the real count is LARGER than the old 27-bytes/3 figure.
         assert_eq!(
             estimate_input_tokens_pessimistic(&chat_of(vec![Message::text(
                 MessageRole::User,
-                cjk
+                "日本語日本語日本語"
             )])),
-            9,
-            "the numerator is bytes: 27/3. Counting characters instead would say 3, \
-             which under-counts text that tokenizes at roughly one token per character"
+            12
+        );
+        assert_eq!(
+            estimate_input_tokens_pessimistic(&chat_of(vec![Message::text(MessageRole::User, "")])),
+            0,
+            "empty still costs nothing"
         );
     }
+
+    /// AG-8 #153: the cost estimate tokenizes too (same pieces, real count) —
+    /// "hello world" is 2 cl100k tokens, not 2.75 chars/4 truncated.
+    #[test]
+    fn the_cost_estimate_counts_real_bpe_tokens() {
+        assert_eq!(
+            estimate_input_tokens(&chat_of(vec![Message::text(
+                MessageRole::User,
+                "hello world"
+            )])),
+            2
+        );
+        assert_eq!(estimate_input_tokens(&chat_of(Vec::new())), 0);
+    }
+
+    // (The old `/3` ceiling test is deleted: with a real tokenizer there is
+    // no divisor and no rounding — the count is exact, and the empty case is
+    // pinned by `the_estimate_counts_real_bpe_tokens`.)
 
     /// AC10, the Stt half — an audio payload estimates ZERO however long the clip is,
     /// so it can never be skipped by the window gate.
@@ -1529,9 +1549,9 @@ mod tests {
             "x".repeat(3_000)
         );
         let payload = chat_of(vec![assistant_tool_call("fs_write", &arguments)]);
-        let expected = ("fs_write".len() + arguments.len()).div_ceil(3) as u32;
+        let expected = count_tokens("fs_write") + count_tokens(&arguments);
         assert_eq!(
-            estimate_input_tokens_pessimistic(&payload),
+            estimate_input_tokens_pessimistic(&payload) as usize,
             expected,
             "an assistant turn's tool call must be counted in full — name AND arguments \
              — because that is what goes on the wire; its text content is empty, so \
@@ -1557,7 +1577,7 @@ mod tests {
             speed: None,
             output_format: crate::types::request::AudioFormat::Mp3,
         };
-        let expected = ("Hello world, this is a test!".len() / 4) as u32;
+        let expected = count_tokens("Hello world, this is a test!") as u32;
         assert_eq!(estimate_input_tokens(&payload), expected);
     }
 
@@ -1570,7 +1590,7 @@ mod tests {
             style: None,
             n: 1,
         };
-        let expected = ("A beautiful sunset over mountains".len() / 4) as u32;
+        let expected = count_tokens("A beautiful sunset over mountains") as u32;
         assert_eq!(estimate_input_tokens(&payload), expected);
     }
 
@@ -1581,7 +1601,7 @@ mod tests {
             duration_secs: Some(10),
             resolution: Some("1080p".to_string()),
         };
-        let expected = ("A timelapse of a blooming flower".len() / 4) as u32;
+        let expected = count_tokens("A timelapse of a blooming flower") as u32;
         assert_eq!(estimate_input_tokens(&payload), expected);
     }
 }

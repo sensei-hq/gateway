@@ -38,7 +38,8 @@ pub use hooks::OrchestratorHooks;
 pub use ids::{NodeId, RunId, Seq};
 pub use journal::{
     ChildStatus, CompactChild, ExecutionJournal, FORMAT_VERSION, JournalEvent,
-    MAX_HUMAN_CONTEXT_BYTES, MAX_HUMAN_TEXT_BYTES, ObservationMeta, Snapshot,
+    MAX_HUMAN_CONTEXT_BYTES, MAX_HUMAN_TEXT_BYTES, MAX_SIGNAL_PAYLOAD_BYTES, ObservationMeta,
+    Snapshot, signal_deadlines,
 };
 pub use plan::{
     NodeNeeds, NodePlan, PlanError, PlannedGraph, RESERVED_PLAN_ID, feasible, parse_plan,
@@ -51,8 +52,8 @@ pub use reconcile::{ReconcileOutcome, ReconcileProvider, idempotency_key};
 pub use redact::{PatternRedactor, Redactor};
 pub use registry::{
     Activation, AgentBacking, AgentDefinition, AgentRef, ChainBinding, ConfigSource, ConfigStore,
-    NetworkPolicy, Permissions, Registry, RegistryConfig, RegistryHandle, ResourceCaps, SkillDef,
-    ToolSpec, validate_args_against_schema,
+    NetworkPolicy, Permissions, Registry, RegistryConfig, RegistryHandle, ResourceCaps,
+    SemanticScorer, SkillDef, ToolSpec, validate_args_against_schema,
 };
 pub use scheduler::{
     RunLock, RunStatus, ScheduledRun, SchedulerStore, UncontendedRunLock, WakeAttempt,

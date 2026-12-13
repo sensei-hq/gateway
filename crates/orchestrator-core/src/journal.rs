@@ -73,6 +73,24 @@ pub const MAX_HUMAN_TEXT_BYTES: usize = 4096;
 /// `MAX_HUMAN_TEXT_BYTES + MAX_HUMAN_CONTEXT_BYTES`.
 pub const MAX_HUMAN_CONTEXT_BYTES: usize = 32 * 1024;
 
+/// The largest signal payload (AG-8 #138), in JSON bytes — the `payload` of a
+/// `SignalReceived` or `SignalReceivedKey`, measured on its serialized form.
+///
+/// Same argument as the question bounds above: a signal payload is a durable
+/// journal row that is re-decoded by every drive, every fold and every
+/// `torii run list-paused` for the life of the run, and it becomes the awaiting
+/// node's output — so an unbounded payload is both a blob and a context-window
+/// risk downstream. And the same RULE as the authored half of a question, not
+/// the context half's truncation: an operator's decision is never silently cut
+/// — an oversized append fails loudly ([`JournalError::PayloadTooLarge`]) and
+/// nothing is written. This is an append-time bound, not a serialization
+/// change: [`FORMAT_VERSION`] is untouched and old journals load unchanged;
+/// the cap binds new writes only (rows already journaled oversized still fold).
+///
+/// 4 KiB matches [`MAX_HUMAN_TEXT_BYTES`] and torii's `MAX_PAYLOAD_BYTES` — one
+/// number for "a human-supplied answer" everywhere.
+pub const MAX_SIGNAL_PAYLOAD_BYTES: usize = 4096;
+
 /// A compacted per-child record (§5.3): after a `Map`'s `Consolidate` completes,
 /// each child's full `EffectRecorded` collapses to this small shape and leaves
 /// the hot fold path. The child's content stays retrievable from the
@@ -148,6 +166,9 @@ pub enum JournalEvent {
         effect_id: EffectId,
         class: EffectClass,
         input_hash: String,
+        /// Advisory: `append` assigns the authoritative outer `Seq`, and the
+        /// resume fold orders by that `(Seq, event)` from `load` — never by this
+        /// field. Producers set it to `0` ("unset"), never a position.
         seq: Seq,
         /// The effect's output, carried **inline** for small payloads or as a
         /// content-addressed [`ContentRef`] for
@@ -171,6 +192,8 @@ pub enum JournalEvent {
         effect_id: EffectId,
         idempotency_key: String,
         args_hash: String,
+        /// Same advisory meaning as `EffectRecorded.seq`: `append` assigns the
+        /// authoritative outer `Seq`; producers set this to `0` ("unset").
         seq: Seq,
     },
     NodeCompleted {
@@ -284,6 +307,19 @@ pub enum JournalEvent {
     /// re-executes, so a later signal changes nothing.
     SignalReceived {
         node: NodeId,
+        payload: serde_json::Value,
+    },
+    /// AG-8 #136: a business-level signal arrived, addressed by the key an
+    /// `AwaitSignal` node declares on itself (the `key` field of
+    /// `NodeKind::AwaitSignal`) rather than by node id. Folded LAST-wins per key,
+    /// exactly like `SignalReceived` is folded per node: an operator can correct a mistaken
+    /// delivery before the run resumes. At most one node declares a given key
+    /// (`Graph::validate_dag` rejects a shared key), so this resolves to one
+    /// node — and answers ONLY an `AwaitSignal`. A `HumanGate` is answerable
+    /// ONLY by [`JournalEvent::GateDecided`], so this bypasses no menu
+    /// validation, for the same reason `SignalReceived` does not.
+    SignalReceivedKey {
+        key: String,
         payload: serde_json::Value,
     },
     /// SP-6 s2: a `HumanGate` has begun asking, carrying the MENU the human was shown.
@@ -859,6 +895,34 @@ pub enum JournalEvent {
     },
 }
 
+impl JournalEvent {
+    /// AG-8 #138: the durable-write caps on this event: today's is the signal
+    /// payload cap ([`MAX_SIGNAL_PAYLOAD_BYTES`]) on `SignalReceived` and
+    /// `SignalReceivedKey`. Returns [`JournalError::PayloadTooLarge`] when the
+    /// payload renders to more than the cap in JSON bytes — the append must
+    /// then write nothing, never truncate.
+    ///
+    /// Every [`ExecutionJournal`] implementation calls this before pushing, and
+    /// external writers (torii's `PgJournal`) should too: the method is the
+    /// enforcement, the caller's `run` is only carried into the error.
+    pub fn check_caps(&self, run: RunId) -> Result<(), JournalError> {
+        let payload = match self {
+            JournalEvent::SignalReceived { payload, .. }
+            | JournalEvent::SignalReceivedKey { payload, .. } => payload,
+            _ => return Ok(()),
+        };
+        let bytes = payload.to_string().len();
+        if bytes > MAX_SIGNAL_PAYLOAD_BYTES {
+            return Err(JournalError::PayloadTooLarge {
+                run,
+                bytes,
+                cap: MAX_SIGNAL_PAYLOAD_BYTES,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// A round-boundary checkpoint of a run's state (§7.4). Written to the journal's
 /// snapshot store (out-of-band — NOT an event in the log, so the control-flow
 /// event order stays byte-identical) after each scheduling round; the latest
@@ -971,6 +1035,21 @@ pub trait ExecutionJournal: Send + Sync {
     ) -> Result<(), JournalError> {
         self.append(run, add).await.map(|_| ())
     }
+}
+
+/// AG-8 #142: the `SignalAwaited` first-wins fold, exported for consumers that
+/// read the journal without driving it. See the test for the semantics; this
+/// mirrors the executor's incremental fold arms exactly — keep the two in step.
+pub fn signal_deadlines(
+    events: &[(Seq, JournalEvent)],
+) -> std::collections::HashMap<NodeId, Option<chrono::DateTime<chrono::Utc>>> {
+    let mut map = std::collections::HashMap::new();
+    for (_, event) in events {
+        if let JournalEvent::SignalAwaited { node, deadline } = event {
+            map.entry(node.clone()).or_insert(*deadline);
+        }
+    }
+    map
 }
 
 #[cfg(test)]
@@ -1857,6 +1936,63 @@ mod tests {
             offenders.is_empty(),
             "bare-name links to JournalEvent variants do not resolve; qualify them as \
              [`JournalEvent::<Variant>`]: {offenders:?}"
+        );
+    }
+    /// AG-8 #142: the `SignalAwaited` first-wins fold — the exported form of the
+    /// executor's incremental fold (`orchestrator::executor::support::fold_journal`),
+    /// for consumers that read the journal without driving it (torii's
+    /// run-signal/status surface kept its own copy; it calls this now).
+    ///
+    /// Semantics, mirroring the executor's arms exactly: the FIRST
+    /// `SignalAwaited` per node wins (`entry().or_insert`) — a later wait must
+    /// not push the deadline forward on every resume, or a run force-woken
+    /// every ten minutes with a one-hour timeout would never expire. A
+    /// deadline-LESS wait is a real value, `Some(node) -> None`, not a dropped
+    /// entry: the key answers "has this node begun waiting?", which is a
+    /// different question from "by when?". `events` must be in `load` order
+    /// (ascending `Seq`); non-signal events are ignored.
+    #[test]
+    fn signal_deadlines_is_first_wins_and_keeps_deadline_less_waits() {
+        let d = |s: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(s, 0).unwrap();
+        let ev = |seq: u64, node: &str, deadline: Option<i64>| {
+            (
+                seq,
+                JournalEvent::SignalAwaited {
+                    node: NodeId(node.into()),
+                    deadline: deadline.map(d),
+                },
+            )
+        };
+        let events = vec![
+            ev(1, "later", Some(100)),
+            (
+                2,
+                JournalEvent::RunStarted {
+                    version: "v1".into(),
+                    budget: None,
+                    money_budget: None,
+                },
+            ),
+            ev(3, "later", Some(999)),
+            ev(4, "forever", None),
+            ev(5, "forever", Some(50)),
+            (6, JournalEvent::RunCompleted),
+        ];
+        let got = super::signal_deadlines(&events);
+        assert_eq!(
+            got.get(&NodeId("later".into())),
+            Some(&Some(d(100))),
+            "first wait wins; the later one must not move the deadline"
+        );
+        assert_eq!(
+            got.get(&NodeId("forever".into())),
+            Some(&None),
+            "a deadline-less wait is a real value, folded as None"
+        );
+        assert_eq!(
+            got.get(&NodeId("other".into())),
+            None,
+            "nodes with no wait are absent"
         );
     }
 }

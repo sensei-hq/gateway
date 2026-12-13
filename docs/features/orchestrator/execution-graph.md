@@ -61,10 +61,16 @@ source: crates/orchestrator*
 > `"{loop}/{i}/__gate__"` whose journaled answer feeds a pure `stop_when` predicate (the
 > semantic Continue|Stop is an LLM decision, memoized ⇒ a resume replays it; graph bodies
 > converge via the gate-agent, since a pure gate can't match a nested sink map) — or
+> **`AgentReasoning { agent, stop_marker }`** (AG-8 #139), the same gate-agent
+> drive where the stop verdict is `stop_marker` in the agent's reasoning text
+> instead of a predicate — or
 > **`Human { agent, menu }`** (SP-6 s4), where a PERSON picks from an enumerated
 > `menu: Vec<LoopGateOption { name, stops }>` at that same reserved path, once per
 > iteration, and the chosen option's `stops` is the decision (`true` converges, `false`
-> runs another iteration subject to `max_iters`).
+> runs another iteration subject to `max_iters`) — or
+> **`HumanOnce { agent }`** (AG-8 #140), where a PERSON is asked ONCE, at the Loop's own
+> id, for the free-text stop condition the loop re-evaluates against every iteration's
+> output.
 > <!-- /gate-spec-enumeration -->
 > It journals
 > `LoopGateAwaited{node,deadline,prompt,menu}` and pauses; a
@@ -113,9 +119,11 @@ source: crates/orchestrator*
 > run-scoped expansion/node/depth caps (charged per iteration, seeded across resume).
 > Output: `{ iterations, converged, output }`.
 > **The coordinator** = `Loop{ body: Expand{planner}, gate: Agent{…} }` —
-> plan→execute→gate→replan, native and resume-safe.
-> **Deferred:** a cost/timeout budget backstop (the budget axis is dormant, so
-> `max_iters` + the node caps are the backstops), replan-on-failure, and Subgraph-body
+> plan→execute→gate→replan, native and resume-safe. Its budget backstop (AG-8 #143)
+> is `budget_micro_usd`/`synthesis_reserve_micro_usd` on the `Loop`: once the run's
+> money spend crosses budget minus reserve, iteration stops best-effort
+> (`converged: false`) and exactly one finalize turn runs at `"{loop}/finalize"`.
+> **Deferred:** a timeout budget backstop, replan-on-failure, and Subgraph-body
 > cross-iteration state (plan-scope blackboard).
 >
 > - **`Subgraph { graph }`** (SP-3 slice 1) — a node whose work is a nested DAG,
@@ -240,8 +248,10 @@ Feature: Execution graph
 
 ## Notes
 
-- Design intent: budget is the primary loop backstop, `max_iters` secondary. This
-  slice ships **`max_iters` only** (the cost-budget axis is dormant); on exhaustion
+- Design intent: budget is the primary loop backstop, `max_iters` secondary. The
+  budget shipped with AG-8 #143 (`budget_micro_usd` + `synthesis_reserve_micro_usd`
+  on the `Loop`, with the finalize turn); `max_iters` stays the count backstop.
+  On exhaustion
   a Loop finalizes best-effort (`converged: false`) rather than failing bare
   (design §10.3). The budget/timeout backstop + reserved-synthesis-budget are
   deferred.

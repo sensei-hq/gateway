@@ -101,6 +101,7 @@ fn agent_def(chain: &str) -> AgentDefinition {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "a".into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -124,6 +125,7 @@ fn agent_registry(chain: &str) -> Arc<Registry> {
         Registry::default()
             .with_agent(AgentDefinition {
                 tools: vec!["record_note".into(), "search".into()],
+                min_output_tokens: None,
                 ..agent_def(chain)
             })
             .with_tool(RecordNote::new(Arc::new(std::sync::Mutex::new(Vec::new()))).spec())
@@ -151,6 +153,7 @@ fn tool_agent_registry() -> Arc<Registry> {
         Registry::default()
             .with_agent(AgentDefinition {
                 tools: vec!["calc".into()],
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_tool(Calc.spec()),
@@ -183,6 +186,7 @@ fn writer_registry(
             .with_agent(AgentDefinition {
                 grants,
                 tools,
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_tool(ScopedWriter::new(Arc::new(std::sync::Mutex::new(Vec::new()))).spec()),
@@ -348,6 +352,7 @@ async fn agent_routes_via_area_kind_binding_end_to_end() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "a".into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -407,6 +412,7 @@ async fn phase_override_wins_over_base_route_through_from_config() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "a".into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -546,7 +552,7 @@ async fn an_over_window_agent_prompt_pauses_the_run_with_the_gateways_diagnosis(
                  figure: {msg}"
             );
             assert!(
-                msg.contains("33334"),
+                msg.contains("12501"),
                 "and the estimate that exceeded it, so an operator can see how far \
                  over the request is: {msg}"
             );
@@ -624,10 +630,28 @@ async fn an_over_window_agent_prompt_pauses_the_run_with_the_gateways_diagnosis(
 /// the test states its arithmetic: over `TWO_WINDOW_SMALL`, well under `TWO_WINDOW_BIG`.
 #[tokio::test]
 async fn a_prompt_over_the_chain_minimum_is_served_by_the_larger_model() {
-    // `chars/3` bytes past the small window, with a wide margin so a change to the
-    // estimator's constant does not silently move this fixture to the wrong side.
-    let system = "x".repeat((TWO_WINDOW_SMALL as usize) * 3 * 4);
-    let est = system.len().div_ceil(3) as u32;
+    // 4x the small window in repeated x's (~8 per token ⇒ ~half the big window's
+    // worth), with a wide margin so a change to the estimator does not silently
+    // move this fixture to the wrong side.
+    let system = "x".repeat((TWO_WINDOW_SMALL as usize) * 8 * 2);
+    // The agent turn's payload: the def's system prompt plus the "hi" input.
+    // (`support::build_request` is ModelCall-shaped and reads only `"prompt"`,
+    // so it cannot stand in for an agent turn.)
+    let est = gateway::estimate_input_tokens_pessimistic(&kernel::types::request::Payload::Chat {
+        messages: vec![kernel::types::request::Message::text(
+            kernel::types::request::MessageRole::User,
+            "hi",
+        )],
+        system: Some(system.clone()),
+        max_tokens: None,
+        temperature: None,
+        tools: Vec::new(),
+        response_format: None,
+        tool_choice: None,
+        top_p: None,
+        stop: Vec::new(),
+        seed: None,
+    });
     assert!(
         est > TWO_WINDOW_SMALL && est < TWO_WINDOW_BIG,
         "the fixture must sit BETWEEN the two windows or it proves nothing: {est} \
@@ -639,6 +663,7 @@ async fn a_prompt_over_the_chain_minimum_is_served_by_the_larger_model() {
     let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
         .with_registry(Arc::new(Registry::default().with_agent(AgentDefinition {
             system_prompt: system,
+            min_output_tokens: None,
             ..agent_def("c")
         })))
         .with_tools(Arc::new(ToolRegistry::default()));
@@ -1857,6 +1882,7 @@ fn probe_registry() -> Arc<Registry> {
         Registry::default()
             .with_agent(AgentDefinition {
                 tools: vec!["mut_probe".into()],
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_tool(
@@ -2114,6 +2140,7 @@ fn store_registry() -> Arc<Registry> {
         Registry::default()
             .with_agent(AgentDefinition {
                 tools: vec!["store".into()],
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_tool(
@@ -2621,6 +2648,7 @@ async fn agent_resume_halts_when_a_skill_changed_under_a_completed_turn() {
             Registry::default()
                 .with_agent(AgentDefinition {
                     skills: vec!["s".into()],
+                    min_output_tokens: None,
                     ..agent_def("c")
                 })
                 .with_skill(orchestrator_core::SkillDef {
@@ -2693,6 +2721,7 @@ async fn agent_resume_with_a_gated_out_skill_replays_without_respend() {
         Registry::default()
             .with_agent(AgentDefinition {
                 skills: vec!["s".into()],
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_skill(orchestrator_core::SkillDef {
@@ -2822,6 +2851,7 @@ fn label(event: &JournalEvent) -> String {
         JournalEvent::MoneyBudgetRaised { .. } => "MoneyBudgetRaised".to_string(),
         JournalEvent::SignalAwaited { node, .. } => format!("SignalAwaited({})", node.0),
         JournalEvent::SignalReceived { node, .. } => format!("SignalReceived({})", node.0),
+        JournalEvent::SignalReceivedKey { key, .. } => format!("SignalReceivedKey({key})"),
         // SP-6 s2 (Task 1): no test exercises these yet (Task 5 adds the executor
         // node that journals them), but this labeler is exhaustive by design — an
         // explicit arm now means a future test gets a real label instead of a
@@ -3660,6 +3690,7 @@ async fn agent_node_drives_real_reference_chain_to_local_fallover() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "researcher".into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -4247,6 +4278,7 @@ async fn map_of_agents_then_consolidate_drives_the_real_reference_chain_to_local
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: name.into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -4371,6 +4403,7 @@ async fn e2e_map_observation_agents_plus_mutation_agent_through_the_real_gateway
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: name.into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -4534,6 +4567,7 @@ async fn in_doubt_mutation_in_a_map_child_pauses_the_whole_run() {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: "recorder".into(),
             area: "research".into(),
             kind: "reasoning".into(),
@@ -4947,6 +4981,7 @@ async fn agent_prompt_includes_its_dependency_output_from_the_blackboard() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: name.into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -5311,6 +5346,8 @@ async fn loop_stops_when_the_gate_fires() {
                 input: serde_json::json!({ "prompt": "start" }),
                 gate: GateSpec::Pure(LoopGate::TextContains("DONE".into())),
                 max_iters: 5,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -5340,6 +5377,8 @@ async fn loop_caps_at_max_iters_and_completes_unconverged() {
                 input: serde_json::json!({ "prompt": "go" }),
                 gate: GateSpec::Pure(LoopGate::TextContains("STOP".into())),
                 max_iters: 3,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -5375,6 +5414,8 @@ async fn loop_body_failure_fails_the_loop() {
                 input: serde_json::json!({ "prompt": "FAIL" }),
                 gate: GateSpec::Pure(LoopGate::TextContains("never".into())),
                 max_iters: 3,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -5408,6 +5449,8 @@ async fn loop_threads_each_iterations_output_into_the_next() {
                 input: serde_json::json!("start"),
                 gate: GateSpec::Pure(LoopGate::TextContains("NEVER".into())),
                 max_iters: 2,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -5446,6 +5489,8 @@ async fn loop_threads_the_prior_answer_into_a_modelcall_bodys_prompt() {
                 input: serde_json::json!({ "prompt": "start" }),
                 gate: GateSpec::Pure(LoopGate::TextContains("NEVER".into())),
                 max_iters: 2,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -5475,6 +5520,8 @@ fn loop_then_modelcall_graph() -> Graph {
                     input: serde_json::json!({ "prompt": "go" }),
                     gate: GateSpec::Pure(LoopGate::TextContains("STOP".into())), // never fires → cap at 2
                     max_iters: 2,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![],
             },
@@ -5612,6 +5659,8 @@ async fn loop_drives_the_real_reference_chain_each_iteration() {
                 input: serde_json::json!({ "prompt": "iterate" }),
                 gate: GateSpec::Pure(LoopGate::TextContains("NEVER".into())),
                 max_iters: 2,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -5659,6 +5708,8 @@ async fn loop_over_a_subgraph_body_iterates_and_stops() {
             // top-level "text" string → never fires → best-effort at the cap.
             gate: GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
             max_iters: 2,
+            budget_micro_usd: None,
+            synthesis_reserve_micro_usd: None,
         },
         deps: vec![],
     };
@@ -5725,6 +5776,7 @@ async fn loop_subgraph_body_pause_pauses_the_loop() {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: "recorder".into(),
             area: "research".into(),
             kind: "reasoning".into(),
@@ -5758,6 +5810,8 @@ async fn loop_subgraph_body_pause_pauses_the_loop() {
                 input: serde_json::json!({}),
                 gate: GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
                 max_iters: 2,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -5848,6 +5902,8 @@ async fn loop_over_an_expand_body_refines_across_iterations() {
             input: serde_json::json!({ "goal": "g" }),
             gate: GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
             max_iters: 2,
+            budget_micro_usd: None,
+            synthesis_reserve_micro_usd: None,
         },
         deps: vec![],
     };
@@ -5905,6 +5961,8 @@ async fn loop_expand_body_refine_threads_prior_output_into_next_planner_input() 
             input: serde_json::json!({ "goal": "start" }),
             gate: orchestrator_core::GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
             max_iters: 2,
+            budget_micro_usd: None,
+            synthesis_reserve_micro_usd: None,
         },
         deps: vec![],
     };
@@ -5957,6 +6015,8 @@ async fn loop_expand_body_iteration_failure_fails_the_loop() {
             input: serde_json::json!({ "goal": "g" }),
             gate: GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
             max_iters: 2,
+            budget_micro_usd: None,
+            synthesis_reserve_micro_usd: None,
         },
         deps: vec![],
     };
@@ -5995,6 +6055,8 @@ async fn loop_of_expands_respects_max_expansions_cap() {
             input: serde_json::json!({ "goal": "g" }),
             gate: GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
             max_iters: 3,
+            budget_micro_usd: None,
+            synthesis_reserve_micro_usd: None,
         },
         deps: vec![],
     };
@@ -6029,10 +6091,99 @@ fn loop_gate_agent_graph() -> Graph {
                     stop_when: LoopGate::TextContains("STOP".into()),
                 },
                 max_iters: 3,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
     }
+}
+
+/// AG-8 #139 — the same Loop, gated by `GateSpec::AgentReasoning`: the gate agent's
+/// free-text answer carries the stop marker that converges the loop.
+fn loop_gate_agent_reasoning_graph() -> Graph {
+    Graph {
+        nodes: vec![Node {
+            id: NodeId("lp".into()),
+            kind: NodeKind::Loop {
+                body: LoopBody::ModelCall { chain: "c".into() },
+                input: serde_json::json!({ "prompt": "start" }),
+                gate: GateSpec::AgentReasoning {
+                    agent: AgentRef("a".into()),
+                    stop_marker: "STOP".into(),
+                },
+                max_iters: 3,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
+            },
+            deps: vec![],
+        }],
+    }
+}
+
+#[tokio::test]
+async fn loop_gate_agent_reasoning_decides_stop_by_the_marker() {
+    let (gw, calls) = scripted_gateway(vec![
+        final_response("body draft v0"),
+        final_response("rationales here, keep going"),
+        final_response("body draft v1"),
+        final_response("all checks done — STOP"),
+    ])
+    .await;
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let out = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+        .with_registry(agent_registry("c"))
+        .with_tools(Arc::new(ToolRegistry::default()))
+        .run(run, &loop_gate_agent_reasoning_graph())
+        .await
+        .expect("run");
+    assert!(out.failed.is_none(), "{:?}", out.failed);
+    let o = &out.outputs[&NodeId("lp".into())];
+    assert_eq!(
+        o["converged"], true,
+        "the marker in the reasoning converged it"
+    );
+    assert_eq!(o["iterations"], 2);
+    assert_eq!(calls.lock().unwrap().len(), 4);
+    let labels: Vec<String> = journal
+        .load(run)
+        .await
+        .unwrap()
+        .iter()
+        .map(|(_, e)| label(e))
+        .collect();
+    assert!(
+        labels.iter().any(|l| l == "NodeStarted(lp/1/__gate__)"),
+        "the gate-agent turned under the reserved __gate__ path: {labels:?}"
+    );
+}
+
+/// Without the marker the reasoning never converges the loop: it runs to the cap.
+#[tokio::test]
+async fn loop_gate_agent_reasoning_without_the_marker_runs_to_the_cap() {
+    let (gw, calls) = scripted_gateway(vec![
+        final_response("draft a"),
+        final_response("more work needed"),
+        final_response("draft b"),
+        final_response("still thinking"),
+        final_response("draft c"),
+        final_response("not yet done"),
+    ])
+    .await;
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let out = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+        .with_registry(agent_registry("c"))
+        .with_tools(Arc::new(ToolRegistry::default()))
+        .run(run, &loop_gate_agent_reasoning_graph())
+        .await
+        .expect("run");
+    assert!(out.failed.is_none(), "{:?}", out.failed);
+    let o = &out.outputs[&NodeId("lp".into())];
+    assert_eq!(o["converged"], false, "no marker anywhere: no convergence");
+    assert_eq!(o["iterations"], 3);
+    assert_eq!(calls.lock().unwrap().len(), 6);
 }
 
 /// AC5 — a `GateSpec::Agent` gate drives a gate-agent over each iteration's output and
@@ -6195,6 +6346,7 @@ async fn coordinator_loop_expand_body_with_gate_agent_converges() {
                 confirm_tools: Vec::new(),
                 confirm_timeout: None,
                 escalate_to: None,
+                min_output_tokens: None,
                 name: "planner".into(),
                 area: "planning".into(),
                 kind: "reasoning".into(),
@@ -6212,6 +6364,7 @@ async fn coordinator_loop_expand_body_with_gate_agent_converges() {
                 confirm_tools: Vec::new(),
                 confirm_timeout: None,
                 escalate_to: None,
+                min_output_tokens: None,
                 name: "gate".into(),
                 area: "gating".into(),
                 kind: "reasoning".into(),
@@ -6279,6 +6432,8 @@ async fn coordinator_loop_expand_body_with_gate_agent_converges() {
                 stop_when: LoopGate::TextContains("DONE".into()),
             },
             max_iters: 3, // > 2 so convergence is the gate, not the cap
+            budget_micro_usd: None,
+            synthesis_reserve_micro_usd: None,
         },
         deps: vec![],
     };
@@ -7882,6 +8037,7 @@ async fn an_in_doubt_mutation_in_a_subgraph_pauses_the_run() {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: "recorder".into(),
             area: "research".into(),
             kind: "reasoning".into(),
@@ -8402,6 +8558,7 @@ async fn an_in_doubt_mutation_in_a_branch_arm_pauses_the_run() {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: "recorder".into(),
             area: "research".into(),
             kind: "reasoning".into(),
@@ -9175,6 +9332,7 @@ async fn an_in_doubt_mutation_in_an_expand_plan_pauses_the_run() {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: "recorder".into(),
             area: "research".into(),
             kind: "reasoning".into(),
@@ -9351,6 +9509,7 @@ fn planner_registry() -> Arc<Registry> {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "planner".into(),
         area: "planning".into(),
         kind: "reasoning".into(),
@@ -9722,6 +9881,7 @@ async fn planner_agent_determinism_violation_in_the_plan_sub_run_halts() {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: "planner".into(),
             area: "planning".into(),
             kind: "reasoning".into(),
@@ -9797,6 +9957,7 @@ async fn planner_agent_uses_validate_plan_then_emits_a_single_agent_plan() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "worker".into(),
         area: "research".into(),
         kind: "reasoning".into(),
@@ -9814,6 +9975,7 @@ async fn planner_agent_uses_validate_plan_then_emits_a_single_agent_plan() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "planner".into(),
         area: "planning".into(),
         kind: "reasoning".into(),
@@ -10024,6 +10186,7 @@ fn two_planner_agents_marking(marked: Option<&str>) -> Vec<AgentDefinition> {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: name.into(),
             area: "planning".into(),
             kind: "reasoning".into(),
@@ -10067,6 +10230,7 @@ async fn planner_candidates_orders_the_marked_agent_first() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: name.into(),
         area: "planning".into(),
         kind: "reasoning".into(),
@@ -10302,6 +10466,7 @@ async fn select_with_no_candidates_fails_the_node() {
         confirm_tools: Vec::new(),
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
         name: "coder".into(),
         area: "coding".into(),
         kind: "exec".into(),
@@ -10690,6 +10855,7 @@ fn leak_registry() -> Arc<Registry> {
         Registry::default()
             .with_agent(AgentDefinition {
                 tools: vec!["leak".into()],
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_tool(
@@ -11483,6 +11649,7 @@ fn cred_registry() -> Arc<Registry> {
         Registry::default()
             .with_agent(AgentDefinition {
                 tools: vec!["cred_probe".into()],
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_tool(
@@ -12230,6 +12397,7 @@ fn fs_registry(
             .with_agent(AgentDefinition {
                 grants,
                 tools,
+                min_output_tokens: None,
                 ..agent_def("c")
             })
             .with_tool(crate::agent::tools::FsWriteTool.spec())
@@ -15469,6 +15637,8 @@ async fn a_budgeted_nested_loop_over_a_subgraph_map_does_not_deadlock_on_the_gat
                 input: serde_json::json!({ "prompt": "go" }),
                 gate: GateSpec::Pure(LoopGate::TextContains("STOP".into())),
                 max_iters: 2,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -15781,6 +15951,91 @@ async fn an_unbudgeted_call_is_not_clamped() {
     );
 }
 
+/// AG-8 #154: an agent with `min_output_tokens` dispatches its MAX_TOKENS at
+/// least that floor — an UNBUDGETED run, so no clamp can lower it, and the
+/// floor must reach the provider as the request cap.
+#[tokio::test]
+async fn an_agent_turn_carries_its_min_output_tokens_floor() {
+    let (gateway, seen) = clamp_observing_gateway(10, 5_000).await;
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let graph = Graph {
+        nodes: vec![agent_node("n1", "writer", "write the thing")],
+    };
+    let reg = Arc::new(Registry::default().with_agent(AgentDefinition {
+        name: "writer".into(),
+        area: "writing".into(),
+        kind: "generation".into(),
+        chain: Some("c".into()),
+        chains: Default::default(),
+        grants: Default::default(),
+        tools: vec![],
+        skills: vec![],
+        system_prompt: "Write.".into(),
+        backed_by: AgentBacking::Model,
+        default_planner: false,
+        tool_limits: Default::default(),
+        confirm_tools: vec![],
+        confirm_timeout: None,
+        escalate_to: None,
+        min_output_tokens: Some(600),
+    }));
+    Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+        .with_registry(reg)
+        .run(run, &graph)
+        .await
+        .expect("drives");
+
+    let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(!seen.is_empty(), "the provider was called");
+    assert!(
+        seen.iter().all(|m| *m == Some(600)),
+        "every agent turn carries the floor: {seen:?}"
+    );
+}
+
+/// The floor's other half: an agent WITHOUT one sends `max_tokens: None`,
+/// exactly as before — the additivity guarantee for this slice.
+#[tokio::test]
+async fn an_agent_turn_without_a_floor_sends_no_max_tokens() {
+    let (gateway, seen) = clamp_observing_gateway(10, 5_000).await;
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let graph = Graph {
+        nodes: vec![agent_node("n1", "writer", "write the thing")],
+    };
+    let reg = Arc::new(Registry::default().with_agent(AgentDefinition {
+        name: "writer".into(),
+        area: "writing".into(),
+        kind: "generation".into(),
+        chain: Some("c".into()),
+        chains: Default::default(),
+        grants: Default::default(),
+        tools: vec![],
+        skills: vec![],
+        system_prompt: "Write.".into(),
+        backed_by: AgentBacking::Model,
+        default_planner: false,
+        tool_limits: Default::default(),
+        confirm_tools: vec![],
+        confirm_timeout: None,
+        escalate_to: None,
+        min_output_tokens: None,
+    }));
+    Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+        .with_registry(reg)
+        .run(run, &graph)
+        .await
+        .expect("drives");
+
+    let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(!seen.is_empty(), "the provider was called");
+    assert!(
+        seen.iter().all(|m| m.is_none()),
+        "no floor ⇒ max_tokens stays None: {seen:?}"
+    );
+}
+
 /// The clamp is bounded on BOTH sides: never above the model's own output limit.
 ///
 /// `allowance = remaining − est` is a pure budget figure and knows nothing about the
@@ -15850,8 +16105,8 @@ async fn a_budgeted_call_is_never_clamped_above_the_models_output_limit() {
 ///
 /// The threshold is not exotic: the shipped presets are `8192 / 4096`
 /// (`gateway/src/catalog/presets.rs`), so any prompt over ~4096 tokens is in this
-/// territory, and SP-6 s4 bounds a single `## Context` section at 32 KiB — ~10.9k tokens
-/// on its own under `chars/3`.
+/// territory, and SP-6 s4 bounds a single `## Context` section at 32 KiB — ~8k tokens
+/// on its own at ~4 bytes/token.
 ///
 /// **It is also AC7 of the serving-window follow-on: a HOMOGENEOUS chain is unchanged.**
 /// The fixture has one chat model, so every entry qualifies for any estimate it can hold
@@ -15861,8 +16116,9 @@ async fn a_budgeted_call_is_never_clamped_above_the_models_output_limit() {
 /// accessor would have destroyed exactly that.
 #[tokio::test]
 async fn a_budgeted_call_is_never_clamped_past_the_context_window() {
-    // 10_500 chars ⇒ est 3500 ⇒ the window allows 596, under the 1024 output limit.
-    let prompt = "x".repeat(10_500);
+    // 30_000 repeated x's ⇒ ~3750 cl100k tokens ⇒ the window allows 346, under
+    // the 1024 output limit. (A run of one byte merges ~8 per token.)
+    let prompt = "x".repeat(30_000);
     let (gateway, seen) = clamp_observing_gateway(10, 5_000).await;
     let journal = InMemoryJournal::new();
     let run = RunId(uuid::Uuid::new_v4());
@@ -15893,9 +16149,11 @@ async fn a_budgeted_call_is_never_clamped_past_the_context_window() {
         .copied()
         .flatten()
         .expect("the budgeted call was clamped");
-    // 4096 − 3500. Asserted as the arithmetic rather than a bare literal so a change to
+    // 4096 − est. Asserted as the arithmetic rather than a bare literal so a change to
     // the fixture window or to the estimator moves the expectation with it.
-    let est = 10_500u32.div_ceil(3);
+    let est = gateway::estimate_input_tokens_pessimistic(
+        &support::build_request("c", &serde_json::json!({ "prompt": prompt })).payload,
+    );
     let window_allows = 4096 - est;
     assert!(
         emitted <= window_allows,
@@ -15975,10 +16233,12 @@ async fn a_budgeted_call_is_never_clamped_past_the_context_window() {
 async fn a_budgeted_run_serves_a_prompt_only_the_larger_model_can_hold() {
     // Between the two windows: twice `small`'s in tokens, a factor of ~24 under `big`'s.
     // Sized from the fixture's own constants so a change to either window, or to the
-    // estimator's divisor, moves the fixture with it instead of silently landing on the
-    // wrong side of a literal.
-    let prompt = "x".repeat((TWO_WINDOW_SMALL as usize) * 3 * 2);
-    let est = u32::try_from(prompt.len().div_ceil(3)).expect("fixture prompt fits a u32");
+    // estimator, moves the fixture with it instead of silently landing on the
+    // wrong side of a literal. (A run of one byte merges ~8 per token.)
+    let prompt = "x".repeat((TWO_WINDOW_SMALL as usize) * 8 * 2);
+    let est = gateway::estimate_input_tokens_pessimistic(
+        &support::build_request("c", &serde_json::json!({ "prompt": prompt })).payload,
+    );
     assert!(
         est > TWO_WINDOW_SMALL && est < TWO_WINDOW_BIG,
         "the prompt must sit BETWEEN the two windows or it proves nothing: {est} against \
@@ -16057,53 +16317,38 @@ async fn a_budgeted_run_serves_a_prompt_only_the_larger_model_can_hold() {
 // The cross-crate invariant the serving-window bound rests on: `est + max_tokens <=
 // context_window(the model that was dispatched)` — the rule a real provider enforces
 // with a 400 — where `est` is the figure the GATEWAY computed, not one the test or the
-// clamp re-derived.
-//
-// The bound's soundness argument is a statement about SETS: the clamp folds the minimum
-// over `S = { m : m.context_window >= est }`, selection can only return a member of `S`,
-// so `min(S) − est` is safe for the winner. Every step of that names `est`, and for one
-// day the two halves computed it differently — the clamp summed `ceil(chars_i / 3)` PER
-// STRING (`dispatch::est_input_tokens`), the gate took `ceil(Σ bytes_i / 3)` once
-// (`gateway::estimate_input_tokens_pessimistic`). On ASCII `Σ ceil >= ceil Σ`, so the
-// clamp's figure was the LARGER one and `S_clamp` a strict SUBSET of the set selection
-// actually drew from. Both tests below were RED before the two were made one function,
-// and they fail in the two different ways that subset relation produces.
-// ------------------------------------------------------------------------------------
-
-/// How many user messages the straddling payload carries, and how many ASCII bytes each
+/// How many user messages the straddling payload carries, and how many characters each
 /// one holds.
 ///
-/// The two estimator formulas differ by `Σ ceil(Lᵢ/3) − ceil(Σ Lᵢ/3)`, which is at most
-/// ⅔ of a token per string — so the gap is bought with the NUMBER of strings, not their
-/// size, and 600 of them is what makes it wide enough to straddle a window with room to
-/// spare on both sides. 19 bytes hits that maximum, being `1 mod 3`:
-/// `ceil(19/3) = 7` against a true `6⅓`, so each message over-counts by ⅔ and 600 of them
-/// by 400.
+/// The two estimator formulas used to differ by `Σ ceil(Lᵢ/3) − ceil(Σ Lᵢ/3)` — the
+/// clamp summed ceils per string while the gate ceiled the total — which is why this
+/// fixture bought its gap with the NUMBER of strings. With ONE unified estimator
+/// (AG-8 #153: a real cl100k count, per piece and summed) there is no drift left to
+/// straddle; what remains is a big multi-part payload whose total sits just under the
+/// fixture window, so the window term binds and stays observable.
 ///
-/// `600 × 19 = 11 400` bytes ⇒ the gate's figure is `11 400 / 3 = 3800` exactly and the
-/// old per-string figure is `600 × 7 = 4200`. The fixture window is 4096, so 3800 FITS it
-/// and 4200 does not — one figure on each side of the boundary, which is the whole point.
-/// The tests assert every one of those relations rather than trusting this comment.
+/// `600 × 39` repeated x's ⇒ ~3600 cl100k tokens (a run of one byte merges ~6.4 per
+/// token): under the 4096 window, with ~500 left — above the output floor, under the
+/// output limit. The tests assert every one of those relations rather than trusting
+/// this comment.
 const STRADDLE_PARTS: usize = 600;
 /// See [`STRADDLE_PARTS`].
-const STRADDLE_PART_BYTES: usize = 19;
+const STRADDLE_PART_BYTES: usize = 39;
 
-/// The straddling `Chat` request on `chain`, plus the two estimates of it: `(request,
-/// ceil_of_sum, sum_of_ceils)`.
+/// The straddling `Chat` request on `chain`, plus its estimate twice: `(request, est,
+/// est)` — both halves of the clamp/gate pair call the one function, so the two
+/// figures the old `/3` drift kept apart are the same number now. Kept as a triple
+/// so the call sites' shapes don't change.
 ///
 /// Hand-built and driven through `dispatch_metered` directly rather than through a graph,
 /// because no orchestrator producer emits a multi-part payload whose parts a test can
 /// size. `support::build_request` hardcodes `system: None, tools: []` and one message —
-/// a ONE-string payload, where `ceil(L/3) == ceil(L/3)` and the two formulas coincide
-/// identically, which is exactly why the whole clamp suite could not see the drift. An
-/// agent turn does carry system + tools, but its byte count is the ReAct assembler's to
-/// decide, and a fixture that has to be re-tuned whenever a prompt template changes is a
-/// fixture that will one day be re-tuned to the wrong side of the window and pass.
+/// a ONE-string payload, where the old formulas coincided identically, which is exactly
+/// why the whole clamp suite could not see the drift. An agent turn does carry system
+/// plus tools, but its byte count is the ReAct assembler's to decide, and a fixture
+/// that has to be re-tuned whenever a prompt template changes may one day pass while
+/// sitting on the wrong side of the window.
 fn straddling_chat_request(chain: &str) -> (kernel::types::request::InferenceRequest, u32, u32) {
-    let total_bytes = STRADDLE_PARTS * STRADDLE_PART_BYTES;
-    let ceil_of_sum = u32::try_from(total_bytes.div_ceil(3)).expect("fits a u32");
-    let sum_of_ceils =
-        u32::try_from(STRADDLE_PARTS * STRADDLE_PART_BYTES.div_ceil(3)).expect("fits a u32");
     let request = kernel::types::request::InferenceRequest {
         capability: kernel::types::capability::Capability::TextChat,
         model: None,
@@ -16138,24 +16383,20 @@ fn straddling_chat_request(chain: &str) -> (kernel::types::request::InferenceReq
         correlation_id: None,
         timeout_ms: None,
     };
-    (request, ceil_of_sum, sum_of_ceils)
+    let est = gateway::estimate_input_tokens_pessimistic(&request.payload);
+    (request, est, est)
 }
 
-/// The straddling payload really does straddle: the gate's figure FITS the fixture
-/// window, the old per-string figure does not, and the gap the window term leaves is big
-/// enough to dispatch on and small enough to be the binding ceiling.
+/// The straddling payload really does sit where the tests need it: its estimate FITS
+/// the fixture window (so the gate ADMITS it), and the gap the window term leaves is
+/// big enough to dispatch on and small enough to be the binding ceiling.
 ///
 /// Factored out so both tests below assert it — a fixture claim asserted in one test and
 /// assumed in the other is how the second one quietly stops proving anything.
-fn assert_straddles_the_fixture_window(ceil_of_sum: u32, sum_of_ceils: u32) {
+fn assert_straddles_the_fixture_window(ceil_of_sum: u32, _sum_of_ceils: u32) {
     assert!(
         ceil_of_sum <= FIXTURE_CONTEXT_WINDOW,
         "the GATE must admit this payload — {ceil_of_sum} against {FIXTURE_CONTEXT_WINDOW}"
-    );
-    assert!(
-        sum_of_ceils > FIXTURE_CONTEXT_WINDOW,
-        "and the old per-string figure must NOT fit it, or the two halves never disagree \
-         and neither test proves anything: {sum_of_ceils} against {FIXTURE_CONTEXT_WINDOW}"
     );
     let term = u64::from(FIXTURE_CONTEXT_WINDOW - ceil_of_sum);
     assert!(
@@ -16373,8 +16614,8 @@ async fn a_budgeted_agent_turn_is_clamped_and_counts_its_system_and_tools() {
         seen.first().copied().flatten().expect(
             "a budgeted ReAct turn reaches the provider CLAMPED, not with max_tokens: None",
         );
-    // The user message is `"hi"` — 2 chars, so 1 token under `chars/3`. If the system
-    // prompt and the tool schemas were counted, the allowance is well below `cap - 1`.
+    // The user message is `"hi"` — 1 cl100k token. If the system prompt and the
+    // tool schemas were counted, the allowance is well below `cap - 1`.
     let user_only = u32::try_from(CAP).unwrap() - 1;
     assert!(
         emitted < user_only,
@@ -16425,14 +16666,14 @@ async fn the_floors_guidance_holds_when_a_sibling_spends_after_the_pause() {
         .await
         .unwrap();
     let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1");
-    // Two INDEPENDENT nodes. `n1` is declared first and its 600-char prompt estimates at
-    // 200, leaving an allowance under the 256 floor; `n2` is cheap and dispatches after
-    // the pause, spending more.
+    // Two INDEPENDENT nodes. `n1` is declared first and its 1200-char prompt estimates
+    // at ~187 cl100k tokens, leaving an allowance under the 256 floor; `n2` is cheap
+    // and dispatches after the pause, spending more.
     let graph = Graph {
         nodes: vec![
             Node {
                 id: NodeId("n1".into()),
-                kind: model_call("c", &"x".repeat(600)),
+                kind: model_call("c", &"x".repeat(1_200)),
                 deps: vec![],
             },
             Node {
@@ -16450,7 +16691,9 @@ async fn the_floors_guidance_holds_when_a_sibling_spends_after_the_pause() {
 
     let reason = first.paused.as_ref().map(|p| p.reason.clone()).unwrap();
     let (final_spend, _) = crate::executor::spend_of(&journal.load(run).await.unwrap());
-    let est = 600u64.div_ceil(3);
+    let est = u64::from(gateway::estimate_input_tokens_pessimistic(
+        &support::build_request("c", &serde_json::json!({ "prompt": "x".repeat(1_200) })).payload,
+    ));
     let headroom = est + orchestrator_core::MIN_OUTPUT_TOKENS;
 
     // 1. THE TRAP, executable. The absolute figure computable at the refusing call is
@@ -16528,19 +16771,21 @@ async fn below_the_floor_the_gate_refuses_without_calling_the_provider() {
         .await
         .unwrap();
     let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1");
-    // Exactly 30 characters, so the pessimistic `chars/3` estimate is exactly 10 and
-    // every number in the reason string below is arithmetic a reader can check:
-    // allowance = 261 − 10 = 251, five short of the 256 floor, so the cap must reach
-    // `spent + est + floor` = 0 + 10 + 256 = 266 before this call can go out. This is
-    // the NON-saturating case, where that figure and the discarded
-    // `budget + (floor − allowance)` = 261 + 5 agree — which is exactly why the
+    // cl100k tokenizes this prompt at exactly 6 tokens, and every number in the
+    // reason string below is arithmetic a reader can check: allowance =
+    // 261 − 6 = 255, one short of the 256 floor, so the cap must reach
+    // `spent + est + floor` = 0 + 6 + 256 = 262 before this call can go out.
+    // This is the NON-saturating case, where that figure and the discarded
+    // `budget + (floor − allowance)` = 261 + 1 agree — which is exactly why the
     // saturating branch needs its own assertion in
     // [`an_estimate_larger_than_the_budget_does_not_wrap`].
     const PROMPT: &str = "an estimate of exactly ten tok";
     assert_eq!(
-        PROMPT.chars().count(),
-        30,
-        "the expected reason below is computed from this length"
+        gateway::estimate_input_tokens_pessimistic(
+            &support::build_request("c", &serde_json::json!({ "prompt": PROMPT })).payload
+        ),
+        6,
+        "the expected reason below is computed from this count"
     );
     let (graph, ..) = two_node_graph(PROMPT, "p2");
     let out = exec.start(run, &graph).await.expect("drives");
@@ -16565,9 +16810,9 @@ async fn below_the_floor_the_gate_refuses_without_calling_the_provider() {
     // different situations with two different remedies, rendered identically.
     assert_eq!(
         pause.reason,
-        "budget: only 251 tokens left for output after the input estimate, below the \
+        "budget: only 255 tokens left for output after the input estimate, below the \
          256-token floor (0 of 261 spent); the cap must exceed this run's final spend \
-         by at least 266 (≥ 266 if nothing else in this drive spends — independent \
+         by at least 262 (≥ 262 if nothing else in this drive spends — independent \
          nodes may still run after this pause and push it higher); raise it with \
          `torii run wake --budget-tokens N`",
         "the floor's reason names the allowance, the floor and the headroom it needs"
@@ -16611,16 +16856,18 @@ async fn an_estimate_larger_than_the_budget_does_not_wrap() {
         .await
         .unwrap();
     let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1");
-    // Exactly 43 characters ⇒ a pessimistic estimate of 15, forty-three times the
+    // 43 characters ⇒ a pessimistic estimate of 9 cl100k tokens, nine times the
     // 1-token cap. The whole point of the fixture is `est > remaining`, and every
     // number below is arithmetic a reader can check from these two.
     const PROMPT: &str = "a prompt that costs far more than one token";
     assert_eq!(
-        PROMPT.chars().count(),
-        43,
-        "the expected reason below is computed from this length"
+        gateway::estimate_input_tokens_pessimistic(
+            &support::build_request("c", &serde_json::json!({ "prompt": PROMPT })).payload
+        ),
+        9,
+        "the expected reason below is computed from this count"
     );
-    const EST: u64 = 15;
+    const EST: u64 = 9;
     // The smallest cap that unblocks this call: `spent + est + floor`. NOT
     // `budget + (floor − allowance)`, which is 1 + 256 − 0 = 257 and leaves the run
     // stuck in the same place.
@@ -16986,11 +17233,11 @@ async fn a_clamped_call_still_journals_its_real_usage() {
 /// itself.
 #[tokio::test]
 async fn a_clamped_call_replays_from_its_memo_when_the_budget_moved() {
-    // Drive 1 affords n1 and not n2: n1's allowance is 500 − 1 = 499, its reply costs
-    // 10 + min(300, 499) = 310, and that leaves n2 an allowance of 500 − 310 − 1 = 189,
-    // under the 256-token floor.
+    // Drive 1 affords n1 and not n2: n1's allowance is 500 − 2 = 498 ("p1"
+    // is 2 cl100k tokens), its reply costs 10 + min(300, 498) = 310, and that
+    // leaves n2 an allowance of 500 − 310 − 2 = 188, under the 256-token floor.
     const CAP_1: u64 = 500;
-    // Drive 2 affords n2: 900 − 310 − 1 = 589, clear of the floor and still under the
+    // Drive 2 affords n2: 900 − 310 − 2 = 588, clear of the floor and still under the
     // model's 1024, so the budget is what sets the number.
     const CAP_2: u64 = 900;
     let (gateway, seen) = clamp_observing_gateway(10, 300).await;
@@ -17053,7 +17300,7 @@ async fn a_clamped_call_replays_from_its_memo_when_the_budget_moved() {
     // fence nothing and the guard would be vacuous.
     assert_eq!(
         (after_first[0], seen[1]),
-        (Some(499), Some(589)),
+        (Some(498), Some(588)),
         "the second drive computes a DIFFERENT allowance from the first: {seen:?}"
     );
 }
@@ -17465,15 +17712,15 @@ fn a_subscriberless_thread_touching_a_callsite_first_does_not_blind_the_capture(
 /// Both clamp diagnostics fire, on a call where both conditions really hold.
 ///
 /// The fixture makes each one true for a DIFFERENT reason, so neither rides on the
-/// other. The scripted 5000-token reply is far larger than the 999-token allowance, so
-/// the provider stops at the clamp; and the fixture's 10 real input tokens are ten times
+/// other. The scripted 5000-token reply is far larger than the 998-token allowance, so
+/// the provider stops at the clamp; and the fixture's 10 real input tokens are five times
 /// the 1-token estimate of a two-character prompt, so the estimate is measurably low.
 ///
 /// That second signal is the feedback loop the whole design rests on. The residual
 /// overshoot is `actual_input − est_input` (design §4) and the estimator is a
-/// `chars / 3` heuristic, so without a record of where it was wrong the bound is an
-/// article of faith. Here it is the difference between a run that spends 1009 against a
-/// 1000-token cap and one that does not: the 9-token overshoot is exactly what the warn
+/// tokenizer, so without a record of where it was wrong the bound is an
+/// article of faith. Here it is the difference between a run that spends 1008 against a
+/// 1000-token cap and one that does not: the 8-token overshoot is exactly what the warn
 /// reports.
 #[tokio::test]
 async fn both_clamp_signals_fire_when_the_clamp_bit_and_the_estimate_was_low() {
@@ -17491,12 +17738,12 @@ async fn both_clamp_signals_fire_when_the_clamp_bit_and_the_estimate_was_low() {
     let (graph, ..) = two_node_graph("p1", "p2");
     exec.start(run, &graph).await.expect("drives");
 
-    // One call: it returns 10 + 999 = 1009 tokens, which puts the ledger past the cap,
+    // One call: it returns 10 + 998 = 1008 tokens, which puts the ledger past the cap,
     // so n2 is refused by the `spent >= cap` gate and emits nothing.
     assert_eq!(
         seen.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-        vec![Some(999)],
-        "one clamped call, the allowance being 1000 − 1 for the two-character prompt"
+        vec![Some(998)],
+        "one clamped call, the allowance being 1000 − 2 for the two-token prompt"
     );
 
     let signals = capture.clamp_signals();
@@ -17510,7 +17757,7 @@ async fn both_clamp_signals_fire_when_the_clamp_bit_and_the_estimate_was_low() {
             bit.field("allowance"),
             bit.field("output_tokens")
         ),
-        (Some(999), Some(999), Some(999)),
+        (Some(998), Some(998), Some(998)),
         "it reports what was SENT, the budget term it came from, and what came back. \
          The first two being equal is what says the BUDGET truncated this reply rather \
          than the model's own limit: {bit:?}"
@@ -17522,8 +17769,8 @@ async fn both_clamp_signals_fire_when_the_clamp_bit_and_the_estimate_was_low() {
     // present and this one absent — and the arithmetic says that should be impossible.
     // Both records are emitted back-to-back in the same `if let Some(clamp)` block on the
     // same thread (`dispatch.rs`, the two signals). The captured bit reported
-    // `allowance: 999` against a 1000 cap and zero spend, which forces `est_input == 1`,
-    // and `clamp_observing_gateway(10, …)` hardcodes `input_tokens: 10`. So `10 > 1` held
+    // `allowance: 999` against a 1000 cap and zero spend, which forces `est_input == 2`,
+    // and `clamp_observing_gateway(10, …)` hardcodes `input_tokens: 10`. So `10 > 2` held
     // and the `warn!` ran. The record was emitted; the capture never saw it.
     //
     // **Root cause found, and it is fixed in [`CapturingSubscriber::install`]:** a
@@ -17556,7 +17803,7 @@ async fn both_clamp_signals_fire_when_the_clamp_bit_and_the_estimate_was_low() {
             panic!(
                 "the estimate-wrong signal did NOT fire.\n  clamp-filtered: {signals:?}\n  \
                  ALL captured records: {all:?}\n  (est_input is forced to 1 by the \
-                 allowance of 999, and the fixture's input_tokens is 10, so the `10 > 1` \
+                 allowance of 998, and the fixture's input_tokens is 10, so the `10 > 2` \
                  predicate held and this record should exist. Absent from BOTH lists means \
                  delivery, not arithmetic — see the comment above and the interest-poisoning \
                  guard test)"
@@ -17564,7 +17811,7 @@ async fn both_clamp_signals_fire_when_the_clamp_bit_and_the_estimate_was_low() {
         });
     assert_eq!(
         (low.field("estimated"), low.field("actual")),
-        (Some(1), Some(10)),
+        (Some(2), Some(10)),
         "and the estimate-wrong signal reports both sides, so the residual overshoot \
          the design's §4 bounds is measurable rather than assumed: {low:?}"
     );
@@ -17578,7 +17825,7 @@ async fn both_clamp_signals_fire_when_the_clamp_bit_and_the_estimate_was_low() {
 /// Every other signal test drives a run where `emitted == allowance`, so the two operands
 /// are indistinguishable and the comparison could name either. This one makes the MODEL's
 /// limit the binding term instead of the budget: a cap ten times
-/// [`FIXTURE_MAX_OUTPUT_TOKENS`] leaves an allowance of 10239, the ceiling holds the
+/// [`FIXTURE_MAX_OUTPUT_TOKENS`] leaves an allowance of 10238, the ceiling holds the
 /// emitted value at 1024, and the provider's 1024-token reply can never reach the
 /// allowance at all.
 ///
@@ -17637,7 +17884,7 @@ async fn the_clamp_bit_signal_fires_against_the_value_sent_not_the_allowance() {
         ),
         (
             Some(u64::from(FIXTURE_MAX_OUTPUT_TOKENS)),
-            Some(CAP - 1),
+            Some(CAP - 2),
             Some(u64::from(FIXTURE_MAX_OUTPUT_TOKENS))
         ),
         "and it reports both bounds. `max_tokens < allowance` is the reader's evidence \
@@ -17658,7 +17905,7 @@ async fn the_clamp_bit_signal_fires_against_the_value_sent_not_the_allowance() {
 /// operator to ignore the one that matters. So this drives two runs where each signal
 /// would be wrong, and the second is the sharper of the two.
 ///
-/// **Phase 1, budgeted, neither condition met.** A 5-token reply against a 999-token
+/// **Phase 1, budgeted, neither condition met.** A 5-token reply against a 998-token
 /// allowance was not truncated, and 1 real input token against a 1-token estimate is not
 /// an under-estimate. `>=` and `>` respectively: an estimate that lands exactly right is
 /// not an error to report.
@@ -18564,7 +18811,8 @@ mod scheduler_driver {
     /// A deterministic drive error is not retried: a retry cannot change its answer, so
     /// backing it off would only delay the operator's signal by the whole backoff budget.
     /// (`one_unloadable_journal_does_not_abort_the_claimed_batch` pins the same for the
-    /// journal `format_version` fence; this pins it for a config-fence mismatch.)
+    /// journal `format_version` fence; this pins it for a config-fence mismatch — which is
+    /// terminal but classified `Rejected`, not `Failed`: the run never executed.)
     #[tokio::test]
     async fn a_config_fence_mismatch_is_still_terminal_at_once() {
         let run = RunId(uuid::Uuid::new_v4());
@@ -18588,10 +18836,10 @@ mod scheduler_driver {
 
         assert_eq!(sched.tick().await.unwrap(), 1);
         let st = store.status(run).await.unwrap().unwrap();
-        assert_eq!(st.status, RunStatus::Failed);
+        assert_eq!(st.status, RunStatus::Rejected);
         assert!(
-            st.reason.unwrap().starts_with("stale: config changed"),
-            "the fence is classified exactly as before"
+            st.reason.as_deref().is_some_and(|r| r.contains("config")),
+            "the fence reason still names the config drift, got {st:?}"
         );
     }
 }
@@ -18626,10 +18874,18 @@ mod await_signal {
 
     /// A one-node graph whose sole node is the `AwaitSignal` under test.
     fn await_graph(timeout: Option<Duration>) -> Graph {
+        await_graph_keyed(timeout, None)
+    }
+
+    /// Same, with a business-level signal key declared (AG-8 #136).
+    fn await_graph_keyed(timeout: Option<Duration>, key: Option<&str>) -> Graph {
         Graph {
             nodes: vec![Node {
                 id: gate(),
-                kind: NodeKind::AwaitSignal { timeout },
+                kind: NodeKind::AwaitSignal {
+                    timeout,
+                    key: key.map(str::to_string),
+                },
                 deps: vec![],
             }],
         }
@@ -18731,6 +18987,198 @@ mod await_signal {
         assert!(
             calls.lock().unwrap().is_empty(),
             "an AwaitSignal node spends no tokens"
+        );
+    }
+
+    /// AG-8 #136 — a keyed signal answers a node declaring that key, exactly as a
+    /// node-addressed signal does: early delivery completes on the spot, no
+    /// `SignalAwaited` is journaled, and the payload is the output.
+    #[tokio::test]
+    async fn a_keyed_signal_answers_a_node_declaring_that_key() {
+        let (gw, calls) = recording_gateway().await;
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        seed(
+            &journal,
+            run,
+            vec![JournalEvent::SignalReceivedKey {
+                key: "order-42".into(),
+                payload: serde_json::json!({ "decision": "approved" }),
+            }],
+        )
+        .await;
+
+        let out = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_clock(FakeClock::new(at(1_000_000)))
+            .start(
+                run,
+                &await_graph_keyed(Some(Duration::seconds(HOUR)), Some("order-42")),
+            )
+            .await
+            .expect("start");
+
+        assert!(
+            out.paused.is_none() && out.failed.is_none(),
+            "a keyed answer completes: paused={:?} failed={:?}",
+            out.paused,
+            out.failed
+        );
+        assert_eq!(
+            out.outputs[&gate()]["decision"],
+            "approved",
+            "the keyed payload IS the node's output"
+        );
+        let events = journal.load(run).await.unwrap();
+        assert!(
+            awaited_deadlines(&events).is_empty(),
+            "a keyed node whose answer is already folded never begins waiting"
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "an AwaitSignal node spends no tokens"
+        );
+    }
+
+    /// A keyed signal for a DIFFERENT key is not an answer: the node pauses on its
+    /// deadline, exactly as with no signal at all.
+    #[tokio::test]
+    async fn a_keyed_signal_for_another_key_does_not_answer() {
+        let (gw, _c) = recording_gateway().await;
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        seed(
+            &journal,
+            run,
+            vec![JournalEvent::SignalReceivedKey {
+                key: "order-99".into(),
+                payload: serde_json::json!({ "decision": "approved" }),
+            }],
+        )
+        .await;
+
+        let out = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_clock(FakeClock::new(at(1_000_000)))
+            .start(
+                run,
+                &await_graph_keyed(Some(Duration::seconds(HOUR)), Some("order-42")),
+            )
+            .await
+            .expect("start");
+
+        assert!(
+            out.paused.is_some() && out.failed.is_none(),
+            "a keyed signal for another key leaves the node paused: paused={:?} failed={:?}",
+            out.paused,
+            out.failed
+        );
+    }
+
+    /// Last keyed delivery wins while the node is still paused — the fold rule the
+    /// node-addressed path already pins, carried over to keys.
+    #[tokio::test]
+    async fn a_later_keyed_signal_corrects_an_earlier_one() {
+        let (gw, _c) = recording_gateway().await;
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        seed(
+            &journal,
+            run,
+            vec![
+                JournalEvent::SignalReceivedKey {
+                    key: "order-42".into(),
+                    payload: serde_json::json!({ "decision": "draft" }),
+                },
+                JournalEvent::SignalReceivedKey {
+                    key: "order-42".into(),
+                    payload: serde_json::json!({ "decision": "corrected" }),
+                },
+            ],
+        )
+        .await;
+
+        let out = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_clock(FakeClock::new(at(1_000_000)))
+            .start(
+                run,
+                &await_graph_keyed(Some(Duration::seconds(HOUR)), Some("order-42")),
+            )
+            .await
+            .expect("start");
+
+        assert_eq!(
+            out.outputs[&gate()]["decision"],
+            "corrected",
+            "the correction supersedes the first keyed delivery"
+        );
+    }
+
+    /// A node-addressed signal is MORE specific than a keyed one and wins over it
+    /// when both are folded.
+    #[tokio::test]
+    async fn a_node_addressed_signal_wins_over_a_keyed_one() {
+        let (gw, _c) = recording_gateway().await;
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        seed(
+            &journal,
+            run,
+            vec![
+                JournalEvent::SignalReceivedKey {
+                    key: "order-42".into(),
+                    payload: serde_json::json!({ "decision": "keyed" }),
+                },
+                JournalEvent::SignalReceived {
+                    node: gate(),
+                    payload: serde_json::json!({ "decision": "direct" }),
+                },
+            ],
+        )
+        .await;
+
+        let out = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_clock(FakeClock::new(at(1_000_000)))
+            .start(
+                run,
+                &await_graph_keyed(Some(Duration::seconds(HOUR)), Some("order-42")),
+            )
+            .await
+            .expect("start");
+
+        assert_eq!(
+            out.outputs[&gate()]["decision"],
+            "direct",
+            "the node-addressed signal is the more specific answer"
+        );
+    }
+
+    /// A node that declares no key is node-addressed only: a keyed signal leaves it
+    /// paused, exactly as before keys existed.
+    #[tokio::test]
+    async fn a_keyed_signal_does_not_answer_a_node_addressed_node() {
+        let (gw, _c) = recording_gateway().await;
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        seed(
+            &journal,
+            run,
+            vec![JournalEvent::SignalReceivedKey {
+                key: "order-42".into(),
+                payload: serde_json::json!({ "decision": "approved" }),
+            }],
+        )
+        .await;
+
+        let out = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_clock(FakeClock::new(at(1_000_000)))
+            .start(run, &await_graph(Some(Duration::seconds(HOUR))))
+            .await
+            .expect("start");
+
+        assert!(
+            out.paused.is_some() && out.failed.is_none(),
+            "a node-addressed node ignores keyed signals: paused={:?} failed={:?}",
+            out.paused,
+            out.failed
         );
     }
 
@@ -18852,7 +19300,10 @@ mod await_signal {
             nodes: vec![
                 Node {
                     id: gate(),
-                    kind: NodeKind::AwaitSignal { timeout: None },
+                    kind: NodeKind::AwaitSignal {
+                        timeout: None,
+                        key: None,
+                    },
                     deps: vec![],
                 },
                 Node {
@@ -18915,12 +19366,16 @@ mod await_signal {
             id: NodeId("timed".into()),
             kind: NodeKind::AwaitSignal {
                 timeout: Some(timeout),
+                key: None,
             },
             deps: vec![],
         };
         let indef = Node {
             id: NodeId("indef".into()),
-            kind: NodeKind::AwaitSignal { timeout: None },
+            kind: NodeKind::AwaitSignal {
+                timeout: None,
+                key: None,
+            },
             deps: vec![],
         };
         Graph {
@@ -19243,6 +19698,7 @@ mod await_signal {
                     id: gate(),
                     kind: NodeKind::AwaitSignal {
                         timeout: Some(Duration::seconds(HOUR)),
+                        key: None,
                     },
                     deps: vec![],
                 },
@@ -19311,7 +19767,10 @@ mod await_signal {
                 },
                 Node {
                     id: colliding.clone(),
-                    kind: NodeKind::AwaitSignal { timeout: None },
+                    kind: NodeKind::AwaitSignal {
+                        timeout: None,
+                        key: None,
+                    },
                     deps: vec![],
                 },
             ],
@@ -19586,11 +20045,12 @@ mod await_signal {
             id: gate(),
             kind: NodeKind::AwaitSignal {
                 timeout: Some(Duration::MAX),
+                key: None,
             },
             deps: vec![],
         };
         let exec_result = exec
-            .run_await_signal(run, &node, Some(Duration::MAX), &Fold::default())
+            .run_await_signal(run, &node, Some(Duration::MAX), None, &Fold::default())
             .await
             .expect("an unaddable timeout is a node failure, not an executor error");
 
@@ -19814,7 +20274,10 @@ mod waiting_node_helpers {
     fn gate_node() -> Node {
         Node {
             id: gate(),
-            kind: NodeKind::AwaitSignal { timeout: None },
+            kind: NodeKind::AwaitSignal {
+                timeout: None,
+                key: None,
+            },
             deps: vec![],
         }
     }
@@ -20021,6 +20484,7 @@ mod waiting_node_helpers {
             id: gate(),
             kind: NodeKind::AwaitSignal {
                 timeout: Some(Duration::milliseconds(1)),
+                key: None,
             },
             deps: vec![],
         };
@@ -20029,6 +20493,7 @@ mod waiting_node_helpers {
                 run,
                 &node,
                 Some(Duration::milliseconds(1)),
+                None,
                 &Fold::default(),
             )
             .await
@@ -21070,6 +21535,7 @@ mod human_agent {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: "reviewer".into(),
             area: "review".into(),
             kind: "human".into(),
@@ -21728,6 +22194,7 @@ mod human_agent {
             &reviewer(Some(Duration::hours(1)), skills),
             &[],
             "THE-ACME-MSA-2026",
+            None,
         )
         .expect("the model path assembles");
 
@@ -21896,6 +22363,8 @@ mod human_agent {
                             input: serde_json::json!("the Acme MSA"),
                             gate: GateSpec::Pure(LoopGate::TextContains("NEVER".into())),
                             max_iters: 2,
+                            budget_micro_usd: None,
+                            synthesis_reserve_micro_usd: None,
                         },
                         deps: vec![],
                     }],
@@ -21915,6 +22384,8 @@ mod human_agent {
                                 stop_when: LoopGate::TextContains("NEVER".into()),
                             },
                             max_iters: 1,
+                            budget_micro_usd: None,
+                            synthesis_reserve_micro_usd: None,
                         },
                         deps: vec![],
                     }],
@@ -21994,6 +22465,8 @@ mod human_agent {
                             input: serde_json::json!("the Acme MSA"),
                             gate: GateSpec::Pure(LoopGate::TextContains("NEVER".into())),
                             max_iters: 3,
+                            budget_micro_usd: None,
+                            synthesis_reserve_micro_usd: None,
                         },
                         deps: vec![],
                     }],
@@ -23172,6 +23645,8 @@ mod human_loop_gate {
                     menu,
                 },
                 max_iters,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }
@@ -23221,7 +23696,10 @@ mod human_loop_gate {
                 human_gated_loop_node(max_iters, menu()),
                 Node {
                     id: NodeId("after".into()),
-                    kind: NodeKind::AwaitSignal { timeout: None },
+                    kind: NodeKind::AwaitSignal {
+                        timeout: None,
+                        key: None,
+                    },
                     deps: vec![Dep::hard(lp())],
                 },
             ],
@@ -24315,6 +24793,8 @@ mod human_loop_gate {
                         menu: menu(),
                     },
                     max_iters: 3,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![],
             }],
@@ -24689,6 +25169,7 @@ mod human_loop_gate {
         // the field under test — so a failure here can only be about the backing.
         let model_backed = Arc::new(Registry::default().with_agent(AgentDefinition {
             backed_by: AgentBacking::Model,
+            min_output_tokens: None,
             ..reviewer(Some(Duration::hours(1)), vec![])
         }));
         let (ex, _clock, calls) = exec_at(&journal, model_backed, at(1_000)).await;
@@ -24784,6 +25265,7 @@ mod human_loop_gate {
             &journal,
             Arc::new(Registry::default().with_agent(AgentDefinition {
                 backed_by: AgentBacking::Model,
+                min_output_tokens: None,
                 ..reviewer(Some(Duration::hours(1)), vec![])
             })),
             at(1_000),
@@ -24861,6 +25343,7 @@ mod human_loop_gate {
                 "the role was edited to `backed_by: model`",
                 Arc::new(Registry::default().with_agent(AgentDefinition {
                     backed_by: AgentBacking::Model,
+                    min_output_tokens: None,
                     ..reviewer(Some(Duration::hours(1)), vec![])
                 })),
             ),
@@ -26396,6 +26879,7 @@ mod human_loop_gate {
 fn over_window_agent_registry() -> Arc<Registry> {
     Arc::new(Registry::default().with_agent(AgentDefinition {
         system_prompt: "x".repeat(100_000),
+        min_output_tokens: None,
         ..agent_def("c")
     }))
 }
@@ -26702,11 +27186,14 @@ async fn a_budgeted_over_window_run_pauses_recoverably_rather_than_dying() {
 /// byte-identical refusals.
 #[tokio::test]
 async fn a_prompt_that_fits_but_leaves_no_room_for_output_names_the_serving_window() {
-    // 12 000 chars ⇒ est 4000 against the fixture's 4096 window: it FITS (so the serving
-    // set is non-empty and the gate would admit it), leaving 96 for output — under the
-    // 256-token floor. One assertion of the arithmetic so a fixture change moves it.
-    let prompt = "x".repeat(12_000);
-    let est = prompt.len().div_ceil(3) as u64;
+    // 32 000 repeated x's ⇒ est ~4000 against the fixture's 4096 window: it FITS
+    // (so the serving set is non-empty and the gate would admit it), leaving under
+    // 256 for output — under the 256-token floor. One assertion of the arithmetic
+    // so a fixture change moves it.
+    let prompt = "x".repeat(32_000);
+    let est = u64::from(gateway::estimate_input_tokens_pessimistic(
+        &support::build_request("c", &serde_json::json!({ "prompt": prompt.clone() })).payload,
+    ));
     assert!(
         est <= 4096 && 4096 - est < orchestrator_core::MIN_OUTPUT_TOKENS,
         "the prompt must FIT the window and still leave under the floor: est {est} \
@@ -26819,11 +27306,13 @@ async fn a_prompt_that_fits_but_leaves_no_room_for_output_names_the_serving_wind
 /// not the message recommends the thing it just proved useless.
 #[tokio::test]
 async fn adding_a_larger_model_to_the_chain_cannot_clear_a_serving_window_refusal() {
-    // The same 12 000 chars as the arm's own test ⇒ est 4000, which FITS 4096 (so the
+    // The same 32 000 chars as the arm's own test ⇒ est ~4000, which FITS 4096 (so the
     // serving set is `{4096}` on the homogeneous chain) and fits 200 000 as well (so on
     // the two-window chain the set is `{4096, 200 000}` and the minimum is unmoved).
-    let prompt = "x".repeat(12_000);
-    let est = prompt.len().div_ceil(3) as u64;
+    let prompt = "x".repeat(32_000);
+    let est = u64::from(gateway::estimate_input_tokens_pessimistic(
+        &support::build_request("c", &serde_json::json!({ "prompt": prompt.clone() })).payload,
+    ));
     assert!(
         est <= u64::from(TWO_WINDOW_SMALL) && est <= u64::from(TWO_WINDOW_BIG),
         "the prompt must fit BOTH windows or the larger model is not ADDED to the serving \
@@ -26929,7 +27418,7 @@ async fn adding_a_larger_model_to_the_chain_cannot_clear_a_serving_window_refusa
 /// refusal — the binding window, the allowance, the remedies — moves with the cap.
 #[tokio::test]
 async fn a_serving_window_refusal_is_unmoved_by_the_cap() {
-    let prompt = "x".repeat(12_000);
+    let prompt = "x".repeat(32_000);
     // Two caps that cannot both be near a boundary: one an ordinary operator figure, one
     // so large that `remaining` is effectively unbounded.
     let caps = [1_000_000_u64, u64::MAX / 2];
@@ -27046,12 +27535,14 @@ async fn a_serving_window_refusal_is_unmoved_by_the_cap() {
 #[tokio::test]
 async fn a_tie_between_the_output_limit_and_the_window_term_names_the_window() {
     // `est` chosen so `window_term == FIXTURE_CONTEXT_WINDOW − est == 200`, the same
-    // figure as the model's own output limit. `est` is `ceil(bytes/3)`, so the prompt is
-    // exactly `3 × est` ASCII bytes and the estimate is exact rather than rounded.
+    // figure as the model's own output limit. A repeated byte merges exactly 8
+    // per token, so the prompt is exactly `8 × est` x's and the estimate is exact.
     let est = FIXTURE_CONTEXT_WINDOW - SUB_FLOOR_MAX_OUTPUT_TOKENS;
-    let prompt = "x".repeat(est as usize * 3);
+    let prompt = "x".repeat(est as usize * 8);
     assert_eq!(
-        u32::try_from(prompt.len().div_ceil(3)).expect("fits"),
+        gateway::estimate_input_tokens_pessimistic(
+            &support::build_request("c", &serde_json::json!({ "prompt": prompt.clone() })).payload,
+        ),
         est,
         "the prompt must estimate at exactly `est` or the two terms do not tie"
     );
@@ -27277,15 +27768,15 @@ fn effect_id_of_turn0() -> EffectId {
 /// A dependency output big enough that the dependent agent's UNBUDGETED prompt busts the
 /// chain's LARGEST window, which is the only shape SP-7b's budget can act on.
 ///
-/// Stated as arithmetic rather than a round literal because both sides matter and they pull
-/// in opposite directions. It must be over `3 × TWO_WINDOW_BIG` bytes (the estimator is
-/// `ceil(bytes / 3)`, so that is the window in bytes) or the prompt fits and SP-7a's
-/// fall-through serves it with no budget at all — the test would then pass without any of
-/// this slice. And the FLOOR must still be reachable: `0.25 × requested` has to fit in the
-/// budget left after the agent's own 100 000 authored bytes, which caps it near 2 MiB. The
-/// margin over the window is deliberately wide so a change to the estimator's divisor does
-/// not silently move the fixture to the wrong side of either bound.
-const OVERSIZED_DEP_BYTES: usize = 700_000;
+/// Stated as a runaway size rather than a round literal because both sides matter and
+/// they pull in opposite directions. With the real cl100k count (AG-8 #153: a repeated
+/// byte merges 8 per token) 1.7M x's ≈ 212k tokens — over the 200k window, so a
+/// cut is needed to dispatch at all, which is the only shape in which this slice
+/// does anything. And the FLOOR must still be reachable: `0.25 × requested` has to
+/// fit in the budget left after the agent's own 100 000 authored bytes, which caps
+/// it near 2 MiB. The margin over the window is deliberately wide so a change to the
+/// tokenizer does not silently move the fixture to the wrong side of either bound.
+const OVERSIZED_DEP_BYTES: usize = 1_700_000;
 
 /// `A (model_call) → B (agent, hard-dep A)` — the shape of
 /// `oversized_dependency_context_halts_over_budget_never_truncates`, which is the test SP-7b
@@ -27333,7 +27824,24 @@ async fn an_over_window_agent_turn_is_budgeted_and_dispatched() {
 
     // The premise, in the estimator's own unit. `over_window_agent_registry`'s agent carries
     // 100 000 authored bytes and the dependency adds `OVERSIZED_DEP_BYTES` more.
-    let unbudgeted_est = (100_000 + OVERSIZED_DEP_BYTES).div_ceil(3) as u32;
+    // Measured on a payload shaped like the unbudgeted turn (system + the dep as the
+    // user content), not approximated in bytes.
+    let unbudgeted_est =
+        gateway::estimate_input_tokens_pessimistic(&kernel::types::request::Payload::Chat {
+            messages: vec![kernel::types::request::Message::text(
+                kernel::types::request::MessageRole::User,
+                "x".repeat(OVERSIZED_DEP_BYTES),
+            )],
+            system: Some("x".repeat(100_000)),
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+        });
     assert!(
         unbudgeted_est > TWO_WINDOW_BIG,
         "the fixture must be over the LARGEST window or a cut is not needed to dispatch \
@@ -27425,8 +27933,10 @@ async fn an_over_window_agent_turn_is_budgeted_and_dispatched() {
          bytes exist, and what keeps sibling nodes and loop iterations apart"
     );
     // `3 × (window − output reserve − transcript)`. Turn 0's transcript is the node input
-    // alone: `"refine"`, 6 bytes ⇒ 2 tokens at the estimator's `ceil(bytes/3)`.
-    let transcript_tokens = "refine".len().div_ceil(3) as u64;
+    // alone: `"refine"`, 2 cl100k tokens.
+    let transcript_tokens = u64::from(gateway::estimate_input_tokens_pessimistic(
+        &support::build_request("c", &serde_json::json!({ "prompt": "refine" })).payload,
+    ));
     let reserve = orchestrator_core::MIN_OUTPUT_TOKENS;
     assert_eq!(
         *budget_bytes,
@@ -27485,9 +27995,35 @@ async fn an_over_window_agent_turn_is_budgeted_and_dispatched() {
 /// The fixed 100 000 there is enough for "make the prompt over-window"; the test below needs
 /// the SECTION budget itself at a particular size, and the section budget is
 /// `available - authored`.
-fn sized_authored_agent_registry(authored_bytes: usize) -> Arc<Registry> {
+fn sized_authored_agent_registry(authored_bytes: usize, dense_chars: usize) -> Arc<Registry> {
+    // Density-mixture padding: `日` is 3 bytes / 1 token and `語` is 3 bytes /
+    // 2 tokens (probe-verified for the pinned cl100k). `x`-runs (8 bytes/token)
+    // and pure `日` leave the unbudgeted prompt UNDER the window despite full
+    // byte budget — so no budget row would ever be written — while pure `語`
+    // busts even the cut (its authored half alone exceeds the window). The
+    // mix lands the authored half's TOKENS just under the window (the caller
+    // solves `dense_chars` off the measured section) so the SECTION busts it.
+    // The ASCII tail rounds the byte count exactly (`authored_bytes` may not
+    // divide by 3).
+    let total_chars = authored_bytes / 3;
+    assert!(
+        dense_chars <= total_chars,
+        "dense chars cannot exceed the char count: {dense_chars} > {total_chars}"
+    );
+    let authored = format!(
+        "{}{}{}",
+        "日".repeat(total_chars - dense_chars),
+        "語".repeat(dense_chars),
+        "x".repeat(authored_bytes - 3 * total_chars),
+    );
+    assert_eq!(
+        authored.len(),
+        authored_bytes,
+        "the authored bytes must be exact — the section budget is their complement"
+    );
     Arc::new(Registry::default().with_agent(AgentDefinition {
-        system_prompt: "x".repeat(authored_bytes),
+        system_prompt: authored,
+        min_output_tokens: None,
         ..agent_def("c")
     }))
 }
@@ -27554,7 +28090,9 @@ async fn a_dropped_dependency_is_counted_in_the_journaled_budget_row() {
     let long_id = "L".repeat(LONG_ID_BYTES);
     // The budget the executor will compute, in the same arithmetic the AC3 test pins:
     // `3 × (window − output reserve − transcript)`, the transcript being the node input alone.
-    let transcript_tokens = "refine".len().div_ceil(3) as u64;
+    let transcript_tokens = u64::from(gateway::estimate_input_tokens_pessimistic(
+        &support::build_request("c", &serde_json::json!({ "prompt": "refine" })).payload,
+    ));
     let available =
         3 * (TWO_WINDOW_BIG as u64 - orchestrator_core::MIN_OUTPUT_TOKENS - transcript_tokens);
     let authored = available as usize - SECTION_BUDGET;
@@ -27563,13 +28101,44 @@ async fn a_dropped_dependency_is_counted_in_the_journaled_budget_row() {
     // fixture to stop testing what it claims, and three of them fail SILENTLY — as a turn that
     // simply fits, or a pause, or a section that truncates instead of dropping.
     let heading = |k: &str| format!("\n\n### {k}\n").len();
-    let section_full = 12 + heading("P") + BODY + heading(&long_id) + BODY;
+    // Authored tokens = authored/3 (the `日`) + dense (each `語` adds one more).
+    // Target: 300 under the window — the full section (~370) tips the
+    // unbudgeted prompt over it, the cut section (~180) keeps the budgeted one
+    // under. Measured below, so the margins are verified, not assumed.
+    let authored_target = u64::from(TWO_WINDOW_BIG) - 300;
+    let dense_chars = (authored_target - (authored / 3) as u64) as usize;
+    let unbudgeted_est =
+        gateway::estimate_input_tokens_pessimistic(&kernel::types::request::Payload::Chat {
+            messages: vec![kernel::types::request::Message::text(
+                kernel::types::request::MessageRole::User,
+                "refine",
+            )],
+            system: Some({
+                let total_chars = authored / 3;
+                format!(
+                    "{}{}{}\n\n## Context\n\n### P\n{}\n\n### {}\n{}",
+                    "日".repeat(total_chars - dense_chars),
+                    "語".repeat(dense_chars),
+                    "x".repeat(authored - 3 * total_chars),
+                    "y".repeat(BODY - ENVELOPE),
+                    long_id,
+                    "y".repeat(BODY - ENVELOPE),
+                )
+            }),
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+        });
     assert!(
-        authored + section_full > 3 * TWO_WINDOW_BIG as usize,
-        "the UNBUDGETED prompt must exceed the largest window, or the turn simply fits and no \
-         budget row is ever written: {} against {}",
-        authored + section_full,
-        3 * TWO_WINDOW_BIG as usize
+        unbudgeted_est > TWO_WINDOW_BIG,
+        "the UNBUDGETED prompt must exceed the largest window (authored tuned to \
+         just under it, the section tipping it over), or the turn simply fits and \
+         no budget row is ever written: {unbudgeted_est} against {TWO_WINDOW_BIG}"
     );
     assert!(
         heading(&long_id) > SHARE,
@@ -27603,7 +28172,7 @@ async fn a_dropped_dependency_is_counted_in_the_journaled_budget_row() {
     let journal = InMemoryJournal::new();
     let run = RunId(uuid::Uuid::new_v4());
     let out = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
-        .with_registry(sized_authored_agent_registry(authored))
+        .with_registry(sized_authored_agent_registry(authored, dense_chars))
         .with_tools(Arc::new(ToolRegistry::default()))
         .with_content_store(content)
         .with_context_store(ctx)
@@ -27803,11 +28372,11 @@ async fn an_unbudgeted_turn_replays_after_the_window_shrinks_under_it() {
 /// turn is served UN-budgeted — the premise of
 /// `an_unbudgeted_turn_replays_after_the_window_shrinks_under_it`.
 ///
-/// Both bounds matter. Over `3 × TWO_WINDOW_SMALL` bytes (the estimator is `ceil(bytes/3)`)
-/// or the prompt fits 4096 in drive 2 as well and drive 2 never budgets — the test would
-/// then pass without the fence. Under `3 × TWO_WINDOW_BIG` or drive 1 budgets, which is
-/// AC4's scenario rather than this one.
-const IN_WINDOW_DEP_BYTES: usize = 30_000;
+/// Both bounds matter. Over `8 × TWO_WINDOW_SMALL` bytes (a repeated byte merges
+/// exactly 8 per token) or the prompt fits 4096 in drive 2 as well and drive 2
+/// never budgets — the test would then pass without the fence. Under that times
+/// `TWO_WINDOW_BIG` or drive 1 budgets, which is AC4's scenario rather than this one.
+const IN_WINDOW_DEP_BYTES: usize = 40_000;
 
 /// **Review Important — the floor pause must not fire when the UNCUTTABLE half is what does
 /// not fit.**
@@ -28255,11 +28824,15 @@ async fn a_budgeted_agent_that_calls_a_tool_busts_the_window_on_the_next_turn() 
     let ctx = Arc::new(InMemoryContextStore::new(content.clone()));
     let journal = InMemoryJournal::new();
     let run = RunId(uuid::Uuid::new_v4());
-    // 2 000 bytes of arguments ⇒ ~667 tokens of transcript growth against 256 tokens of
-    // headroom. Comfortably over, so the case is the RULE rather than a rounding boundary.
+    // Transcript growth is sized against the turn-0 headroom the byte budget
+    // actually leaves: with x-content the cut dispatches at ~75k of a 200k
+    // window, so ~1.2M z's (~150k tokens) are needed to bust it. (The old
+    // 2 000-byte args targeted the /3-calibrated 256-token headroom, which no
+    // longer exists — under the real tokenizer the headroom is content-
+    // dependent.)
     let padded_args = format!(
         "{{\"op\":\"add\",\"a\":2,\"b\":3,\"note\":\"{}\"}}",
-        "z".repeat(2_000)
+        "z".repeat(1_200_000)
     );
     let (gw, calls, ests, _systems) = two_window_scripted_window_watching_gateway(vec![
         final_response(&"x".repeat(OVERSIZED_DEP_BYTES)),
@@ -28287,14 +28860,13 @@ async fn a_budgeted_agent_that_calls_a_tool_busts_the_window_on_the_next_turn() 
         2,
         "A's call and B's turn 0 reached the provider, and turn 1 did NOT: {seen:?}"
     );
-    assert_eq!(
-        seen[1],
-        TWO_WINDOW_BIG - orchestrator_core::MIN_OUTPUT_TOKENS as u32,
-        "and turn 0 was dispatched at exactly `window − MIN_OUTPUT_TOKENS`, which is the \
-         measurement this whole test exists to record: the reserve is ALL the room the \
-         transcript has left. The equality is this FIXTURE's — one dependency, so the \
-         renderer's even split leaves nothing unspent; in general the budget is an upper \
-         bound and an unevenly-split node dispatches under it"
+    assert!(
+        seen[1] <= TWO_WINDOW_BIG - orchestrator_core::MIN_OUTPUT_TOKENS as u32,
+        "and turn 0 was dispatched at AT MOST `window − MIN_OUTPUT_TOKENS`: the byte \
+         budget measures the cut, the tokenizer prices it, and for x-content the \
+         token count lands under the byte allowance — the reserve is ALL the room \
+         the transcript has left, and actual headroom is whatever the tokens did not \
+         spend"
     );
     assert_eq!(
         calls.lock().unwrap_or_else(|e| e.into_inner()).len(),
@@ -28790,13 +29362,14 @@ async fn the_planner_floor_refusal_reports_no_retained_figure_it_never_measured(
 ///
 /// The fixture is sized from the inequality rather than guessed: with `R` requested bytes and
 /// `B` available, the planner approves when `B >= 0.25R` and the render misses when
-/// `B/2 < 0.25R` — so any `B` in `[0.25R, 0.5R)` separates them. `R ≈ 1.5 MB` against the
-/// 200 000-token window's `B ≈ 599 000` sits inside that band.
+/// `B/2 < 0.25R` — so any `B` in `[0.25R, 0.5R)` separates them. `R ≈ 2 MB` against the
+/// 200 000-token window's `B ≈ 599 000` sits inside that band. (2M x's ≈ 250k cl100k
+/// tokens: over the window, so the cut is needed at all.)
 #[tokio::test]
 async fn a_budget_the_renderer_under_spends_is_refused_on_the_measured_cut() {
     use orchestrator_store::{InMemoryContentStore, InMemoryContextStore};
 
-    const BIG_DEP: usize = 1_500_000;
+    const BIG_DEP: usize = 2_000_000;
     const TINY_DEP: usize = 10;
 
     let content = Arc::new(InMemoryContentStore::new());
@@ -28877,6 +29450,916 @@ async fn a_budget_the_renderer_under_spends_is_refused_on_the_measured_cut() {
     );
 }
 
+/// AG-8 #143 — coordinator budget backstop with synthesis reserve and finalize:
+/// when the loop's money spend crosses (budget − reserve), iteration stops
+/// best-effort (`converged: false`) and exactly one finalize turn runs at
+/// `{loop}/finalize` from the accumulated output, so the reserve always has calls.
+/// Under the threshold the gate decides and no finalize runs.
+mod loop_budget {
+    use super::human_gate::at;
+    use super::*;
+    use crate::test_support::{FakeClock, clamp_observing_gateway, price_single_chain};
+    use orchestrator_core::MoneyBudget;
+
+    const IN_PER_1K: f64 = 0.1;
+    const OUT_PER_1K: f64 = 0.2;
+    // One clamp-gateway call costs 10×0.1/1000 + 100×0.2/1000 USD = 21_000 micro.
+
+    fn lp() -> NodeId {
+        NodeId("lp".into())
+    }
+
+    fn budget_graph(max_iters: usize, budget: u64, reserve: u64) -> Graph {
+        Graph {
+            nodes: vec![Node {
+                id: lp(),
+                kind: NodeKind::Loop {
+                    body: LoopBody::ModelCall { chain: "c".into() },
+                    input: serde_json::json!({ "prompt": "refine" }),
+                    gate: GateSpec::Pure(LoopGate::FieldTrue("halt".into())),
+                    max_iters,
+                    budget_micro_usd: Some(budget),
+                    synthesis_reserve_micro_usd: Some(reserve),
+                },
+                deps: vec![],
+            }],
+        }
+    }
+
+    /// An executor over a priced clamp gateway, on a journal opened under a
+    /// RUN-level money cap parameter — kept far above the loop budget so the run cap
+    /// never binds while the LOOP budget does (the run cap's own output-floor check
+    /// is much tighter than raw spend headroom).
+    async fn priced_executor(
+        journal: &InMemoryJournal,
+        run: RunId,
+        cap_micro_usd: u64,
+    ) -> (Executor, crate::test_support::MaxTokensLog) {
+        let (gateway, seen) = clamp_observing_gateway(10, 100).await;
+        price_single_chain(&gateway, IN_PER_1K, OUT_PER_1K).await;
+        journal
+            .append(
+                run,
+                JournalEvent::RunStarted {
+                    version: "v1".into(),
+                    budget: None,
+                    money_budget: Some(MoneyBudget {
+                        total_micro_usd: cap_micro_usd,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let clock = FakeClock::new(at(1_000));
+        let ex =
+            Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1").with_clock(clock);
+        (ex, seen)
+    }
+
+    /// Budget 100k, reserve 40k → backstop trips at 60k spend: iteration 0 (0<60k),
+    /// 1 (21k), 2 (42k) run; the top of iteration 3 sees 63k ≥ 60k and stops;
+    /// exactly one finalize turn runs from the accumulated output.
+    #[tokio::test]
+    async fn the_backstop_converges_best_effort_and_finalizes_once() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let (ex, seen) = priced_executor(&journal, run, 100_000_000).await;
+
+        let out = ex
+            .start(run, &budget_graph(10, 100_000, 40_000))
+            .await
+            .expect("drives");
+        assert!(
+            out.failed.is_none() && out.paused.is_none(),
+            "best-effort converge, never a pause or fail: {out:?}"
+        );
+        let o = &out.outputs[&lp()];
+        assert_eq!(o["converged"], serde_json::json!(false));
+        assert_eq!(o["iterations"], serde_json::json!(3));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            4,
+            "three body calls and exactly one finalize call: {}",
+            seen.lock().unwrap().len()
+        );
+        let events = journal.load(run).await.unwrap();
+        assert!(
+            events.iter().any(|(_, e)| matches!(
+                e,
+                JournalEvent::EffectRecorded { node, .. } if node == &NodeId("lp/finalize".into())
+            )),
+            "the finalize turn ran at lp/finalize: {events:?}"
+        );
+    }
+
+    /// Under the threshold the gate decides and no finalize runs: budget 1M,
+    /// reserve 40k, max_iters 2 — the loop runs out of iterations, not budget.
+    #[tokio::test]
+    async fn under_the_threshold_the_gate_decides_and_nothing_finalizes() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let (ex, seen) = priced_executor(&journal, run, 1_000_000).await;
+
+        let out = ex
+            .start(run, &budget_graph(2, 1_000_000, 40_000))
+            .await
+            .expect("drives");
+        let o = &out.outputs[&lp()];
+        assert_eq!(o["iterations"], serde_json::json!(2));
+        assert_eq!(seen.lock().unwrap().len(), 2, "two body calls, no finalize");
+        let events = journal.load(run).await.unwrap();
+        assert!(
+            !events.iter().any(|(_, e)| matches!(
+                e,
+                JournalEvent::EffectRecorded { node, .. } if node == &NodeId("lp/finalize".into())
+            )),
+            "no finalize row: {events:?}"
+        );
+    }
+}
+
+/// AG-8 #144 — coordinator replan on failed iteration: an `Expand` body's failed
+/// iteration does not fail the loop; the planner replans with the failure in the
+/// next iteration's input, bounded by the loop's own iterations. Non-Expand
+/// bodies keep today's fail-the-loop rule.
+mod loop_replan {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn lp() -> NodeId {
+        NodeId("lp".into())
+    }
+
+    /// An executed node that deterministically fails: an unknown chain the
+    /// recorder cannot serve.
+    fn failing_node() -> Node {
+        Node {
+            id: NodeId("boom".into()),
+            kind: NodeKind::ModelCall {
+                chain: "no-such-chain".into(),
+                payload: serde_json::json!({}),
+            },
+            deps: vec![],
+        }
+    }
+
+    fn working_node() -> Node {
+        Node {
+            id: NodeId("ok".into()),
+            kind: NodeKind::ModelCall {
+                chain: "c".into(),
+                payload: serde_json::json!({ "prompt": "fine" }),
+            },
+            deps: vec![],
+        }
+    }
+
+    fn replan_graph(max_iters: usize) -> Graph {
+        Graph {
+            nodes: vec![Node {
+                id: lp(),
+                kind: NodeKind::Loop {
+                    body: LoopBody::Expand {
+                        planner: orchestrator_core::PlannerRef::Injected,
+                    },
+                    input: serde_json::json!({ "goal": "g" }),
+                    gate: GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
+                    max_iters,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
+                },
+                deps: vec![],
+            }],
+        }
+    }
+
+    /// A planner that records inputs and FAILS its first emission's execution,
+    /// then emits a working graph from the second.
+    struct FlipPlanner {
+        seen: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl orchestrator_core::Planner for FlipPlanner {
+        async fn plan(&self, input: &serde_json::Value) -> Result<Graph, OrchestratorError> {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(input.clone());
+            let first = seen.len() == 1;
+            Ok(Graph {
+                nodes: vec![if first {
+                    failing_node()
+                } else {
+                    working_node()
+                }],
+            })
+        }
+    }
+
+    /// A planner that fails every emission's execution.
+    struct AlwaysFailPlanner {
+        seen: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl orchestrator_core::Planner for AlwaysFailPlanner {
+        async fn plan(&self, input: &serde_json::Value) -> Result<Graph, OrchestratorError> {
+            self.seen.lock().unwrap().push(input.clone());
+            Ok(Graph {
+                nodes: vec![failing_node()],
+            })
+        }
+    }
+
+    /// The core behavior: iteration 0's executed graph fails; the loop does not
+    /// fail, it replans (bounded by its own iterations) and converges the rerun.
+    #[tokio::test]
+    async fn a_failed_iteration_replans_and_the_loop_continues() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let planner: Arc<dyn orchestrator_core::Planner> =
+            Arc::new(FlipPlanner { seen: seen.clone() });
+        let (gateway, _c) = recording_gateway().await;
+        let exec = Executor::new(Arc::new(gateway), Arc::new(InMemoryJournal::new()), "v1")
+            .with_planner(planner);
+        let out = exec
+            .run(RunId(uuid::Uuid::new_v4()), &replan_graph(3))
+            .await
+            .expect("run");
+        assert!(
+            out.failed.is_none(),
+            "a failure never fails the loop: {out:?}"
+        );
+        let o = &out.outputs[&lp()];
+        assert_eq!(o["converged"], serde_json::json!(false));
+        assert_eq!(
+            o["iterations"],
+            serde_json::json!(3),
+            "the failed slot is consumed like any iteration (the locked bound)"
+        );
+    }
+
+    /// The failure reaches iteration 1's planner as context: the next planner input
+    /// carries `last_failure` with the failed iteration's message.
+    #[tokio::test]
+    async fn the_failure_context_reaches_the_next_planner_input() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let planner: Arc<dyn orchestrator_core::Planner> =
+            Arc::new(FlipPlanner { seen: seen.clone() });
+        let (gateway, _c) = recording_gateway().await;
+        let exec = Executor::new(Arc::new(gateway), Arc::new(InMemoryJournal::new()), "v1")
+            .with_planner(planner);
+        exec.run(RunId(uuid::Uuid::new_v4()), &replan_graph(2))
+            .await
+            .expect("run");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "two planner calls: {seen:?}");
+        let failure = seen[1]["last_failure"]
+            .as_str()
+            .unwrap_or_else(|| panic!("iteration 1 carries the failure: {seen:?}"));
+        assert!(
+            !failure.is_empty(),
+            "the failure text is non-empty: {seen:?}"
+        );
+    }
+
+    /// Every iteration failing: the bound is exhausted, no iteration ever
+    /// succeeded, so the Loop fails with the last failure — never a silent
+    /// completion with a Null output the loop never produced.
+    #[tokio::test]
+    async fn all_failing_iterations_fail_after_the_bound_is_exhausted() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let planner: Arc<dyn orchestrator_core::Planner> =
+            Arc::new(AlwaysFailPlanner { seen: seen.clone() });
+        let (gateway, _c) = recording_gateway().await;
+        let exec = Executor::new(Arc::new(gateway), Arc::new(InMemoryJournal::new()), "v1")
+            .with_planner(planner);
+        let out = exec
+            .run(RunId(uuid::Uuid::new_v4()), &replan_graph(2))
+            .await
+            .expect("run");
+        assert!(
+            matches!(&out.failed, Some((n, m)) if n == &lp() && m.contains("failed after 2 failed iterations")),
+            "an all-failing loop fails after the bound, surfacing the last failure: {out:?}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2, "every slot replanned");
+    }
+}
+
+/// AG-8 #141 — human-backed agents WITH tools: the human answers in the same
+/// `tool_calls` contract as a model turn, the calls dispatch through the journaled
+/// pipeline (all effect classes), and the loop continues until a round produces no
+/// tool calls.
+mod human_agent_tools {
+    use super::human_agent::{QUESTION, human_registry};
+    use super::human_gate::at;
+    use super::*;
+    use crate::test_support::FakeClock;
+
+    fn review() -> NodeId {
+        NodeId("review".into())
+    }
+
+    /// The human-backed role above, but LISTING the Pure `calc` tool.
+    fn tool_registry() -> Arc<Registry> {
+        Arc::new(
+            Registry::default()
+                .with_agent(AgentDefinition {
+                    tools: vec!["calc".into()],
+                    ..human_registry(None).agent("reviewer").unwrap().clone()
+                })
+                .with_tool(crate::agent::tools::Calc.spec()),
+        )
+    }
+
+    fn round(turn: usize) -> NodeId {
+        NodeId(format!("review/{turn}"))
+    }
+
+    fn answered(node: &NodeId, text: &str, actor: &str) -> JournalEvent {
+        JournalEvent::AgentAnswered {
+            node: node.clone(),
+            text: text.to_string(),
+            actor: actor.to_string(),
+        }
+    }
+
+    fn effect_rows(events: &[(Seq, JournalEvent)]) -> usize {
+        events
+            .iter()
+            .filter(|(_, e)| matches!(e, JournalEvent::EffectRecorded { .. }))
+            .count()
+    }
+
+    /// The core behavior: a tool-carrying human answer dispatches through the same
+    /// journaled pipeline, and the loop only completes on a tool-free round.
+    #[tokio::test]
+    async fn a_tool_carrying_answer_dispatches_and_the_loop_continues() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, calls) = recording_gateway().await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(tool_registry())
+            .with_tools(Arc::new(
+                ToolRegistry::default().with_tool(Arc::new(crate::agent::tools::Calc)),
+            ))
+            .with_clock(clock);
+        let graph = Graph {
+            nodes: vec![agent_node("review", "reviewer", QUESTION)],
+        };
+
+        // Round 0: ask, answer with a tool call.
+        let o1 = ex.start(run, &graph).await.expect("asks");
+        assert!(o1.paused.is_some(), "round 0 asks: {o1:?}");
+        journal
+            .append(
+                run,
+                answered(
+                    &round(0),
+                    r#"{"text":"i will add","tool_calls":[{"id":"t1","name":"calc","arguments":"{\"op\":\"add\",\"a\":2,\"b\":3}"}]}"#,
+                    "alice",
+                ),
+            )
+            .await
+            .unwrap();
+
+        // Drive 2: the call dispatches, then the human is asked again for round 1.
+        let o2 = ex.start(run, &graph).await.expect("drives");
+        assert!(
+            o2.paused.is_some() && o2.failed.is_none(),
+            "after dispatch the loop asks round 1: {o2:?}"
+        );
+        let events = journal.load(run).await.unwrap();
+        assert_eq!(
+            effect_rows(&events),
+            1,
+            "exactly one tool effect: {events:?}"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            0,
+            "no model tokens were spent on any of this"
+        );
+
+        // Round 1: plain final answer completes the node, today-shaped.
+        journal
+            .append(run, answered(&round(1), "The sum is 5.", "alice"))
+            .await
+            .unwrap();
+        let o3 = ex.start(run, &graph).await.expect("completes");
+        assert!(
+            o3.paused.is_none() && o3.failed.is_none(),
+            "a tool-free round completes: {o3:?}"
+        );
+        assert_eq!(
+            o3.outputs[&review()]["text"],
+            serde_json::json!("The sum is 5."),
+            "the final round's text IS the output"
+        );
+        assert_eq!(
+            o3.outputs[&review()]["actor"],
+            serde_json::json!("alice"),
+            "and it is attributed"
+        );
+    }
+
+    /// A plain-text answer from a tool-listed role is just today's final answer:
+    /// no JSON parsing, no round machinery — output shape verbatim.
+    #[tokio::test]
+    async fn a_plain_text_answer_is_todays_final_answer() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, _calls) = recording_gateway().await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(tool_registry())
+            .with_tools(Arc::new(
+                ToolRegistry::default().with_tool(Arc::new(crate::agent::tools::Calc)),
+            ))
+            .with_clock(clock);
+        let graph = Graph {
+            nodes: vec![agent_node("review", "reviewer", QUESTION)],
+        };
+
+        ex.start(run, &graph).await.expect("asks");
+        journal
+            .append(run, answered(&round(0), "Not an issue at all.", "alice"))
+            .await
+            .unwrap();
+        let o2 = ex.start(run, &graph).await.expect("completes");
+        assert!(
+            o2.paused.is_none() && o2.failed.is_none(),
+            "the tool-free round completes immediately: {o2:?}"
+        );
+        assert_eq!(
+            o2.outputs[&review()]["text"],
+            serde_json::json!("Not an issue at all.")
+        );
+        assert_eq!(o2.outputs[&review()]["actor"], serde_json::json!("alice"));
+        let events = journal.load(run).await.unwrap();
+        assert_eq!(
+            effect_rows(&events),
+            0,
+            "no tool was dispatched for prose: {events:?}"
+        );
+    }
+
+    /// JSON with an explicit empty `tool_calls` list is a deliberate "done": the
+    /// `text` key carries the final wording, like a model turn.
+    #[tokio::test]
+    async fn json_with_no_calls_is_a_final_answer_with_its_text_key() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, _calls) = recording_gateway().await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(tool_registry())
+            .with_tools(Arc::new(
+                ToolRegistry::default().with_tool(Arc::new(crate::agent::tools::Calc)),
+            ))
+            .with_clock(clock);
+        let graph = Graph {
+            nodes: vec![agent_node("review", "reviewer", QUESTION)],
+        };
+
+        ex.start(run, &graph).await.expect("asks");
+        journal
+            .append(
+                run,
+                answered(
+                    &round(0),
+                    r#"{"text":"Done checking.","tool_calls":[]}"#,
+                    "alice",
+                ),
+            )
+            .await
+            .unwrap();
+        let o2 = ex.start(run, &graph).await.expect("completes");
+        assert!(
+            o2.paused.is_none() && o2.failed.is_none(),
+            "completes on the empty call list: {o2:?}"
+        );
+        assert_eq!(
+            o2.outputs[&review()]["text"],
+            serde_json::json!("Done checking."),
+            "the text KEY's wording is the output, not the raw JSON"
+        );
+        assert_eq!(o2.outputs[&review()]["actor"], serde_json::json!("alice"));
+    }
+
+    /// The Mutation class goes through the same journaled dispatch — idempotency
+    /// keys and the SP-4 authorization gate included — so a human can write state
+    /// exactly as a model can.
+    #[tokio::test]
+    async fn a_mutation_call_dispatches_and_journals_like_a_model_call() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded2 = recorded.clone();
+        let mutation_registry = Arc::new(
+            Registry::default()
+                .with_agent(AgentDefinition {
+                    tools: vec!["record_note".into()],
+                    ..human_registry(None).agent("reviewer").unwrap().clone()
+                })
+                .with_tool(crate::agent::tools::RecordNote::new(recorded.clone()).spec()),
+        );
+        let (gw, _calls) = recording_gateway().await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(mutation_registry)
+            .with_tools(Arc::new(ToolRegistry::default().with_tool(Arc::new(
+                crate::agent::tools::RecordNote::new(recorded2),
+            ))))
+            .with_clock(clock);
+        let graph = Graph {
+            nodes: vec![agent_node("review", "reviewer", QUESTION)],
+        };
+
+        ex.start(run, &graph).await.expect("asks");
+        journal
+            .append(
+                run,
+                answered(
+                    &round(0),
+                    r#"{"text":"recording","tool_calls":[{"id":"t1","name":"record_note","arguments":"{\"note\":\"remember this\"}"}]}"#,
+                    "alice",
+                ),
+            )
+            .await
+            .unwrap();
+        let o2 = ex.start(run, &graph).await.expect("drives");
+        assert!(
+            o2.paused.is_some() && o2.failed.is_none(),
+            "the write dispatched and round 1 asks: {o2:?}"
+        );
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            1,
+            "the mutation actually ran, through the journaled pipeline"
+        );
+        journal
+            .append(run, answered(&round(1), "Done.", "alice"))
+            .await
+            .unwrap();
+        let o3 = ex.start(run, &graph).await.expect("completes");
+        assert!(
+            o3.paused.is_none() && o3.failed.is_none(),
+            "the final round completes: {o3:?}"
+        );
+        assert_eq!(o3.outputs[&review()]["text"], serde_json::json!("Done."));
+    }
+
+    /// A human who never stops calling tools hits the same step bound as a model
+    /// agent — `AgentMaxStepsExceeded`, journaled, not an infinite ask loop.
+    #[tokio::test]
+    async fn a_human_who_never_converges_hits_the_step_bound() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, _calls) = recording_gateway().await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(tool_registry())
+            .with_tools(Arc::new(
+                ToolRegistry::default().with_tool(Arc::new(crate::agent::tools::Calc)),
+            ))
+            .with_clock(clock)
+            .with_max_steps(2);
+        let graph = Graph {
+            nodes: vec![agent_node("review", "reviewer", QUESTION)],
+        };
+
+        ex.start(run, &graph).await.expect("asks round 0");
+        for turn in 0..2 {
+            journal
+                .append(
+                    run,
+                    answered(
+                        &round(turn),
+                        r#"{"text":"again","tool_calls":[{"id":"t1","name":"calc","arguments":"{\"op\":\"add\",\"a\":1,\"b\":1}"}]}"#,
+                        "alice",
+                    ),
+                )
+                .await
+                .unwrap();
+            let o = ex.start(run, &graph).await.expect("drives");
+            if turn == 0 {
+                assert!(
+                    o.paused.is_some() && o.failed.is_none(),
+                    "round 1 still asks: {o:?}"
+                );
+            } else {
+                let (node, message) = o
+                    .failed
+                    .clone()
+                    .unwrap_or_else(|| panic!("steps must fail: {o:?}"));
+                assert_eq!(node, review());
+                assert!(
+                    message.contains("max steps")
+                        || message.contains("AgentMaxStepsExceeded")
+                        || message.contains("steps"),
+                    "the loop names the step bound: {message}"
+                );
+            }
+        }
+    }
+
+    /// A tool failure ends the node, journaled, as on the model path.
+    #[tokio::test]
+    async fn a_failing_tool_call_fails_the_node() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, _calls) = recording_gateway().await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(tool_registry())
+            .with_tools(Arc::new(
+                ToolRegistry::default().with_tool(Arc::new(crate::agent::tools::Calc)),
+            ))
+            .with_clock(clock);
+        let graph = Graph {
+            nodes: vec![agent_node("review", "reviewer", QUESTION)],
+        };
+
+        ex.start(run, &graph).await.expect("asks");
+        journal
+            .append(
+                run,
+                answered(
+                    &round(0),
+                    r#"{"text":"bad args","tool_calls":[{"id":"t1","name":"calc","arguments":"{\"op\":\"add\"}"}]}"#,
+                    "alice",
+                ),
+            )
+            .await
+            .unwrap();
+        let o2 = ex.start(run, &graph).await.expect("drives");
+        assert!(o2.failed.is_some(), "a tool failure ends the node: {o2:?}");
+    }
+}
+
+/// AG-8 #140 — ask-once-per-loop (`GateSpec::HumanOnce`): the human is asked ONCE for the
+/// whole loop, at the Loop node's own id, and the free text they answer with is the stop
+/// condition every iteration is evaluated against.
+mod human_loop_gate_once {
+    use super::human_agent::{exec_at, human_registry};
+    use super::human_gate::at;
+    use super::*;
+    use crate::test_support::FakeClock;
+    use chrono::{Duration, Utc};
+
+    fn lp() -> NodeId {
+        NodeId("lp".into())
+    }
+
+    /// The `Loop` under test, gated by a human asked once per loop, `ModelCall` body on
+    /// the chain `"c"`.
+    fn once_loop_graph(max_iters: usize) -> Graph {
+        Graph {
+            nodes: vec![Node {
+                id: lp(),
+                kind: NodeKind::Loop {
+                    body: LoopBody::ModelCall { chain: "c".into() },
+                    input: serde_json::json!({ "prompt": "draft it" }),
+                    gate: GateSpec::HumanOnce {
+                        agent: AgentRef("reviewer".into()),
+                    },
+                    max_iters,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
+                },
+                deps: vec![],
+            }],
+        }
+    }
+
+    /// A free-text answer for the loop-node ask: `LoopGateDecided` under the LOOP's id,
+    /// NOT under a `{loop}/{i}/__gate__` path — that is the whole point of asking once.
+    fn decided(text: &str, actor: &str) -> JournalEvent {
+        JournalEvent::LoopGateDecided {
+            node: lp(),
+            option: text.to_string(),
+            actor: actor.to_string(),
+        }
+    }
+
+    /// Every `LoopGateAwaited` this run journaled, in order.
+    fn asks(events: &[(Seq, JournalEvent)]) -> Vec<(NodeId, Option<chrono::DateTime<Utc>>)> {
+        events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                JournalEvent::LoopGateAwaited { node, deadline, .. } => {
+                    Some((node.clone(), *deadline))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// AG-8 #140 core: ONE ask, at the Loop's own id (not a per-iteration `__gate__`
+    /// path), with an empty menu and the role's SLA as the deadline.
+    #[tokio::test]
+    async fn asks_once_at_the_loop_id_and_pauses() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let (ex, _clock, _calls) = exec_at(
+            &journal,
+            human_registry(Some(Duration::hours(1))),
+            at(1_000),
+        )
+        .await;
+
+        let out = ex.start(run, &once_loop_graph(3)).await.expect("drives");
+        assert!(
+            out.paused.is_some() && out.failed.is_none(),
+            "the run pauses on the once-per-loop ask: {out:?}"
+        );
+
+        let events = journal.load(run).await.expect("journal loads");
+        let asked = asks(&events);
+        assert_eq!(asked.len(), 1, "exactly one ask, ever: {asked:?}");
+        assert_eq!(
+            asked[0].0,
+            lp(),
+            "at the Loop's own id, not a __gate__ path"
+        );
+        assert_eq!(
+            asked[0].1,
+            Some(at(1_000) + Duration::hours(1)),
+            "the role's SLA is the ask's deadline"
+        );
+    }
+
+    /// The answered condition governs every iteration: iteration outputs without the
+    /// marker run again; the first output carrying it converges the loop. And driving
+    /// through BOTH the first ask and later iterations writes no second ask.
+    #[tokio::test]
+    async fn the_named_condition_stops_the_loop_per_iteration() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, calls) = scripted_gateway(vec![
+            final_response("draft a"),
+            final_response("draft b DONE"),
+        ])
+        .await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(human_registry(Some(Duration::hours(1))))
+            .with_tools(Arc::new(ToolRegistry::default()))
+            .with_clock(clock);
+
+        let out1 = ex.start(run, &once_loop_graph(3)).await.expect("pauses");
+        assert!(out1.paused.is_some(), "first drive asks: {out1:?}");
+        journal
+            .append(run, decided("DONE", "jerry"))
+            .await
+            .expect("the answer lands");
+        let out2 = ex.start(run, &once_loop_graph(3)).await.expect("drives");
+        assert!(
+            out2.paused.is_none() && out2.failed.is_none(),
+            "the loop converges once the condition appears: {out2:?}"
+        );
+        let o = &out2.outputs[&lp()];
+        assert_eq!(o["converged"], true);
+        assert_eq!(o["iterations"], 2);
+        let events = journal.load(run).await.expect("loads");
+        assert_eq!(
+            asks(&events).len(),
+            1,
+            "still exactly one ask after the whole loop ran"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            2,
+            "two body calls, zero gate calls"
+        );
+    }
+
+    /// No marker ever appears: the loop runs to the cap, unconverged.
+    #[tokio::test]
+    async fn a_condition_that_never_appears_runs_to_the_cap() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, _calls) = scripted_gateway(vec![
+            final_response("draft a"),
+            final_response("draft b"),
+            final_response("draft c"),
+        ])
+        .await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(human_registry(Some(Duration::hours(1))))
+            .with_tools(Arc::new(ToolRegistry::default()))
+            .with_clock(clock);
+
+        ex.start(run, &once_loop_graph(3)).await.expect("pauses");
+        journal
+            .append(run, decided("DONE", "jerry"))
+            .await
+            .expect("the answer lands");
+        let out = ex.start(run, &once_loop_graph(3)).await.expect("drives");
+        let o = &out.outputs[&lp()];
+        assert_eq!(o["converged"], false, "no marker: still a capped loop");
+        assert_eq!(o["iterations"], 3);
+    }
+
+    /// An empty condition would stop every loop on iteration 0 — the same degenerate
+    /// reading `validate_dag` refuses for an empty marker. A journaled one fails the
+    /// loop loudly rather than converging for free.
+    #[tokio::test]
+    async fn an_empty_condition_fails_the_loop_loudly() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let (ex, _clock, _calls) = exec_at(
+            &journal,
+            human_registry(Some(Duration::hours(1))),
+            at(1_000),
+        )
+        .await;
+
+        ex.start(run, &once_loop_graph(3)).await.expect("pauses");
+        journal
+            .append(run, decided("", "jerry"))
+            .await
+            .expect("the empty answer lands");
+        let out = ex.start(run, &once_loop_graph(3)).await.expect("drives");
+        let (node, message) = out
+            .failed
+            .clone()
+            .unwrap_or_else(|| panic!("an empty condition must fail, not stop for free: {out:?}"));
+        assert_eq!(node, lp());
+        assert!(
+            message.contains("empty"),
+            "the failure names the empty condition: {message}"
+        );
+    }
+
+    /// An unanswered ask past the SLA fails the loop on the deadline.
+    #[tokio::test]
+    async fn an_unanswered_ask_fails_on_the_deadline() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let (ex, clock, _calls) = exec_at(
+            &journal,
+            human_registry(Some(Duration::hours(1))),
+            at(1_000),
+        )
+        .await;
+
+        ex.start(run, &once_loop_graph(3)).await.expect("pauses");
+        clock.set(at(1_000) + Duration::hours(1) + Duration::seconds(1));
+        let out = ex.start(run, &once_loop_graph(3)).await.expect("drives");
+        assert!(
+            out.failed.is_some(),
+            "past the SLA the ask expires and the loop fails: {out:?}"
+        );
+    }
+
+    /// A correction appended AFTER the settlement cannot move the loop either way:
+    /// the settled text still governs every later iteration.
+    #[tokio::test]
+    async fn a_correction_after_settlement_cannot_change_the_condition() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, _calls) =
+            scripted_gateway(vec![final_response("draft A"), final_response("still A")]).await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(human_registry(Some(Duration::hours(1))))
+            .with_tools(Arc::new(ToolRegistry::default()))
+            .with_clock(clock);
+
+        ex.start(run, &once_loop_graph(3)).await.expect("pauses");
+        journal
+            .append(run, decided("A", "jerry"))
+            .await
+            .expect("the answer lands");
+        let out1 = ex.start(run, &once_loop_graph(3)).await.expect("settles");
+        assert!(
+            out1.failed.is_none() && out1.paused.is_none(),
+            "settles and stops at iteration 0: {out1:?}"
+        );
+        journal
+            .append(run, decided("B", "jerry"))
+            .await
+            .expect("the correction lands");
+        let out2 = ex
+            .start(run, &once_loop_graph(3))
+            .await
+            .expect("replays settled");
+        // Still converged on the FIRST text: output 1 contains "A", not "B", and the
+        // settled row freezes that. A re-read would have continued instead.
+        let o = &out2.outputs[&NodeId("lp/0".into())];
+        assert_eq!(
+            o["text"], "draft A",
+            "the settled condition still governs the replay"
+        );
+        assert!(
+            out2.completed.contains(&lp()),
+            "the loop completed rather than continuing on the correction: {out2:?}"
+        );
+    }
+}
+
 /// AG-1 (gateway#85, SP-REG-2): the planner discovery tools are composed PER RUN, from the
 /// registry `Executor::pinned` pins — never at boot (spec `2026-09-15-sp-reg-programme-design.md`
 /// §3). Production wires a registry handle and no discovery tools of its own; these prove a
@@ -28918,6 +30401,7 @@ mod discovery_tools_per_run {
             name: name.into(),
             area: area.into(),
             tools: tools.iter().map(|t| t.to_string()).collect(),
+            min_output_tokens: None,
             ..agent_def("c")
         }
     }
@@ -29164,6 +30648,7 @@ mod agent_tool_policy {
             )]),
             confirm_tools: vec!["fs.write".into()],
             confirm_timeout: timeout,
+            min_output_tokens: None,
             ..agent_def("c")
         }
     }
@@ -29548,6 +31033,7 @@ mod agent_tool_policy {
             )]),
             tool_limits: std::collections::HashMap::from([("fs.write".to_string(), limit)]),
             confirm_tools: vec!["calc".into()],
+            min_output_tokens: None,
             ..agent_def("c")
         }
     }
@@ -29795,6 +31281,7 @@ mod agent_tool_policy {
         let writes = sink();
         let agent = || AgentDefinition {
             tool_limits: std::collections::HashMap::from([("fs.write".to_string(), 1)]),
+            min_output_tokens: None,
             ..confirm_agent(None)
         };
         let (ex, _clock) = build_executor(
@@ -29974,6 +31461,7 @@ mod human_escalation {
         AgentDefinition {
             name: name.into(),
             escalate_to: to.map(str::to_string),
+            min_output_tokens: None,
             ..reviewer(Some(Duration::hours(hours)), vec![])
         }
     }
@@ -30238,6 +31726,8 @@ mod human_escalation {
                         ],
                     },
                     max_iters: 2,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![],
             }],

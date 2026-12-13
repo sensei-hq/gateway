@@ -54,7 +54,8 @@ source: crates/orchestrator*
 > *killing*, workspace isolation, command deny-lists, secret redaction.
 >
 > **SP-2 slice 4 — skill/tool activation policy (Q4):** skills/tools carry a
-> definition-level `Activation` (`Always` default, or `OnKeywords`) — `SkillDef`
+> definition-level `Activation` (`Always` default, `OnKeywords`, or `OnSemantic` — see
+> the note at the end of this block) — `SkillDef`
 > frontmatter `activate_on: [..]`, tool JSON `"activation"`. `assemble_prompt` composes
 > a skill body / tool schema only when `activation.is_active(query)` for the agent's
 > rendered input (matched once per run, case-insensitive substring ANY-of) —
@@ -68,8 +69,16 @@ source: crates/orchestrator*
 > (the query is the node input, already in `agent_input_hash`). Activation gates prompt
 > **disclosure**, not execution: a tool gated out of a run's prompt simply isn't offered
 > to the model that run — the permission grants (slice 3), validated at load, remain the
-> security boundary. **Deferred:** per-agent
-> override, planner-selected activation (SP-3), retrieval-ranked / semantic match (SP-7),
+> security boundary. **Semantic activation mechanism (AG-8 #135):** `Activation::OnSemantic
+> { threshold }` gates the same way, but a `SemanticScorer` scores the query against the
+> candidate's text (a skill's body, a tool's description) and the candidate is composed
+> only at or above the threshold. The scorer is caller-supplied; production passes none
+> until a similarity source (embeddings / content store) is wired, so it is inert by
+> default and byte-identical to today's behavior — the mechanism, the fail-closed rules
+> (no scorer, unscorable pair, degenerate number all stay inactive), and stub tests ship
+> without a similarity model. Scorers must be deterministic (the verdict is hashed into
+> `agent_input_hash`). **Deferred:** the similarity source itself, per-agent
+> override, planner-selected activation (SP-3), retrieval-ranked match (SP-7),
 > per-turn re-activation, prompt compaction (SP-7).
 >
 > **SP-2 slice 5 — registry hot-reload (closes SP-2):** a `RegistryHandle`
