@@ -129,6 +129,11 @@ source: crates/orchestrator*
 > carried across iterations (AG-8 #145): every planner input is
 > `{ original_input, previous_output, last_failure }` — the loop's original input
 > (never dropped), the latest successful output, and the preceding failure.
+> Iterations planned fresh by a journal-continuation drive run at a lower tier
+> (AG-8 #146): `Executor::with_resume_chain` rewrites a resumed coordinator's
+> produced `ModelCall`-chained nodes to the fallback chain before journaling,
+> so the tier is stable across the seam; journaled iterations replay verbatim,
+> and fresh runs never see the tier.
 > **Deferred:** a timeout budget backstop, and Subgraph-body cross-iteration
 > state (plan-scope blackboard).
 >

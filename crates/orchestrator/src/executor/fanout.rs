@@ -993,9 +993,22 @@ impl Executor {
             // An Expand body: plan+execute a fresh graph under `path` each turn
             // (shared `drive_expand_with` — resume/cap/journal), the `Completed`
             // sink map is the turn's output; a failure is returned as `Failed`
-            // (the Loop replans per AG-8 #144), a pause pauses it.
+            // (the Loop replans per AG-8 #144), a pause pauses it. AG-8 #146:
+            // on a journal-continuation drive the fresh plan is produced at the
+            // configured resume tier (the finalize turn too — it is a body turn).
             LoopBody::Expand { planner } => match self
-                .drive_expand_with(run, &NodeId(path.to_string()), input, planner, fold)
+                .drive_expand_with(
+                    run,
+                    &NodeId(path.to_string()),
+                    input,
+                    planner,
+                    fold,
+                    if self.resumed {
+                        self.resume_chain.as_deref()
+                    } else {
+                        None
+                    },
+                )
                 .await?
             {
                 NodeExec::Completed(o) => LoopBodyOutcome::Output(o),
