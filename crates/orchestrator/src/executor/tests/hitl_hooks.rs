@@ -484,6 +484,8 @@ fn loop_gate_graph() -> Graph {
                         ],
                     },
                     max_iters: 3,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![],
             },

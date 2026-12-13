@@ -5346,6 +5346,8 @@ async fn loop_stops_when_the_gate_fires() {
                 input: serde_json::json!({ "prompt": "start" }),
                 gate: GateSpec::Pure(LoopGate::TextContains("DONE".into())),
                 max_iters: 5,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -5375,6 +5377,8 @@ async fn loop_caps_at_max_iters_and_completes_unconverged() {
                 input: serde_json::json!({ "prompt": "go" }),
                 gate: GateSpec::Pure(LoopGate::TextContains("STOP".into())),
                 max_iters: 3,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -5410,6 +5414,8 @@ async fn loop_body_failure_fails_the_loop() {
                 input: serde_json::json!({ "prompt": "FAIL" }),
                 gate: GateSpec::Pure(LoopGate::TextContains("never".into())),
                 max_iters: 3,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -5443,6 +5449,8 @@ async fn loop_threads_each_iterations_output_into_the_next() {
                 input: serde_json::json!("start"),
                 gate: GateSpec::Pure(LoopGate::TextContains("NEVER".into())),
                 max_iters: 2,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -5481,6 +5489,8 @@ async fn loop_threads_the_prior_answer_into_a_modelcall_bodys_prompt() {
                 input: serde_json::json!({ "prompt": "start" }),
                 gate: GateSpec::Pure(LoopGate::TextContains("NEVER".into())),
                 max_iters: 2,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -5510,6 +5520,8 @@ fn loop_then_modelcall_graph() -> Graph {
                     input: serde_json::json!({ "prompt": "go" }),
                     gate: GateSpec::Pure(LoopGate::TextContains("STOP".into())), // never fires → cap at 2
                     max_iters: 2,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![],
             },
@@ -5647,6 +5659,8 @@ async fn loop_drives_the_real_reference_chain_each_iteration() {
                 input: serde_json::json!({ "prompt": "iterate" }),
                 gate: GateSpec::Pure(LoopGate::TextContains("NEVER".into())),
                 max_iters: 2,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -5694,6 +5708,8 @@ async fn loop_over_a_subgraph_body_iterates_and_stops() {
             // top-level "text" string → never fires → best-effort at the cap.
             gate: GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
             max_iters: 2,
+            budget_micro_usd: None,
+            synthesis_reserve_micro_usd: None,
         },
         deps: vec![],
     };
@@ -5794,6 +5810,8 @@ async fn loop_subgraph_body_pause_pauses_the_loop() {
                 input: serde_json::json!({}),
                 gate: GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
                 max_iters: 2,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -5884,6 +5902,8 @@ async fn loop_over_an_expand_body_refines_across_iterations() {
             input: serde_json::json!({ "goal": "g" }),
             gate: GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
             max_iters: 2,
+            budget_micro_usd: None,
+            synthesis_reserve_micro_usd: None,
         },
         deps: vec![],
     };
@@ -5941,6 +5961,8 @@ async fn loop_expand_body_refine_threads_prior_output_into_next_planner_input() 
             input: serde_json::json!({ "goal": "start" }),
             gate: orchestrator_core::GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
             max_iters: 2,
+            budget_micro_usd: None,
+            synthesis_reserve_micro_usd: None,
         },
         deps: vec![],
     };
@@ -5993,6 +6015,8 @@ async fn loop_expand_body_iteration_failure_fails_the_loop() {
             input: serde_json::json!({ "goal": "g" }),
             gate: GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
             max_iters: 2,
+            budget_micro_usd: None,
+            synthesis_reserve_micro_usd: None,
         },
         deps: vec![],
     };
@@ -6031,6 +6055,8 @@ async fn loop_of_expands_respects_max_expansions_cap() {
             input: serde_json::json!({ "goal": "g" }),
             gate: GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
             max_iters: 3,
+            budget_micro_usd: None,
+            synthesis_reserve_micro_usd: None,
         },
         deps: vec![],
     };
@@ -6065,6 +6091,8 @@ fn loop_gate_agent_graph() -> Graph {
                     stop_when: LoopGate::TextContains("STOP".into()),
                 },
                 max_iters: 3,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -6085,6 +6113,8 @@ fn loop_gate_agent_reasoning_graph() -> Graph {
                     stop_marker: "STOP".into(),
                 },
                 max_iters: 3,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -6402,6 +6432,8 @@ async fn coordinator_loop_expand_body_with_gate_agent_converges() {
                 stop_when: LoopGate::TextContains("DONE".into()),
             },
             max_iters: 3, // > 2 so convergence is the gate, not the cap
+            budget_micro_usd: None,
+            synthesis_reserve_micro_usd: None,
         },
         deps: vec![],
     };
@@ -15605,6 +15637,8 @@ async fn a_budgeted_nested_loop_over_a_subgraph_map_does_not_deadlock_on_the_gat
                 input: serde_json::json!({ "prompt": "go" }),
                 gate: GateSpec::Pure(LoopGate::TextContains("STOP".into())),
                 max_iters: 2,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }],
@@ -22329,6 +22363,8 @@ mod human_agent {
                             input: serde_json::json!("the Acme MSA"),
                             gate: GateSpec::Pure(LoopGate::TextContains("NEVER".into())),
                             max_iters: 2,
+                            budget_micro_usd: None,
+                            synthesis_reserve_micro_usd: None,
                         },
                         deps: vec![],
                     }],
@@ -22348,6 +22384,8 @@ mod human_agent {
                                 stop_when: LoopGate::TextContains("NEVER".into()),
                             },
                             max_iters: 1,
+                            budget_micro_usd: None,
+                            synthesis_reserve_micro_usd: None,
                         },
                         deps: vec![],
                     }],
@@ -22427,6 +22465,8 @@ mod human_agent {
                             input: serde_json::json!("the Acme MSA"),
                             gate: GateSpec::Pure(LoopGate::TextContains("NEVER".into())),
                             max_iters: 3,
+                            budget_micro_usd: None,
+                            synthesis_reserve_micro_usd: None,
                         },
                         deps: vec![],
                     }],
@@ -23605,6 +23645,8 @@ mod human_loop_gate {
                     menu,
                 },
                 max_iters,
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
             },
             deps: vec![],
         }
@@ -24751,6 +24793,8 @@ mod human_loop_gate {
                         menu: menu(),
                     },
                     max_iters: 3,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![],
             }],
@@ -29406,6 +29450,134 @@ async fn a_budget_the_renderer_under_spends_is_refused_on_the_measured_cut() {
     );
 }
 
+/// AG-8 #143 — coordinator budget backstop with synthesis reserve and finalize:
+/// when the loop's money spend crosses (budget − reserve), iteration stops
+/// best-effort (`converged: false`) and exactly one finalize turn runs at
+/// `{loop}/finalize` from the accumulated output, so the reserve always has calls.
+/// Under the threshold the gate decides and no finalize runs.
+mod loop_budget {
+    use super::human_gate::at;
+    use super::*;
+    use crate::test_support::{FakeClock, clamp_observing_gateway, price_single_chain};
+    use orchestrator_core::MoneyBudget;
+
+    const IN_PER_1K: f64 = 0.1;
+    const OUT_PER_1K: f64 = 0.2;
+    // One clamp-gateway call costs 10×0.1/1000 + 100×0.2/1000 USD = 21_000 micro.
+
+    fn lp() -> NodeId {
+        NodeId("lp".into())
+    }
+
+    fn budget_graph(max_iters: usize, budget: u64, reserve: u64) -> Graph {
+        Graph {
+            nodes: vec![Node {
+                id: lp(),
+                kind: NodeKind::Loop {
+                    body: LoopBody::ModelCall { chain: "c".into() },
+                    input: serde_json::json!({ "prompt": "refine" }),
+                    gate: GateSpec::Pure(LoopGate::FieldTrue("halt".into())),
+                    max_iters,
+                    budget_micro_usd: Some(budget),
+                    synthesis_reserve_micro_usd: Some(reserve),
+                },
+                deps: vec![],
+            }],
+        }
+    }
+
+    /// An executor over a priced clamp gateway, on a journal opened under a
+    /// RUN-level money cap parameter — kept far above the loop budget so the run cap
+    /// never binds while the LOOP budget does (the run cap's own output-floor check
+    /// is much tighter than raw spend headroom).
+    async fn priced_executor(
+        journal: &InMemoryJournal,
+        run: RunId,
+        cap_micro_usd: u64,
+    ) -> (Executor, crate::test_support::MaxTokensLog) {
+        let (gateway, seen) = clamp_observing_gateway(10, 100).await;
+        price_single_chain(&gateway, IN_PER_1K, OUT_PER_1K).await;
+        journal
+            .append(
+                run,
+                JournalEvent::RunStarted {
+                    version: "v1".into(),
+                    budget: None,
+                    money_budget: Some(MoneyBudget {
+                        total_micro_usd: cap_micro_usd,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let clock = FakeClock::new(at(1_000));
+        let ex =
+            Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1").with_clock(clock);
+        (ex, seen)
+    }
+
+    /// Budget 100k, reserve 40k → backstop trips at 60k spend: iteration 0 (0<60k),
+    /// 1 (21k), 2 (42k) run; the top of iteration 3 sees 63k ≥ 60k and stops;
+    /// exactly one finalize turn runs from the accumulated output.
+    #[tokio::test]
+    async fn the_backstop_converges_best_effort_and_finalizes_once() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let (ex, seen) = priced_executor(&journal, run, 100_000_000).await;
+
+        let out = ex
+            .start(run, &budget_graph(10, 100_000, 40_000))
+            .await
+            .expect("drives");
+        assert!(
+            out.failed.is_none() && out.paused.is_none(),
+            "best-effort converge, never a pause or fail: {out:?}"
+        );
+        let o = &out.outputs[&lp()];
+        assert_eq!(o["converged"], serde_json::json!(false));
+        assert_eq!(o["iterations"], serde_json::json!(3));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            4,
+            "three body calls and exactly one finalize call: {}",
+            seen.lock().unwrap().len()
+        );
+        let events = journal.load(run).await.unwrap();
+        assert!(
+            events.iter().any(|(_, e)| matches!(
+                e,
+                JournalEvent::EffectRecorded { node, .. } if node == &NodeId("lp/finalize".into())
+            )),
+            "the finalize turn ran at lp/finalize: {events:?}"
+        );
+    }
+
+    /// Under the threshold the gate decides and no finalize runs: budget 1M,
+    /// reserve 40k, max_iters 2 — the loop runs out of iterations, not budget.
+    #[tokio::test]
+    async fn under_the_threshold_the_gate_decides_and_nothing_finalizes() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let (ex, seen) = priced_executor(&journal, run, 1_000_000).await;
+
+        let out = ex
+            .start(run, &budget_graph(2, 1_000_000, 40_000))
+            .await
+            .expect("drives");
+        let o = &out.outputs[&lp()];
+        assert_eq!(o["iterations"], serde_json::json!(2));
+        assert_eq!(seen.lock().unwrap().len(), 2, "two body calls, no finalize");
+        let events = journal.load(run).await.unwrap();
+        assert!(
+            !events.iter().any(|(_, e)| matches!(
+                e,
+                JournalEvent::EffectRecorded { node, .. } if node == &NodeId("lp/finalize".into())
+            )),
+            "no finalize row: {events:?}"
+        );
+    }
+}
+
 /// AG-8 #141 — human-backed agents WITH tools: the human answers in the same
 /// `tool_calls` contract as a model turn, the calls dispatch through the journaled
 /// pipeline (all effect classes), and the loop continues until a round produces no
@@ -29786,6 +29958,8 @@ mod human_loop_gate_once {
                         agent: AgentRef("reviewer".into()),
                     },
                     max_iters,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![],
             }],
@@ -31386,6 +31560,8 @@ mod human_escalation {
                         ],
                     },
                     max_iters: 2,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![],
             }],

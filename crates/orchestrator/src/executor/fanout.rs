@@ -524,6 +524,8 @@ impl Executor {
             input,
             gate,
             max_iters,
+            budget_micro_usd,
+            synthesis_reserve_micro_usd,
         } = &loop_node.kind
         else {
             unreachable!("run_loop is only dispatched for a Loop node");
@@ -542,80 +544,33 @@ impl Executor {
         let mut last_output = serde_json::Value::Null;
         let mut converged = false;
         let mut ran = 0usize;
+        // AG-8 #143: the money backstop threshold (budget minus the synthesis
+        // reserve). A budgeted loop with no reserve runs to its full budget — the
+        // run-level money cap still guards the finalize turn itself.
+        let backstop = budget_micro_usd.map(|b| b - synthesis_reserve_micro_usd.unwrap_or(0));
+        let mut backstopped = false;
         for i in 0..*max_iters {
+            // AG-8 #143: the backstop check sits BEFORE any spend of this iteration,
+            // so the finalize turn after it always has the reserve's calls left. Seated
+            // here rather than after the gate means an iteration never half-runs: the
+            // trip decision is a pure read of the journaled spend, identical on resume.
+            if let Some(threshold) = backstop
+                && fold.money_spent() >= threshold
+            {
+                backstopped = true;
+                break;
+            }
             let path = format!("{}/{}", loop_node.id.0, i);
-            let output_res: Result<serde_json::Value, String> = match body {
-                LoopBody::ModelCall { chain } => {
-                    match self
-                        .run_map_child_modelcall(run, &path, chain, &current_input, fold)
-                        .await
-                    {
-                        Ok(inner) => inner,
-                        // SP-DATA-5: a `ModelCall` body shares the Map child's pause
-                        // channel (`MapChildPaused`). Pause the Loop — exactly like an
-                        // `Agent` body's `AgentStep::Paused` below — rather than
-                        // letting it escape `?` as a FATAL error, which would abort the
-                        // whole run instead of leaving it resumable.
-                        Err(OrchestratorError::MapChildPaused { reason, .. }) => {
-                            return Ok(NodeExec::Paused { reason });
-                        }
-                        Err(fatal) => return Err(fatal),
-                    }
-                }
-                LoopBody::Agent(agent_ref) => match self
-                    .drive_agent(
-                        run,
-                        &NodeId(path.clone()),
-                        agent_ref,
-                        &current_input,
-                        &[],
-                        fold,
-                        None,
-                        false,
-                    )
-                    .await?
-                {
-                    AgentStep::Completed(o) => Ok(o),
-                    AgentStep::Failed(m) => Err(m),
-                    AgentStep::Paused(reason) => return Ok(NodeExec::Paused { reason }),
-                },
-                // A graph body: drive the authored graph fresh under `"{loop}/{i}"`
-                // (its inner nodes journal there); the `Completed` sink map is this
-                // iteration's output, a failure fails the Loop, a pause pauses it.
-                LoopBody::Subgraph(g) => {
-                    match self.drive_nested(run, "loop", &path, g, fold).await? {
-                        NodeExec::Completed(o) => Ok(o),
-                        NodeExec::Failed { message, .. } => Err(message),
-                        NodeExec::Paused { reason } => return Ok(NodeExec::Paused { reason }),
-                    }
-                }
-                // An Expand body: plan+execute a fresh graph under `"{loop}/{i}"` each
-                // iteration (shared `drive_expand_with` — resume/cap/journal), the
-                // `Completed` sink map is this iteration's output; a failure fails the
-                // Loop, a pause pauses it.
-                LoopBody::Expand { planner } => {
-                    match self
-                        .drive_expand_with(
-                            run,
-                            &NodeId(path.clone()),
-                            &current_input,
-                            planner,
-                            fold,
-                        )
-                        .await?
-                    {
-                        NodeExec::Completed(o) => Ok(o),
-                        NodeExec::Failed { message, .. } => Err(message),
-                        NodeExec::Paused { reason } => return Ok(NodeExec::Paused { reason }),
-                    }
-                }
-            };
-            let output = match output_res {
-                Ok(o) => o,
-                Err(message) => {
+            let output = match self
+                .run_loop_body(run, &path, body, &current_input, fold)
+                .await?
+            {
+                LoopBodyOutcome::Output(o) => o,
+                LoopBodyOutcome::Failed(message) => {
                     let msg = format!("loop {:?} failed at iteration {i}: {message}", loop_node.id);
                     return self.fail_loop(run, &loop_node.id, msg, fold).await;
                 }
+                LoopBodyOutcome::Paused(reason) => return Ok(NodeExec::Paused { reason }),
             };
             ran = i + 1;
             last_output = output.clone();
@@ -767,6 +722,35 @@ impl Executor {
             };
         }
 
+        // AG-8 #143: the finalize — exactly one last body turn from whatever the
+        // loop accumulated, at the reserved `{loop}/finalize` path (memoized like
+        // every iteration, so a resume replays the identical synthesis). Only the
+        // backstop trips it: a gate convergence or a `max_iters` exit keeps today's
+        // tail (no extra dispatch, no extra spend). A finalize failure fails the
+        // Loop — it IS a body turn; a finalize pause pauses it.
+        if backstopped {
+            last_output = match self
+                .run_loop_body(
+                    run,
+                    &format!("{}/finalize", loop_node.id.0),
+                    body,
+                    &current_input,
+                    fold,
+                )
+                .await?
+            {
+                LoopBodyOutcome::Output(o) => o,
+                LoopBodyOutcome::Failed(message) => {
+                    let msg = format!(
+                        "loop {:?} finalize failed after the budget backstop: {message}",
+                        loop_node.id
+                    );
+                    return self.fail_loop(run, &loop_node.id, msg, fold).await;
+                }
+                LoopBodyOutcome::Paused(reason) => return Ok(NodeExec::Paused { reason }),
+            };
+        }
+
         let out = serde_json::json!({
             "iterations": ran,
             "converged": converged,
@@ -861,5 +845,85 @@ impl Executor {
             }
             Err(error) => Ok(Err(error.to_string())),
         }
+    }
+}
+
+/// The outcome of one loop-body turn — one iteration, or the AG-8 #143 finalize
+/// turn. Extracted from `run_loop` so the finalize can drive the exact same
+/// dispatch at the exact same semantics (`ModelCall` map-child pause channel,
+/// `Agent`/`Subgraph`/`Expand` resume/fail propagation); the caller alone decides
+/// what a failure or pause means at ITS position.
+enum LoopBodyOutcome {
+    Output(serde_json::Value),
+    Failed(String),
+    Paused(String),
+}
+
+impl Executor {
+    async fn run_loop_body(
+        &self,
+        run: RunId,
+        path: &str,
+        body: &LoopBody,
+        input: &serde_json::Value,
+        fold: &Fold,
+    ) -> Result<LoopBodyOutcome, OrchestratorError> {
+        Ok(match body {
+            LoopBody::ModelCall { chain } => {
+                match self
+                    .run_map_child_modelcall(run, path, chain, input, fold)
+                    .await
+                {
+                    Ok(Ok(o)) => LoopBodyOutcome::Output(o),
+                    Ok(Err(message)) => LoopBodyOutcome::Failed(message),
+                    // SP-DATA-5: a `ModelCall` body shares the Map child's pause
+                    // channel (`MapChildPaused`). Pause the Loop — exactly like an
+                    // `Agent` body's `AgentStep::Paused` — rather than letting it
+                    // escape `?` as a FATAL error, which would abort the whole run
+                    // instead of leaving it resumable.
+                    Err(OrchestratorError::MapChildPaused { reason, .. }) => {
+                        LoopBodyOutcome::Paused(reason)
+                    }
+                    Err(fatal) => return Err(fatal),
+                }
+            }
+            LoopBody::Agent(agent_ref) => match self
+                .drive_agent(
+                    run,
+                    &NodeId(path.to_string()),
+                    agent_ref,
+                    input,
+                    &[],
+                    fold,
+                    None,
+                    false,
+                )
+                .await?
+            {
+                AgentStep::Completed(o) => LoopBodyOutcome::Output(o),
+                AgentStep::Failed(m) => LoopBodyOutcome::Failed(m),
+                AgentStep::Paused(reason) => LoopBodyOutcome::Paused(reason),
+            },
+            // A graph body: drive the authored graph fresh under `path` (its inner
+            // nodes journal there); the `Completed` sink map is the turn's
+            // output, a failure fails the Loop, a pause pauses it.
+            LoopBody::Subgraph(g) => match self.drive_nested(run, "loop", path, g, fold).await? {
+                NodeExec::Completed(o) => LoopBodyOutcome::Output(o),
+                NodeExec::Failed { message, .. } => LoopBodyOutcome::Failed(message),
+                NodeExec::Paused { reason } => LoopBodyOutcome::Paused(reason),
+            },
+            // An Expand body: plan+execute a fresh graph under `path` each turn
+            // (shared `drive_expand_with` — resume/cap/journal), the `Completed`
+            // sink map is the turn's output; a failure fails the Loop, a pause
+            // pauses it.
+            LoopBody::Expand { planner } => match self
+                .drive_expand_with(run, &NodeId(path.to_string()), input, planner, fold)
+                .await?
+            {
+                NodeExec::Completed(o) => LoopBodyOutcome::Output(o),
+                NodeExec::Failed { message, .. } => LoopBodyOutcome::Failed(message),
+                NodeExec::Paused { reason } => LoopBodyOutcome::Paused(reason),
+            },
+        })
     }
 }

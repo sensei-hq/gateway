@@ -119,9 +119,11 @@ source: crates/orchestrator*
 > run-scoped expansion/node/depth caps (charged per iteration, seeded across resume).
 > Output: `{ iterations, converged, output }`.
 > **The coordinator** = `Loop{ body: Expand{planner}, gate: Agent{…} }` —
-> plan→execute→gate→replan, native and resume-safe.
-> **Deferred:** a cost/timeout budget backstop (the budget axis is dormant, so
-> `max_iters` + the node caps are the backstops), replan-on-failure, and Subgraph-body
+> plan→execute→gate→replan, native and resume-safe. Its budget backstop (AG-8 #143)
+> is `budget_micro_usd`/`synthesis_reserve_micro_usd` on the `Loop`: once the run's
+> money spend crosses budget minus reserve, iteration stops best-effort
+> (`converged: false`) and exactly one finalize turn runs at `"{loop}/finalize"`.
+> **Deferred:** a timeout budget backstop, replan-on-failure, and Subgraph-body
 > cross-iteration state (plan-scope blackboard).
 >
 > - **`Subgraph { graph }`** (SP-3 slice 1) — a node whose work is a nested DAG,
@@ -246,8 +248,10 @@ Feature: Execution graph
 
 ## Notes
 
-- Design intent: budget is the primary loop backstop, `max_iters` secondary. This
-  slice ships **`max_iters` only** (the cost-budget axis is dormant); on exhaustion
+- Design intent: budget is the primary loop backstop, `max_iters` secondary. The
+  budget shipped with AG-8 #143 (`budget_micro_usd` + `synthesis_reserve_micro_usd`
+  on the `Loop`, with the finalize turn); `max_iters` stays the count backstop.
+  On exhaustion
   a Loop finalizes best-effort (`converged: false`) rather than failing bare
   (design §10.3). The budget/timeout backstop + reserved-synthesis-budget are
   deferred.

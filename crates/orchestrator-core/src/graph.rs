@@ -48,11 +48,23 @@ pub enum NodeKind {
     /// (`ModelCall`/`Agent`) or a whole graph (`Subgraph`/`Expand`, SP-3 s5) per
     /// iteration; the gate is a pure predicate, a journaled gate-agent, or — since
     /// SP-6 s4 — a PERSON picking from an enumerated menu ([`GateSpec`]).
+    ///
+    /// AG-8 #143: an OPTIONAL money budget backstop on the coordinator
+    /// (`Loop` + `Expand`): once the run's money spend crosses
+    /// `budget_micro_usd - synthesis_reserve_micro_usd`, iteration stops
+    /// best-effort (`converged: false`) and exactly one finalize turn runs at
+    /// `"{loop}/finalize"` from the accumulated output — the reserve is what
+    /// guarantees that turn has calls left. Both fields are `#[serde(default)]`:
+    /// unbudgeted loops behave exactly as before.
     Loop {
         body: LoopBody,
         input: serde_json::Value,
         gate: GateSpec,
         max_iters: usize,
+        #[serde(default)]
+        budget_micro_usd: Option<u64>,
+        #[serde(default)]
+        synthesis_reserve_micro_usd: Option<u64>,
     },
     /// A node whose work is a whole nested DAG, driven under this node's path in
     /// the SAME run (SP-3). `Box` breaks the recursive type (NodeKind → Graph →
@@ -666,6 +678,44 @@ impl Graph {
             }
         }
 
+        // 2b-quart. AG-8 #143: a Loop budget needs its reserve (a reserve with no
+        // budget defines the backstop threshold against nothing) and the reserve
+        // must be smaller than the budget (a reserve ≥ budget trips the backstop
+        // before iteration 0 — the same degenerate shape as `max_iters == 0`).
+        for node in &self.nodes {
+            let NodeKind::Loop {
+                budget_micro_usd,
+                synthesis_reserve_micro_usd,
+                ..
+            } = &node.kind
+            else {
+                continue;
+            };
+            match (budget_micro_usd, synthesis_reserve_micro_usd) {
+                (Some(0), _) => {
+                    return Err(OrchestratorError::InvalidGraph(format!(
+                        "loop node {:?} has a zero budget (must be >= 1)",
+                        node.id
+                    )));
+                }
+                (None, Some(_)) => {
+                    return Err(OrchestratorError::InvalidGraph(format!(
+                        "loop node {:?} has a synthesis reserve but no budget to reserve against",
+                        node.id
+                    )));
+                }
+                (Some(budget), Some(reserve)) if reserve >= budget => {
+                    return Err(OrchestratorError::InvalidGraph(format!(
+                        "loop node {:?} has a synthesis reserve ({reserve} micro-USD) at or \
+                         above its budget ({budget} micro-USD), so the backstop would trip \
+                         before iteration 0",
+                        node.id
+                    )));
+                }
+                _ => {}
+            }
+        }
+
         // 2b-bis. SP-6 s1: an `AwaitSignal`'s timeout is a DURATION, and
         // `chrono::Duration` happily represents zero and negatives (they even
         // round-trip through serde). `now + (-1h)` is a deadline already in the past,
@@ -1105,6 +1155,8 @@ mod tests {
                         input: serde_json::json!({}),
                         gate: GateSpec::Pure(LoopGate::TextContains("x".into())),
                         max_iters: 3,
+                        budget_micro_usd: None,
+                        synthesis_reserve_micro_usd: None,
                     },
                     deps: vec![],
                 }],
@@ -1227,6 +1279,8 @@ mod tests {
                         input: serde_json::json!({}),
                         gate: GateSpec::Pure(LoopGate::TextContains("x".into())),
                         max_iters: 3,
+                        budget_micro_usd: None,
+                        synthesis_reserve_micro_usd: None,
                     },
                     deps: vec![],
                 }],
@@ -1310,6 +1364,8 @@ mod tests {
                     input: serde_json::json!({}),
                     gate: GateSpec::Pure(LoopGate::TextContains("x".into())),
                     max_iters: 0,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![],
             }],
@@ -1432,6 +1488,8 @@ mod tests {
                         stop_marker: "".into(),
                     },
                     max_iters: 3,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![],
             }],
@@ -1462,6 +1520,102 @@ mod tests {
             serde_json::from_str(r#"{"Agent":{"agent":"a","stop_when":{"TextContains":"STOP"}}}"#)
                 .unwrap();
         assert!(matches!(old, GateSpec::Agent { .. }));
+    }
+
+    #[test]
+    fn validate_dag_rejects_a_reserve_without_a_budget() {
+        let graph = Graph {
+            nodes: vec![Node {
+                id: NodeId("lp".into()),
+                kind: NodeKind::Loop {
+                    body: LoopBody::ModelCall { chain: "c".into() },
+                    input: serde_json::json!({}),
+                    gate: GateSpec::Pure(LoopGate::FieldTrue("halt".into())),
+                    max_iters: 3,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: Some(1_000),
+                },
+                deps: vec![],
+            }],
+        };
+        let err = graph
+            .validate_dag()
+            .expect_err("a reserve with no budget defines nothing");
+        assert!(
+            matches!(err, OrchestratorError::InvalidGraph(_)),
+            "expected InvalidGraph, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_dag_rejects_a_reserve_at_or_above_the_budget() {
+        let mk = |budget: u64, reserve: u64| Graph {
+            nodes: vec![Node {
+                id: NodeId("lp".into()),
+                kind: NodeKind::Loop {
+                    body: LoopBody::ModelCall { chain: "c".into() },
+                    input: serde_json::json!({}),
+                    gate: GateSpec::Pure(LoopGate::FieldTrue("halt".into())),
+                    max_iters: 3,
+                    budget_micro_usd: Some(budget),
+                    synthesis_reserve_micro_usd: Some(reserve),
+                },
+                deps: vec![],
+            }],
+        };
+        for (b, r) in [(1_000, 1_000), (1_000, 2_000)] {
+            assert!(
+                mk(b, r)
+                    .validate_dag()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("reserve"),
+                "reserve {r} ≥ budget {b} must reject"
+            );
+        }
+        mk(10_000, 1_000)
+            .validate_dag()
+            .expect("a reserve smaller than the budget validates");
+    }
+
+    #[test]
+    fn validate_dag_rejects_a_zero_budget() {
+        let graph = Graph {
+            nodes: vec![Node {
+                id: NodeId("lp".into()),
+                kind: NodeKind::Loop {
+                    body: LoopBody::ModelCall { chain: "c".into() },
+                    input: serde_json::json!({}),
+                    gate: GateSpec::Pure(LoopGate::FieldTrue("halt".into())),
+                    max_iters: 3,
+                    budget_micro_usd: Some(0),
+                    synthesis_reserve_micro_usd: None,
+                },
+                deps: vec![],
+            }],
+        };
+        let err = graph
+            .validate_dag()
+            .expect_err("a zero budget is a degenerate node");
+        assert!(
+            matches!(err, OrchestratorError::InvalidGraph(_)),
+            "expected InvalidGraph, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn loop_budget_defaults_to_none_and_roundtrips() {
+        // Pre-#143 graphs have no budget fields and parse exactly as unbudgeted.
+        let old: NodeKind =
+            serde_json::from_str(r#"{"Loop":{"body":{"ModelCall":{"chain":"c"}},"input":{},"gate":{"Pure":{"FieldTrue":"halt"}},"max_iters":3}}"#).unwrap();
+        assert!(matches!(
+            old,
+            NodeKind::Loop {
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1545,6 +1699,8 @@ mod tests {
                         input: serde_json::json!({}),
                         gate: GateSpec::Pure(LoopGate::TextContains("x".into())),
                         max_iters: 3,
+                        budget_micro_usd: None,
+                        synthesis_reserve_micro_usd: None,
                     },
                     deps: vec![],
                 }],
@@ -1912,6 +2068,8 @@ mod tests {
                         input: serde_json::json!({}),
                         gate: GateSpec::Pure(LoopGate::TextContains("x".into())),
                         max_iters: 3,
+                        budget_micro_usd: None,
+                        synthesis_reserve_micro_usd: None,
                     },
                     deps: vec![],
                 }],
@@ -2027,6 +2185,8 @@ mod tests {
                         menu,
                     },
                     max_iters: 3,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![],
             }],
@@ -2204,6 +2364,8 @@ mod tests {
                         // thing 2b-ter-bis can complain about is the inner one.
                         gate: GateSpec::Pure(LoopGate::TextContains("x".into())),
                         max_iters: 3,
+                        budget_micro_usd: None,
+                        synthesis_reserve_micro_usd: None,
                     },
                     deps: vec![],
                 }],
@@ -2451,6 +2613,8 @@ mod tests {
                     input: serde_json::json!({}),
                     gate: GateSpec::Pure(LoopGate::TextContains("x".into())),
                     max_iters: 1,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![],
             }],
