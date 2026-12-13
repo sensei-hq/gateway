@@ -543,7 +543,12 @@ impl Executor {
         let mut current_input = input.clone();
         let mut last_output = serde_json::Value::Null;
         let mut converged = false;
-        let mut ran = 0usize;
+        let mut iterations = 0usize;
+        // AG-8 #144: whether any iteration succeeded, and the most recent failure.
+        // A loop whose iterations were ALL consumed by failures has no output worth
+        // completing with — it fails instead (no silent finalize).
+        let mut succeeded_any = false;
+        let mut last_failure: Option<String> = None;
         // AG-8 #143: the money backstop threshold (budget minus the synthesis
         // reserve). A budgeted loop with no reserve runs to its full budget — the
         // run-level money cap still guards the finalize turn itself.
@@ -560,19 +565,37 @@ impl Executor {
                 backstopped = true;
                 break;
             }
+            // A slot that executes counts, including (AG-8 #144) a failed Expand
+            // iteration that replans: `iterations` is work consumed, not successes.
+            iterations += 1;
             let path = format!("{}/{}", loop_node.id.0, i);
             let output = match self
                 .run_loop_body(run, &path, body, &current_input, fold)
                 .await?
             {
-                LoopBodyOutcome::Output(o) => o,
+                LoopBodyOutcome::Output(o) => {
+                    succeeded_any = true;
+                    o
+                }
                 LoopBodyOutcome::Failed(message) => {
+                    // AG-8 #144: an Expand body's failed iteration REPLANS — the
+                    // planner runs again with the failure in its input, bounded by
+                    // this loop's own iterations — instead of failing the Loop.
+                    // Any other body has nothing to replan with and keeps failing
+                    // the Loop exactly as before.
+                    if matches!(body, LoopBody::Expand { .. }) {
+                        last_failure = Some(message.clone());
+                        current_input = serde_json::json!({
+                            "previous_input": current_input,
+                            "last_failure": message,
+                        });
+                        continue;
+                    }
                     let msg = format!("loop {:?} failed at iteration {i}: {message}", loop_node.id);
                     return self.fail_loop(run, &loop_node.id, msg, fold).await;
                 }
                 LoopBodyOutcome::Paused(reason) => return Ok(NodeExec::Paused { reason }),
             };
-            ran = i + 1;
             last_output = output.clone();
             let stop = match gate {
                 GateSpec::Pure(g) => g.should_stop(&output),
@@ -751,8 +774,27 @@ impl Executor {
             };
         }
 
+        // AG-8 #144: every iteration the loop ran failed (each replanned in turn
+        // and each failed again). Completing here would report a Null output the
+        // loop never produced — the Loop fails with the last failure instead.
+        // (A loop with ≥1 success still completes unconverged: partial progress is
+        // the loop's existing best-effort contract, and `converged` says so.) The
+        // backstop finalize above is the exception: it ran on demand, its output
+        // counts as the loop's product, so reaching here with `backstopped` means
+        // at least the finalize succeeded.
+        if !succeeded_any
+            && !backstopped
+            && let Some(message) = last_failure
+        {
+            let msg = format!(
+                "loop {:?} failed after {iterations} failed iterations (last failure: {message})",
+                loop_node.id
+            );
+            return self.fail_loop(run, &loop_node.id, msg, fold).await;
+        }
+
         let out = serde_json::json!({
-            "iterations": ran,
+            "iterations": iterations,
             "converged": converged,
             "output": last_output,
         });

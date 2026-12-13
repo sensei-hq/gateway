@@ -29578,6 +29578,172 @@ mod loop_budget {
     }
 }
 
+/// AG-8 #144 — coordinator replan on failed iteration: an `Expand` body's failed
+/// iteration does not fail the loop; the planner replans with the failure in the
+/// next iteration's input, bounded by the loop's own iterations. Non-Expand
+/// bodies keep today's fail-the-loop rule.
+mod loop_replan {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn lp() -> NodeId {
+        NodeId("lp".into())
+    }
+
+    /// An executed node that deterministically fails: an unknown chain the
+    /// recorder cannot serve.
+    fn failing_node() -> Node {
+        Node {
+            id: NodeId("boom".into()),
+            kind: NodeKind::ModelCall {
+                chain: "no-such-chain".into(),
+                payload: serde_json::json!({}),
+            },
+            deps: vec![],
+        }
+    }
+
+    fn working_node() -> Node {
+        Node {
+            id: NodeId("ok".into()),
+            kind: NodeKind::ModelCall {
+                chain: "c".into(),
+                payload: serde_json::json!({ "prompt": "fine" }),
+            },
+            deps: vec![],
+        }
+    }
+
+    fn replan_graph(max_iters: usize) -> Graph {
+        Graph {
+            nodes: vec![Node {
+                id: lp(),
+                kind: NodeKind::Loop {
+                    body: LoopBody::Expand {
+                        planner: orchestrator_core::PlannerRef::Injected,
+                    },
+                    input: serde_json::json!({ "goal": "g" }),
+                    gate: GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
+                    max_iters,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
+                },
+                deps: vec![],
+            }],
+        }
+    }
+
+    /// A planner that records inputs and FAILS its first emission's execution,
+    /// then emits a working graph from the second.
+    struct FlipPlanner {
+        seen: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl orchestrator_core::Planner for FlipPlanner {
+        async fn plan(&self, input: &serde_json::Value) -> Result<Graph, OrchestratorError> {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(input.clone());
+            let first = seen.len() == 1;
+            Ok(Graph {
+                nodes: vec![if first {
+                    failing_node()
+                } else {
+                    working_node()
+                }],
+            })
+        }
+    }
+
+    /// A planner that fails every emission's execution.
+    struct AlwaysFailPlanner {
+        seen: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl orchestrator_core::Planner for AlwaysFailPlanner {
+        async fn plan(&self, input: &serde_json::Value) -> Result<Graph, OrchestratorError> {
+            self.seen.lock().unwrap().push(input.clone());
+            Ok(Graph {
+                nodes: vec![failing_node()],
+            })
+        }
+    }
+
+    /// The core behavior: iteration 0's executed graph fails; the loop does not
+    /// fail, it replans (bounded by its own iterations) and converges the rerun.
+    #[tokio::test]
+    async fn a_failed_iteration_replans_and_the_loop_continues() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let planner: Arc<dyn orchestrator_core::Planner> =
+            Arc::new(FlipPlanner { seen: seen.clone() });
+        let (gateway, _c) = recording_gateway().await;
+        let exec = Executor::new(Arc::new(gateway), Arc::new(InMemoryJournal::new()), "v1")
+            .with_planner(planner);
+        let out = exec
+            .run(RunId(uuid::Uuid::new_v4()), &replan_graph(3))
+            .await
+            .expect("run");
+        assert!(
+            out.failed.is_none(),
+            "a failure never fails the loop: {out:?}"
+        );
+        let o = &out.outputs[&lp()];
+        assert_eq!(o["converged"], serde_json::json!(false));
+        assert_eq!(
+            o["iterations"],
+            serde_json::json!(3),
+            "the failed slot is consumed like any iteration (the locked bound)"
+        );
+    }
+
+    /// The failure reaches iteration 1's planner as context: the next planner input
+    /// carries `last_failure` with the failed iteration's message.
+    #[tokio::test]
+    async fn the_failure_context_reaches_the_next_planner_input() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let planner: Arc<dyn orchestrator_core::Planner> =
+            Arc::new(FlipPlanner { seen: seen.clone() });
+        let (gateway, _c) = recording_gateway().await;
+        let exec = Executor::new(Arc::new(gateway), Arc::new(InMemoryJournal::new()), "v1")
+            .with_planner(planner);
+        exec.run(RunId(uuid::Uuid::new_v4()), &replan_graph(2))
+            .await
+            .expect("run");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "two planner calls: {seen:?}");
+        let failure = seen[1]["last_failure"]
+            .as_str()
+            .unwrap_or_else(|| panic!("iteration 1 carries the failure: {seen:?}"));
+        assert!(
+            !failure.is_empty(),
+            "the failure text is non-empty: {seen:?}"
+        );
+    }
+
+    /// Every iteration failing: the bound is exhausted, no iteration ever
+    /// succeeded, so the Loop fails with the last failure — never a silent
+    /// completion with a Null output the loop never produced.
+    #[tokio::test]
+    async fn all_failing_iterations_fail_after_the_bound_is_exhausted() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let planner: Arc<dyn orchestrator_core::Planner> =
+            Arc::new(AlwaysFailPlanner { seen: seen.clone() });
+        let (gateway, _c) = recording_gateway().await;
+        let exec = Executor::new(Arc::new(gateway), Arc::new(InMemoryJournal::new()), "v1")
+            .with_planner(planner);
+        let out = exec
+            .run(RunId(uuid::Uuid::new_v4()), &replan_graph(2))
+            .await
+            .expect("run");
+        assert!(
+            matches!(&out.failed, Some((n, m)) if n == &lp() && m.contains("failed after 2 failed iterations")),
+            "an all-failing loop fails after the bound, surfacing the last failure: {out:?}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2, "every slot replanned");
+    }
+}
+
 /// AG-8 #141 — human-backed agents WITH tools: the human answers in the same
 /// `tool_calls` contract as a model turn, the calls dispatch through the journaled
 /// pipeline (all effect classes), and the loop continues until a round produces no
