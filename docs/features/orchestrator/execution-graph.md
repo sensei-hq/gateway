@@ -123,8 +123,14 @@ source: crates/orchestrator*
 > is `budget_micro_usd`/`synthesis_reserve_micro_usd` on the `Loop`: once the run's
 > money spend crosses budget minus reserve, iteration stops best-effort
 > (`converged: false`) and exactly one finalize turn runs at `"{loop}/finalize"`.
-> **Deferred:** a timeout budget backstop, replan-on-failure, and Subgraph-body
-> cross-iteration state (plan-scope blackboard).
+> A failed iteration replans within the loop's own `iterations` bound (AG-8 #144):
+> the next planner input carries the failure, and a loop whose every iteration
+> failed fails with the last failure instead of completing silently. State is
+> carried across iterations (AG-8 #145): every planner input is
+> `{ original_input, previous_output, last_failure }` — the loop's original input
+> (never dropped), the latest successful output, and the preceding failure.
+> **Deferred:** a timeout budget backstop, and Subgraph-body cross-iteration
+> state (plan-scope blackboard).
 >
 > - **`Subgraph { graph }`** (SP-3 slice 1) — a node whose work is a nested DAG,
 >   driven under the node's path (`{node}/…`) in the same run (namespaced ids ⇒ nested
