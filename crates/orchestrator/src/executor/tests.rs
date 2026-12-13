@@ -29406,6 +29406,359 @@ async fn a_budget_the_renderer_under_spends_is_refused_on_the_measured_cut() {
     );
 }
 
+/// AG-8 #141 — human-backed agents WITH tools: the human answers in the same
+/// `tool_calls` contract as a model turn, the calls dispatch through the journaled
+/// pipeline (all effect classes), and the loop continues until a round produces no
+/// tool calls.
+mod human_agent_tools {
+    use super::human_agent::{QUESTION, human_registry};
+    use super::human_gate::at;
+    use super::*;
+    use crate::test_support::FakeClock;
+
+    fn review() -> NodeId {
+        NodeId("review".into())
+    }
+
+    /// The human-backed role above, but LISTING the Pure `calc` tool.
+    fn tool_registry() -> Arc<Registry> {
+        Arc::new(
+            Registry::default()
+                .with_agent(AgentDefinition {
+                    tools: vec!["calc".into()],
+                    ..human_registry(None).agent("reviewer").unwrap().clone()
+                })
+                .with_tool(crate::agent::tools::Calc.spec()),
+        )
+    }
+
+    fn round(turn: usize) -> NodeId {
+        NodeId(format!("review/{turn}"))
+    }
+
+    fn answered(node: &NodeId, text: &str, actor: &str) -> JournalEvent {
+        JournalEvent::AgentAnswered {
+            node: node.clone(),
+            text: text.to_string(),
+            actor: actor.to_string(),
+        }
+    }
+
+    fn effect_rows(events: &[(Seq, JournalEvent)]) -> usize {
+        events
+            .iter()
+            .filter(|(_, e)| matches!(e, JournalEvent::EffectRecorded { .. }))
+            .count()
+    }
+
+    /// The core behavior: a tool-carrying human answer dispatches through the same
+    /// journaled pipeline, and the loop only completes on a tool-free round.
+    #[tokio::test]
+    async fn a_tool_carrying_answer_dispatches_and_the_loop_continues() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, calls) = recording_gateway().await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(tool_registry())
+            .with_tools(Arc::new(
+                ToolRegistry::default().with_tool(Arc::new(crate::agent::tools::Calc)),
+            ))
+            .with_clock(clock);
+        let graph = Graph {
+            nodes: vec![agent_node("review", "reviewer", QUESTION)],
+        };
+
+        // Round 0: ask, answer with a tool call.
+        let o1 = ex.start(run, &graph).await.expect("asks");
+        assert!(o1.paused.is_some(), "round 0 asks: {o1:?}");
+        journal
+            .append(
+                run,
+                answered(
+                    &round(0),
+                    r#"{"text":"i will add","tool_calls":[{"id":"t1","name":"calc","arguments":"{\"op\":\"add\",\"a\":2,\"b\":3}"}]}"#,
+                    "alice",
+                ),
+            )
+            .await
+            .unwrap();
+
+        // Drive 2: the call dispatches, then the human is asked again for round 1.
+        let o2 = ex.start(run, &graph).await.expect("drives");
+        assert!(
+            o2.paused.is_some() && o2.failed.is_none(),
+            "after dispatch the loop asks round 1: {o2:?}"
+        );
+        let events = journal.load(run).await.unwrap();
+        assert_eq!(
+            effect_rows(&events),
+            1,
+            "exactly one tool effect: {events:?}"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            0,
+            "no model tokens were spent on any of this"
+        );
+
+        // Round 1: plain final answer completes the node, today-shaped.
+        journal
+            .append(run, answered(&round(1), "The sum is 5.", "alice"))
+            .await
+            .unwrap();
+        let o3 = ex.start(run, &graph).await.expect("completes");
+        assert!(
+            o3.paused.is_none() && o3.failed.is_none(),
+            "a tool-free round completes: {o3:?}"
+        );
+        assert_eq!(
+            o3.outputs[&review()]["text"],
+            serde_json::json!("The sum is 5."),
+            "the final round's text IS the output"
+        );
+        assert_eq!(
+            o3.outputs[&review()]["actor"],
+            serde_json::json!("alice"),
+            "and it is attributed"
+        );
+    }
+
+    /// A plain-text answer from a tool-listed role is just today's final answer:
+    /// no JSON parsing, no round machinery — output shape verbatim.
+    #[tokio::test]
+    async fn a_plain_text_answer_is_todays_final_answer() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, _calls) = recording_gateway().await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(tool_registry())
+            .with_tools(Arc::new(
+                ToolRegistry::default().with_tool(Arc::new(crate::agent::tools::Calc)),
+            ))
+            .with_clock(clock);
+        let graph = Graph {
+            nodes: vec![agent_node("review", "reviewer", QUESTION)],
+        };
+
+        ex.start(run, &graph).await.expect("asks");
+        journal
+            .append(run, answered(&round(0), "Not an issue at all.", "alice"))
+            .await
+            .unwrap();
+        let o2 = ex.start(run, &graph).await.expect("completes");
+        assert!(
+            o2.paused.is_none() && o2.failed.is_none(),
+            "the tool-free round completes immediately: {o2:?}"
+        );
+        assert_eq!(
+            o2.outputs[&review()]["text"],
+            serde_json::json!("Not an issue at all.")
+        );
+        assert_eq!(o2.outputs[&review()]["actor"], serde_json::json!("alice"));
+        let events = journal.load(run).await.unwrap();
+        assert_eq!(
+            effect_rows(&events),
+            0,
+            "no tool was dispatched for prose: {events:?}"
+        );
+    }
+
+    /// JSON with an explicit empty `tool_calls` list is a deliberate "done": the
+    /// `text` key carries the final wording, like a model turn.
+    #[tokio::test]
+    async fn json_with_no_calls_is_a_final_answer_with_its_text_key() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, _calls) = recording_gateway().await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(tool_registry())
+            .with_tools(Arc::new(
+                ToolRegistry::default().with_tool(Arc::new(crate::agent::tools::Calc)),
+            ))
+            .with_clock(clock);
+        let graph = Graph {
+            nodes: vec![agent_node("review", "reviewer", QUESTION)],
+        };
+
+        ex.start(run, &graph).await.expect("asks");
+        journal
+            .append(
+                run,
+                answered(
+                    &round(0),
+                    r#"{"text":"Done checking.","tool_calls":[]}"#,
+                    "alice",
+                ),
+            )
+            .await
+            .unwrap();
+        let o2 = ex.start(run, &graph).await.expect("completes");
+        assert!(
+            o2.paused.is_none() && o2.failed.is_none(),
+            "completes on the empty call list: {o2:?}"
+        );
+        assert_eq!(
+            o2.outputs[&review()]["text"],
+            serde_json::json!("Done checking."),
+            "the text KEY's wording is the output, not the raw JSON"
+        );
+        assert_eq!(o2.outputs[&review()]["actor"], serde_json::json!("alice"));
+    }
+
+    /// The Mutation class goes through the same journaled dispatch — idempotency
+    /// keys and the SP-4 authorization gate included — so a human can write state
+    /// exactly as a model can.
+    #[tokio::test]
+    async fn a_mutation_call_dispatches_and_journals_like_a_model_call() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded2 = recorded.clone();
+        let mutation_registry = Arc::new(
+            Registry::default()
+                .with_agent(AgentDefinition {
+                    tools: vec!["record_note".into()],
+                    ..human_registry(None).agent("reviewer").unwrap().clone()
+                })
+                .with_tool(crate::agent::tools::RecordNote::new(recorded.clone()).spec()),
+        );
+        let (gw, _calls) = recording_gateway().await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(mutation_registry)
+            .with_tools(Arc::new(ToolRegistry::default().with_tool(Arc::new(
+                crate::agent::tools::RecordNote::new(recorded2),
+            ))))
+            .with_clock(clock);
+        let graph = Graph {
+            nodes: vec![agent_node("review", "reviewer", QUESTION)],
+        };
+
+        ex.start(run, &graph).await.expect("asks");
+        journal
+            .append(
+                run,
+                answered(
+                    &round(0),
+                    r#"{"text":"recording","tool_calls":[{"id":"t1","name":"record_note","arguments":"{\"note\":\"remember this\"}"}]}"#,
+                    "alice",
+                ),
+            )
+            .await
+            .unwrap();
+        let o2 = ex.start(run, &graph).await.expect("drives");
+        assert!(
+            o2.paused.is_some() && o2.failed.is_none(),
+            "the write dispatched and round 1 asks: {o2:?}"
+        );
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            1,
+            "the mutation actually ran, through the journaled pipeline"
+        );
+        journal
+            .append(run, answered(&round(1), "Done.", "alice"))
+            .await
+            .unwrap();
+        let o3 = ex.start(run, &graph).await.expect("completes");
+        assert!(
+            o3.paused.is_none() && o3.failed.is_none(),
+            "the final round completes: {o3:?}"
+        );
+        assert_eq!(o3.outputs[&review()]["text"], serde_json::json!("Done."));
+    }
+
+    /// A human who never stops calling tools hits the same step bound as a model
+    /// agent — `AgentMaxStepsExceeded`, journaled, not an infinite ask loop.
+    #[tokio::test]
+    async fn a_human_who_never_converges_hits_the_step_bound() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, _calls) = recording_gateway().await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(tool_registry())
+            .with_tools(Arc::new(
+                ToolRegistry::default().with_tool(Arc::new(crate::agent::tools::Calc)),
+            ))
+            .with_clock(clock)
+            .with_max_steps(2);
+        let graph = Graph {
+            nodes: vec![agent_node("review", "reviewer", QUESTION)],
+        };
+
+        ex.start(run, &graph).await.expect("asks round 0");
+        for turn in 0..2 {
+            journal
+                .append(
+                    run,
+                    answered(
+                        &round(turn),
+                        r#"{"text":"again","tool_calls":[{"id":"t1","name":"calc","arguments":"{\"op\":\"add\",\"a\":1,\"b\":1}"}]}"#,
+                        "alice",
+                    ),
+                )
+                .await
+                .unwrap();
+            let o = ex.start(run, &graph).await.expect("drives");
+            if turn == 0 {
+                assert!(
+                    o.paused.is_some() && o.failed.is_none(),
+                    "round 1 still asks: {o:?}"
+                );
+            } else {
+                let (node, message) = o
+                    .failed
+                    .clone()
+                    .unwrap_or_else(|| panic!("steps must fail: {o:?}"));
+                assert_eq!(node, review());
+                assert!(
+                    message.contains("max steps")
+                        || message.contains("AgentMaxStepsExceeded")
+                        || message.contains("steps"),
+                    "the loop names the step bound: {message}"
+                );
+            }
+        }
+    }
+
+    /// A tool failure ends the node, journaled, as on the model path.
+    #[tokio::test]
+    async fn a_failing_tool_call_fails_the_node() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, _calls) = recording_gateway().await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(tool_registry())
+            .with_tools(Arc::new(
+                ToolRegistry::default().with_tool(Arc::new(crate::agent::tools::Calc)),
+            ))
+            .with_clock(clock);
+        let graph = Graph {
+            nodes: vec![agent_node("review", "reviewer", QUESTION)],
+        };
+
+        ex.start(run, &graph).await.expect("asks");
+        journal
+            .append(
+                run,
+                answered(
+                    &round(0),
+                    r#"{"text":"bad args","tool_calls":[{"id":"t1","name":"calc","arguments":"{\"op\":\"add\"}"}]}"#,
+                    "alice",
+                ),
+            )
+            .await
+            .unwrap();
+        let o2 = ex.start(run, &graph).await.expect("drives");
+        assert!(o2.failed.is_some(), "a tool failure ends the node: {o2:?}");
+    }
+}
+
 /// AG-8 #140 — ask-once-per-loop (`GateSpec::HumanOnce`): the human is asked ONCE for the
 /// whole loop, at the Loop node's own id, and the free text they answer with is the stop
 /// condition every iteration is evaluated against.
