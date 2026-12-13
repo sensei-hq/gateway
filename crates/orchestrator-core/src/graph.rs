@@ -253,6 +253,14 @@ pub enum GateSpec {
         agent: crate::registry::AgentRef,
         stop_marker: String,
     },
+    /// AG-8 #140: ask-once-per-loop. A person is asked ONCE for the whole loop (at the
+    /// Loop node's own id, not a per-iteration `__gate__` path), and the free text
+    /// they answer with is the stop condition the loop re-evaluates against every
+    /// iteration's output — a substring read, like [`LoopGate::TextContains`], but
+    /// over the current iteration's output rather than a fixed answer.
+    HumanOnce {
+        agent: crate::registry::AgentRef,
+    },
     /// SP-6 s4. The `AgentRef` supplies the QUESTION (its `system_prompt` and activated
     /// skills) and the SLA (its `backed_by: human { timeout }`); the `menu` supplies the
     /// DECISION and lives on the graph, not the registry, so `validate_dag` can reject a
@@ -2765,7 +2773,7 @@ mod tests {
             .collect();
         assert_eq!(
             variants,
-            vec!["Pure", "Agent", "AgentReasoning", "Human"],
+            vec!["Pure", "Agent", "AgentReasoning", "HumanOnce", "Human"],
             "the variant scrape broke, or a gate kind was added/renamed — update this \
              expectation together with the feature doc"
         );

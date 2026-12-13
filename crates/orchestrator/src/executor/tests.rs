@@ -29406,6 +29406,267 @@ async fn a_budget_the_renderer_under_spends_is_refused_on_the_measured_cut() {
     );
 }
 
+/// AG-8 #140 — ask-once-per-loop (`GateSpec::HumanOnce`): the human is asked ONCE for the
+/// whole loop, at the Loop node's own id, and the free text they answer with is the stop
+/// condition every iteration is evaluated against.
+mod human_loop_gate_once {
+    use super::human_agent::{exec_at, human_registry};
+    use super::human_gate::at;
+    use super::*;
+    use crate::test_support::FakeClock;
+    use chrono::{Duration, Utc};
+
+    fn lp() -> NodeId {
+        NodeId("lp".into())
+    }
+
+    /// The `Loop` under test, gated by a human asked once per loop, `ModelCall` body on
+    /// the chain `"c"`.
+    fn once_loop_graph(max_iters: usize) -> Graph {
+        Graph {
+            nodes: vec![Node {
+                id: lp(),
+                kind: NodeKind::Loop {
+                    body: LoopBody::ModelCall { chain: "c".into() },
+                    input: serde_json::json!({ "prompt": "draft it" }),
+                    gate: GateSpec::HumanOnce {
+                        agent: AgentRef("reviewer".into()),
+                    },
+                    max_iters,
+                },
+                deps: vec![],
+            }],
+        }
+    }
+
+    /// A free-text answer for the loop-node ask: `LoopGateDecided` under the LOOP's id,
+    /// NOT under a `{loop}/{i}/__gate__` path — that is the whole point of asking once.
+    fn decided(text: &str, actor: &str) -> JournalEvent {
+        JournalEvent::LoopGateDecided {
+            node: lp(),
+            option: text.to_string(),
+            actor: actor.to_string(),
+        }
+    }
+
+    /// Every `LoopGateAwaited` this run journaled, in order.
+    fn asks(events: &[(Seq, JournalEvent)]) -> Vec<(NodeId, Option<chrono::DateTime<Utc>>)> {
+        events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                JournalEvent::LoopGateAwaited { node, deadline, .. } => {
+                    Some((node.clone(), *deadline))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// AG-8 #140 core: ONE ask, at the Loop's own id (not a per-iteration `__gate__`
+    /// path), with an empty menu and the role's SLA as the deadline.
+    #[tokio::test]
+    async fn asks_once_at_the_loop_id_and_pauses() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let (ex, _clock, _calls) = exec_at(
+            &journal,
+            human_registry(Some(Duration::hours(1))),
+            at(1_000),
+        )
+        .await;
+
+        let out = ex.start(run, &once_loop_graph(3)).await.expect("drives");
+        assert!(
+            out.paused.is_some() && out.failed.is_none(),
+            "the run pauses on the once-per-loop ask: {out:?}"
+        );
+
+        let events = journal.load(run).await.expect("journal loads");
+        let asked = asks(&events);
+        assert_eq!(asked.len(), 1, "exactly one ask, ever: {asked:?}");
+        assert_eq!(
+            asked[0].0,
+            lp(),
+            "at the Loop's own id, not a __gate__ path"
+        );
+        assert_eq!(
+            asked[0].1,
+            Some(at(1_000) + Duration::hours(1)),
+            "the role's SLA is the ask's deadline"
+        );
+    }
+
+    /// The answered condition governs every iteration: iteration outputs without the
+    /// marker run again; the first output carrying it converges the loop. And driving
+    /// through BOTH the first ask and later iterations writes no second ask.
+    #[tokio::test]
+    async fn the_named_condition_stops_the_loop_per_iteration() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, calls) = scripted_gateway(vec![
+            final_response("draft a"),
+            final_response("draft b DONE"),
+        ])
+        .await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(human_registry(Some(Duration::hours(1))))
+            .with_tools(Arc::new(ToolRegistry::default()))
+            .with_clock(clock);
+
+        let out1 = ex.start(run, &once_loop_graph(3)).await.expect("pauses");
+        assert!(out1.paused.is_some(), "first drive asks: {out1:?}");
+        journal
+            .append(run, decided("DONE", "jerry"))
+            .await
+            .expect("the answer lands");
+        let out2 = ex.start(run, &once_loop_graph(3)).await.expect("drives");
+        assert!(
+            out2.paused.is_none() && out2.failed.is_none(),
+            "the loop converges once the condition appears: {out2:?}"
+        );
+        let o = &out2.outputs[&lp()];
+        assert_eq!(o["converged"], true);
+        assert_eq!(o["iterations"], 2);
+        let events = journal.load(run).await.expect("loads");
+        assert_eq!(
+            asks(&events).len(),
+            1,
+            "still exactly one ask after the whole loop ran"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            2,
+            "two body calls, zero gate calls"
+        );
+    }
+
+    /// No marker ever appears: the loop runs to the cap, unconverged.
+    #[tokio::test]
+    async fn a_condition_that_never_appears_runs_to_the_cap() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, _calls) = scripted_gateway(vec![
+            final_response("draft a"),
+            final_response("draft b"),
+            final_response("draft c"),
+        ])
+        .await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(human_registry(Some(Duration::hours(1))))
+            .with_tools(Arc::new(ToolRegistry::default()))
+            .with_clock(clock);
+
+        ex.start(run, &once_loop_graph(3)).await.expect("pauses");
+        journal
+            .append(run, decided("DONE", "jerry"))
+            .await
+            .expect("the answer lands");
+        let out = ex.start(run, &once_loop_graph(3)).await.expect("drives");
+        let o = &out.outputs[&lp()];
+        assert_eq!(o["converged"], false, "no marker: still a capped loop");
+        assert_eq!(o["iterations"], 3);
+    }
+
+    /// An empty condition would stop every loop on iteration 0 — the same degenerate
+    /// reading `validate_dag` refuses for an empty marker. A journaled one fails the
+    /// loop loudly rather than converging for free.
+    #[tokio::test]
+    async fn an_empty_condition_fails_the_loop_loudly() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let (ex, _clock, _calls) = exec_at(
+            &journal,
+            human_registry(Some(Duration::hours(1))),
+            at(1_000),
+        )
+        .await;
+
+        ex.start(run, &once_loop_graph(3)).await.expect("pauses");
+        journal
+            .append(run, decided("", "jerry"))
+            .await
+            .expect("the empty answer lands");
+        let out = ex.start(run, &once_loop_graph(3)).await.expect("drives");
+        let (node, message) = out
+            .failed
+            .clone()
+            .unwrap_or_else(|| panic!("an empty condition must fail, not stop for free: {out:?}"));
+        assert_eq!(node, lp());
+        assert!(
+            message.contains("empty"),
+            "the failure names the empty condition: {message}"
+        );
+    }
+
+    /// An unanswered ask past the SLA fails the loop on the deadline.
+    #[tokio::test]
+    async fn an_unanswered_ask_fails_on_the_deadline() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let (ex, clock, _calls) = exec_at(
+            &journal,
+            human_registry(Some(Duration::hours(1))),
+            at(1_000),
+        )
+        .await;
+
+        ex.start(run, &once_loop_graph(3)).await.expect("pauses");
+        clock.set(at(1_000) + Duration::hours(1) + Duration::seconds(1));
+        let out = ex.start(run, &once_loop_graph(3)).await.expect("drives");
+        assert!(
+            out.failed.is_some(),
+            "past the SLA the ask expires and the loop fails: {out:?}"
+        );
+    }
+
+    /// A correction appended AFTER the settlement cannot move the loop either way:
+    /// the settled text still governs every later iteration.
+    #[tokio::test]
+    async fn a_correction_after_settlement_cannot_change_the_condition() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(at(1_000));
+        let (gw, _calls) =
+            scripted_gateway(vec![final_response("draft A"), final_response("still A")]).await;
+        let ex = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(human_registry(Some(Duration::hours(1))))
+            .with_tools(Arc::new(ToolRegistry::default()))
+            .with_clock(clock);
+
+        ex.start(run, &once_loop_graph(3)).await.expect("pauses");
+        journal
+            .append(run, decided("A", "jerry"))
+            .await
+            .expect("the answer lands");
+        let out1 = ex.start(run, &once_loop_graph(3)).await.expect("settles");
+        assert!(
+            out1.failed.is_none() && out1.paused.is_none(),
+            "settles and stops at iteration 0: {out1:?}"
+        );
+        journal
+            .append(run, decided("B", "jerry"))
+            .await
+            .expect("the correction lands");
+        let out2 = ex
+            .start(run, &once_loop_graph(3))
+            .await
+            .expect("replays settled");
+        // Still converged on the FIRST text: output 1 contains "A", not "B", and the
+        // settled row freezes that. A re-read would have continued instead.
+        let o = &out2.outputs[&NodeId("lp/0".into())];
+        assert_eq!(
+            o["text"], "draft A",
+            "the settled condition still governs the replay"
+        );
+        assert!(
+            out2.completed.contains(&lp()),
+            "the loop completed rather than continuing on the correction: {out2:?}"
+        );
+    }
+}
+
 /// AG-1 (gateway#85, SP-REG-2): the planner discovery tools are composed PER RUN, from the
 /// registry `Executor::pinned` pins — never at boot (spec `2026-09-15-sp-reg-programme-design.md`
 /// §3). Production wires a registry handle and no discovery tools of its own; these prove a

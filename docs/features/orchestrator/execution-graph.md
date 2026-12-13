@@ -67,7 +67,10 @@ source: crates/orchestrator*
 > **`Human { agent, menu }`** (SP-6 s4), where a PERSON picks from an enumerated
 > `menu: Vec<LoopGateOption { name, stops }>` at that same reserved path, once per
 > iteration, and the chosen option's `stops` is the decision (`true` converges, `false`
-> runs another iteration subject to `max_iters`).
+> runs another iteration subject to `max_iters`) — or
+> **`HumanOnce { agent }`** (AG-8 #140), where a PERSON is asked ONCE, at the Loop's own
+> id, for the free-text stop condition the loop re-evaluates against every iteration's
+> output.
 > <!-- /gate-spec-enumeration -->
 > It journals
 > `LoopGateAwaited{node,deadline,prompt,menu}` and pauses; a

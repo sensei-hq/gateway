@@ -1312,6 +1312,217 @@ impl Executor {
         }
     }
 
+    /// AG-8 #140 — the ask-ONCE-per-loop gate: a person names the STOP CONDITION for the
+    /// whole loop, once, in free text. The runner mirrors
+    /// [`run_human_loop_gate`](Self::run_human_loop_gate) step for step, with three
+    /// deliberate differences:
+    ///
+    /// 1. `node_id` is the LOOP node's own id, not the synthesized per-iteration
+    ///    `__gate__` path — one ask, one decision, one settlement for all iterations.
+    /// 2. The answer is free text evaluated against EACH iteration's output
+    ///    (`output["text"]` contains the condition), never resolved against a menu.
+    /// 3. There is no occupied-path guard in the NotYetAsking arm: the "occupant" a
+    ///    that guard refuses is another kind COMPLETING at the gate's id — but here
+    ///    the id IS the loop node, whose own start row proves nothing against it, so
+    ///    the guard would fail every gate.
+    ///
+    /// Termination and invariants are the same as the per-iteration twin's: the ask is
+    /// loud (no answer never converges), the deadline fails the loop before any
+    /// condition is read, and the settlement freezes the condition the drive that
+    /// honoured it read, so a later correction cannot move an iteration already paid
+    /// for.
+    pub(super) async fn run_human_loop_gate_once(
+        &self,
+        run: RunId,
+        node_id: &NodeId,
+        agent_ref: &AgentRef,
+        iteration_output: &serde_json::Value,
+        fold: &Fold,
+    ) -> Result<LoopGateStep, OrchestratorError> {
+        // 0. Failed gates stay failed — the shared arm, first.
+        if let Some(message) = self.gate_failure_by_id(node_id, fold) {
+            return Ok(LoopGateStep::Failed(message));
+        }
+
+        // 1. Settled: replay the frozen condition against THIS iteration's output.
+        if let Some(condition) = fold.loop_gate_settled_with(node_id) {
+            return self
+                .once_stop(run, node_id, condition, iteration_output)
+                .await;
+        }
+
+        // 2. The SLA, through the same seam (a model-backed role fails loudly here).
+        let timeout = match self.human_sla_for(agent_ref) {
+            Ok(t) => t,
+            Err(error) => {
+                return self
+                    .fail_loop_gate(run, node_id, format!("loop_gate: {error}"))
+                    .await;
+            }
+        };
+
+        // 3. Match on the shared wait state, like the per-iteration twin.
+        match self.wait_or_expire_by_id(node_id, timeout, fold) {
+            Err(message) => {
+                self.fail_loop_gate(run, node_id, format!("loop_gate: {message}"))
+                    .await
+            }
+            Ok(WaitState::Expired(deadline)) => {
+                self.fail_loop_gate(
+                    run,
+                    node_id,
+                    format!(
+                        "loop_gate: node {} passed its deadline {deadline}; the gate fails \
+                         on the deadline BEFORE any condition is read, so a condition that \
+                         had already landed does not authorize another iteration",
+                        node_id.0
+                    ),
+                )
+                .await
+            }
+            Ok(WaitState::NotYetAsking(fresh)) => {
+                // No occupied-path guard: see (3) above. The question is composed
+                // with the STATIC condition ask as input (author-scale, charged to
+                // the loud cap) and this FIRST iteration's output as run data.
+                let context = [(
+                    ContextKey(ITERATION_OUTPUT_KEY.into()),
+                    iteration_output.clone(),
+                )];
+                let question = match self.human_question_for(
+                    agent_ref,
+                    &serde_json::Value::String(GATE_ASK_ONCE.to_string()),
+                    &context,
+                ) {
+                    Ok((question, _)) => question,
+                    Err(error) => {
+                        return self
+                            .fail_loop_gate(run, node_id, format!("loop_gate: {error}"))
+                            .await;
+                    }
+                };
+                if question.authored_bytes > MAX_HUMAN_TEXT_BYTES {
+                    return self
+                        .fail_loop_gate(
+                            run,
+                            node_id,
+                            format!(
+                                "loop_gate: node {}'s authored prompt is {} bytes, over the \
+                                 {MAX_HUMAN_TEXT_BYTES}-byte limit — trim the gate role's \
+                                 system prompt and its skills. (The `## Context` section \
+                                 is this iteration's OUTPUT and truncates to its own \
+                                 {MAX_HUMAN_CONTEXT_BYTES}-byte budget instead.)",
+                                node_id.0, question.authored_bytes
+                            ),
+                        )
+                        .await;
+                }
+                let prompt = question.redact_and_clamp(
+                    |t| self.redact_text(t),
+                    MAX_HUMAN_TEXT_BYTES + MAX_HUMAN_CONTEXT_BYTES,
+                );
+                self.append(
+                    run,
+                    JournalEvent::LoopGateAwaited {
+                        node: node_id.clone(),
+                        deadline: fresh,
+                        prompt,
+                        menu: Vec::new(),
+                    },
+                )
+                .await?;
+                self.pause_gate_once(run, node_id, fresh).await
+            }
+            Ok(WaitState::Waiting(deadline)) => {
+                let Some(decision) = fold.loop_gate_decision_for(node_id) else {
+                    return self.pause_gate_once(run, node_id, deadline).await;
+                };
+                if decision.option.trim().is_empty() {
+                    return self
+                        .fail_loop_gate(
+                            run,
+                            node_id,
+                            format!(
+                                "loop_gate: node {} was given an empty stop condition, \
+                                 which appears in every output — the loop would stop on \
+                                 iteration 0 regardless of any output; name a marker",
+                                node_id.0
+                            ),
+                        )
+                        .await;
+                }
+                // Settle BEFORE `run_loop` spends anything on the strength of this
+                // answer: the settlement is the line after which a correction cannot
+                // move the condition.
+                self.append(
+                    run,
+                    JournalEvent::LoopGateSettled {
+                        node: node_id.clone(),
+                        option: decision.option.clone(),
+                    },
+                )
+                .await?;
+                if let Some(h) = &self.hooks {
+                    let actor = self.redact_text(decision.actor.clone());
+                    h.on_loop_gate_decided(run, node_id, &decision.option, &actor)
+                        .await;
+                    h.on_loop_gate_settled(run, node_id, &decision.option).await;
+                }
+                self.once_stop(run, node_id, &decision.option, iteration_output)
+                    .await
+            }
+        }
+    }
+
+    /// The once-gate's per-iteration read: stop iff THIS output's text carries the
+    /// journaled condition. An empty condition fails the loop loudly, journaled
+    /// (it would stop every loop on iteration 0); any other text is used as read.
+    async fn once_stop(
+        &self,
+        run: RunId,
+        node_id: &NodeId,
+        condition: &str,
+        iteration_output: &serde_json::Value,
+    ) -> Result<LoopGateStep, OrchestratorError> {
+        if condition.trim().is_empty() {
+            return self
+                .fail_loop_gate(
+                    run,
+                    node_id,
+                    format!(
+                        "loop_gate: node {} has an empty stop condition, which appears in \
+                         every output — name a marker",
+                        node_id.0
+                    ),
+                )
+                .await;
+        }
+        let stop = iteration_output
+            .get("text")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| t.contains(condition));
+        Ok(LoopGateStep::Decided { stop })
+    }
+
+    /// The once-gate's durable pause: one definition for both waiting arms, naming
+    /// what the person is expected to reply with — unlike [`pause_gate`](Self::pause_gate),
+    /// whose reason recites menus this gate has none of.
+    async fn pause_gate_once(
+        &self,
+        run: RunId,
+        node_id: &NodeId,
+        deadline: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<LoopGateStep, OrchestratorError> {
+        let reason = self.redact_text(format!(
+            "loop_gate: waiting for the stop condition on node {}{}",
+            node_id.0,
+            deadline
+                .map(|d| format!(" (deadline {d})"))
+                .unwrap_or_default()
+        ));
+        self.pause_awaiting(run, reason.clone(), deadline).await?;
+        Ok(LoopGateStep::Paused(reason))
+    }
+
     /// Resolve an option name against the menu this gate PUBLISHED, for the replay path.
     ///
     /// The step-1 counterpart of the live resolution inside
@@ -1579,6 +1790,10 @@ impl Executor {
 /// not an oversight — the seam has ONE `input` serving both `## Task` and the activation
 /// query, and splitting it in two is a change to s3's path as well. `Always` skills (the
 /// default, and what a gate role wants) are unaffected.
+///
+/// `GATE_ASK_ONCE` is AG-8 #140's static question for the ask-once gate: the free-text
+/// counterpart of [`gate_ask`], whose menu-derived input has no menu to draw from.
+const GATE_ASK_ONCE: &str = "Review the loop's first output above and name the marker — a short substring of the loop output — whose appearance should stop the loop. Reply with the marker text only.";
 fn gate_ask(menu: &[LoopGateOption]) -> String {
     let options = menu
         .iter()

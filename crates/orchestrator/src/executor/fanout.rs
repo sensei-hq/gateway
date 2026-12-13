@@ -718,6 +718,29 @@ impl Executor {
                         }
                     }
                 }
+                // AG-8 #140: a person names the stop condition for the WHOLE loop, once.
+                // Same machinery as the Human arm (step 0 failure, SLA, settlement,
+                // hooks) but the ask and decision live at the Loop node's own id, and the
+                // step's `stop` is re-evaluated against each iteration's output rather
+                // than being a fixed menu `stops`.
+                GateSpec::HumanOnce { agent } => {
+                    match self
+                        .run_human_loop_gate_once(run, &loop_node.id, agent, &output, fold)
+                        .await?
+                    {
+                        LoopGateStep::Decided { stop } => stop,
+                        LoopGateStep::Failed(message) => {
+                            let msg = format!(
+                                "loop {:?} human gate failed at iteration {i}: {message}",
+                                loop_node.id
+                            );
+                            return self.fail_loop(run, &loop_node.id, msg, fold).await;
+                        }
+                        LoopGateStep::Paused(reason) => {
+                            return Ok(NodeExec::Paused { reason });
+                        }
+                    }
+                }
             };
             if stop {
                 converged = true;
