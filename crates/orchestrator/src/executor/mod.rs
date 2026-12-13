@@ -1789,6 +1789,12 @@ impl Executor {
                 if let Some(over) = consolidate_compaction_target(graph, node) {
                     self.compact_map(run, over, &state.outcome).await?;
                 }
+                // AG-8 #149: a completed agent's pure model turns compact at
+                // the same completion point (a human-backed agent has none and
+                // is a no-op there).
+                if matches!(node.kind, NodeKind::Agent { .. }) {
+                    self.compact_agent(run, &node.id).await?;
+                }
             }
             NodeExec::Failed { message, output } => {
                 if let Some(output) = output {

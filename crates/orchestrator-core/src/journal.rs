@@ -226,6 +226,17 @@ pub enum JournalEvent {
         node: NodeId,
         children: Vec<CompactChild>,
     },
+    /// A completed `Agent` node's Pure model-turn `EffectRecorded` records were
+    /// compacted (AG-8 #149) once the agent completed: the turns collapse to a
+    /// small `{index, status, digest}` manifest (turn content stays addressable
+    /// in the CAS). Tool effects stay verbatim — their side effects must stay
+    /// addressable for reconcile-on-resume. The fold rebuilds the turns' memo
+    /// entries (as content refs) from this, so a compacted agent replays its
+    /// turns on resume without re-spending.
+    AgentCompacted {
+        node: NodeId,
+        turns: Vec<CompactChild>,
+    },
     /// A runtime graph expansion (§7.2/§7.6/§10.3): node `node` produced `subgraph`.
     /// Journaled BEFORE the nested graph is driven, so a crash mid-expansion resumes
     /// with the identical structure. The resume fold reconstructs the spliced graph

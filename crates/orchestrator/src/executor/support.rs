@@ -214,6 +214,32 @@ fn fold_one(fold: &mut Fold, seq: Seq, event: &JournalEvent) {
                 }
             }
         }
+        // AG-8 #149: the turn twin of `MapCompacted`. Each turn's memo entry
+        // is rebuilt at `effect_id(node, k, 0)` — the exact id the removed
+        // record carried — so a compacted agent replays its turns with no
+        // dispatch; the spend re-enters the ledger under the same keys. The
+        // LAST turn's output is the node's `node_last_output` (the same
+        // last-wins the deleted rows provided), and tool effects (the `k+1`
+        // ids) were never removed, so their rows still fold normally.
+        JournalEvent::AgentCompacted { node, turns } => {
+            for t in turns {
+                let eid = effect_id(&node.0, t.index as u64, 0);
+                if let Some(u) = t.usage {
+                    fold.usage.insert(eid.clone(), u);
+                }
+                if t.status == ChildStatus::Ok
+                    && let (Some(digest), Some(input_hash)) = (&t.digest, &t.input_hash)
+                {
+                    let output = EffectOutput::Ref(ContentRef {
+                        digest: digest.clone(),
+                        size: 0,
+                        summary: None,
+                    });
+                    fold.memo.insert(eid, (input_hash.clone(), output.clone()));
+                    node_last_output.insert(node.clone(), output);
+                }
+            }
+        }
         JournalEvent::PlanExpanded { node, subgraph, .. } => {
             fold.expansions.insert(node.clone(), subgraph.clone());
         }
