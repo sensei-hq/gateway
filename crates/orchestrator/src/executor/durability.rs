@@ -143,15 +143,31 @@ impl Executor {
         outcome: &RunOutcome,
         fold: &super::Fold,
     ) -> Result<(), OrchestratorError> {
-        let seq = self
+        let events = self
             .journal
             .load(run)
             .await
-            .map_err(OrchestratorError::Journal)?
+            .map_err(OrchestratorError::Journal)?;
+        let seq = events.iter().map(|(seq, _)| *seq).max().unwrap_or(0);
+        // AG-8 #148: reach the fold this snapshot must store. `fold` is the
+        // DRIVE-START fold (shared immutably, never mutated by the drive), so
+        // it covers only through `covered_seq` — fold this drive's own journaled
+        // events past that point onto a clone. The delta is the drive's live
+        // events, small by construction; the load itself is the pre-existing
+        // one this function already paid for `seq`.
+        let mut snapshot_fold = fold.clone();
+        let covered = fold.covered_seq;
+        let delta: Vec<_> = events
             .iter()
-            .map(|(seq, _)| *seq)
-            .max()
-            .unwrap_or(0);
+            .filter(|(s, _)| covered.is_none_or(|c| *s > c))
+            .cloned()
+            .collect();
+        super::support::fold_into(&mut snapshot_fold, &delta);
+        let state = serde_json::to_value(&snapshot_fold).map_err(|e| {
+            OrchestratorError::Journal(orchestrator_core::JournalError::Backend(format!(
+                "snapshot state for {run:?} does not serialize: {e}"
+            )))
+        })?;
         let mut outputs = Vec::with_capacity(outcome.outputs.len());
         for (node, value) in &outcome.outputs {
             outputs.push((node.clone(), self.split_output(value).await?));
@@ -169,6 +185,12 @@ impl Executor {
             // AG-12: the money half, same live-inclusive total the money gate reads.
             spent_micro_usd: fold.money_spent(),
             money_budget_micro_usd: fold.money_budget(),
+            // The executor version fences a tail resume (AG-8 #148) — and a
+            // same-binary writer always sets it, so an empty version means a
+            // pre-#148 row and refuses (in `snapshot_tail_fold`) rather than
+            // resuming across a seam.
+            version: self.version.clone(),
+            state: Some(state),
         };
         self.journal
             .snapshot(run, snap)

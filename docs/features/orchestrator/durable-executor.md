@@ -95,6 +95,16 @@ and
   then drives the tail — replaying the completed prefix with **no gateway call
   and no duplicate journal events**, and appending `RunCompleted` once.
 
+With a stateful round-boundary `Snapshot` (AG-8 #148), the
+partial resume skips the full load: it parses the snapshot's serialized fold
+(the whole resume state at the snapshot `Seq`), fences on the snapshot's
+recorded version, and folds only the journal tail past it — producing an
+identical fold. A snapshot without state (pre-#148 or an unsupported backend)
+falls back to the full fold; a state that does not parse, or whose coverage
+disagrees with its `seq`, fails loud. Snapshots are written at every
+round boundary with the fold folded through that moment, so the stored state
+is exact at its `seq` and stable across the crash seam.
+
 Journal `append` errors are **strict**: a backend write failure aborts the run
 loudly as `OrchestratorError::Journal`, never swallowed. Node failures are both
 journaled (`NodeFailed`) and surfaced in `RunOutcome.failed`, halting the run.

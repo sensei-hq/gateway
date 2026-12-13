@@ -67,476 +67,487 @@ pub(crate) fn consolidate_compaction_target<'g>(
 /// and the completed-node order (used only to reconstruct a terminal outcome). A
 /// `MapCompacted` manifest rebuilds its children's memo entries as content refs
 /// (§5.3), so a compacted Map replays without re-spending.
-pub(crate) fn fold_journal(
-    events: &[(Seq, JournalEvent)],
-) -> (Fold, HashMap<NodeId, EffectOutput>, Vec<NodeId>) {
+pub(crate) fn fold_journal(events: &[(Seq, JournalEvent)]) -> Fold {
     let mut fold = Fold::default();
-    let mut node_last_output: HashMap<NodeId, EffectOutput> = HashMap::new();
-    let mut completed: Vec<NodeId> = Vec::new();
+    fold_into(&mut fold, events);
+    fold
+}
+
+/// Fold `events` onto an existing [`Fold`] — the incremental kernel under
+/// [`fold_journal`] (AG-8 #148). A tail-only resume parses a snapshot's stored
+/// fold and folds the tail onto it; idempotency is per-arm (keyed inserts,
+/// first-wins stores), so folding the same events twice changes nothing.
+pub(crate) fn fold_into(fold: &mut Fold, events: &[(Seq, JournalEvent)]) {
     for (seq, event) in events {
-        match event {
-            JournalEvent::EffectRecorded {
-                node,
-                effect_id,
-                input_hash,
-                output,
-                observation,
-                usage,
-                ..
-            } => {
-                fold.memo
-                    .insert(effect_id.clone(), (input_hash.clone(), output.clone()));
-                node_last_output.insert(node.clone(), output.clone());
-                // §7.1: an Observation's latest record wins its freshness slot, so
-                // a stale re-read (which appends a fresh record) supersedes.
-                if let Some(meta) = observation {
-                    fold.observations.insert(effect_id.clone(), meta.clone());
+        fold.covered_seq = Some(fold.covered_seq.map_or(*seq, |c| c.max(*seq)));
+        fold_one(fold, *seq, event);
+    }
+}
+
+fn fold_one(fold: &mut Fold, seq: Seq, event: &JournalEvent) {
+    let node_last_output = &mut fold.node_last_output;
+    let completed = &mut fold.completed_order;
+    match event {
+        JournalEvent::EffectRecorded {
+            node,
+            effect_id,
+            input_hash,
+            output,
+            observation,
+            usage,
+            ..
+        } => {
+            fold.memo
+                .insert(effect_id.clone(), (input_hash.clone(), output.clone()));
+            node_last_output.insert(node.clone(), output.clone());
+            // §7.1: an Observation's latest record wins its freshness slot, so
+            // a stale re-read (which appends a fresh record) supersedes.
+            if let Some(meta) = observation {
+                fold.observations.insert(effect_id.clone(), meta.clone());
+            }
+            // SP-DATA-5: keyed by effect id, NOT summed over events — the
+            // two-phase Mutation path can append a second `EffectRecorded` for
+            // one effect_id (an in-doubt `Confirmed` reconcile); an `insert`
+            // here overwrites that duplicate rather than double-counting it, so
+            // folding stays idempotent across any number of resumes.
+            if let Some(u) = usage {
+                fold.usage.insert(effect_id.clone(), *u);
+            }
+        }
+        JournalEvent::NodeStarted { node } => {
+            fold.started.insert(node.clone());
+        }
+        JournalEvent::NodeCompleted { node } => {
+            fold.completed.insert(node.clone());
+            completed.push(node.clone());
+        }
+        // SP-6 s1 (whole-slice review): the recorded failure of a node, folded so a
+        // node kind that is TERMINAL on failure can read its own verdict back instead
+        // of re-deriving it. Nothing else consults `fold.failed`, and that is the
+        // point: a `NodeFailed` does NOT make a node terminal in general — a
+        // `ModelCall`/`Agent` whose provider died re-attempts on resume, and there are
+        // tests that require exactly that. FIRST wins, so the verdict a resume reads is
+        // the one the run actually stopped on.
+        JournalEvent::NodeFailed { node, error } => {
+            fold.failed.entry(node.clone()).or_insert(error.clone());
+            // SP-6 s4 review: the SET beside the first-wins verdict. `failed` answers
+            // "what did this run stop on"; this answers "is this exact row already
+            // written", which is the only question an idempotent append may ask. See
+            // `Fold::failure_messages`.
+            fold.failure_messages
+                .entry(node.clone())
+                .or_default()
+                .insert(error.clone());
+            // SP-OPS-1.3: count ROWS, not distinct messages. The bound on the
+            // transient-retry loop is read from here precisely because the two maps
+            // above both collapse a provider that fails identically every time.
+            *fold.attempts.entry(node.clone()).or_insert(0) += 1;
+        }
+        // The cascade-skip record, folded so `cascade_skip_from` appends each node's
+        // `NodeSkipped` at most once ACROSS drives. It was a `_` catch-all until the
+        // SP-6 s4 review measured a terminally-failed-but-still-resumable run growing
+        // by one row per hard dependent per wake — the same bounded-growth class as
+        // the `NodeFailed` arm above, one edge further out. Read only by that guard;
+        // it does not make a node terminal (`ready_nodes` works off the per-drive
+        // `DriveState`, which is rebuilt from the graph every time).
+        JournalEvent::NodeSkipped { node } => {
+            fold.skipped.insert(node.clone());
+        }
+        // The intent phase of a two-phase Mutation (§7.3). An effect id in
+        // `intents` with no matching `EffectRecorded` is in-doubt on resume.
+        JournalEvent::EffectIntent {
+            effect_id,
+            idempotency_key,
+            ..
+        } => {
+            fold.intents
+                .insert(effect_id.clone(), idempotency_key.clone());
+        }
+        // A blackboard publish (§8): fold it so a resume rehydrates the store
+        // (as refs, no blob load) and the publish-guard skips re-publishing.
+        JournalEvent::ContextWrite {
+            scope,
+            key,
+            content,
+            summary,
+            ..
+        } => {
+            fold.context.insert(
+                (scope.clone(), key.clone()),
+                ContextRef {
+                    key: key.clone(),
+                    scope: scope.clone(),
+                    content: content.clone(),
+                    summary: summary.clone(),
+                },
+            );
+        }
+        JournalEvent::MapCompacted { node, children } => {
+            for c in children {
+                let child = NodeId(format!("{}/{}", node.0, c.index));
+                // SP-DATA-5: the compacted child's spend re-enters the ledger
+                // under the SAME key its deleted `EffectRecorded` used —
+                // `effect_id(child, 0, 0)`, exactly the id the memo below
+                // reconstructs. Keying (rather than accumulating) is what keeps
+                // folding idempotent: fold the same `MapCompacted` twice and the
+                // second `insert` overwrites the first, so it counts ONCE; and if
+                // a child's own record somehow survived alongside the manifest,
+                // the identical key still counts it once rather than twice. This
+                // is the same argument that makes `EffectRecorded`'s own
+                // `usage.insert` safe against a duplicate `Confirmed` reconcile.
+                if let Some(u) = c.usage {
+                    fold.usage.insert(effect_id(&child.0, 0, 0), u);
                 }
-                // SP-DATA-5: keyed by effect id, NOT summed over events — the
-                // two-phase Mutation path can append a second `EffectRecorded` for
-                // one effect_id (an in-doubt `Confirmed` reconcile); an `insert`
-                // here overwrites that duplicate rather than double-counting it, so
-                // folding stays idempotent across any number of resumes.
-                if let Some(u) = usage {
-                    fold.usage.insert(effect_id.clone(), *u);
+                if c.status == ChildStatus::Ok
+                    && let (Some(digest), Some(input_hash)) = (&c.digest, &c.input_hash)
+                {
+                    let output = EffectOutput::Ref(ContentRef {
+                        digest: digest.clone(),
+                        size: 0,
+                        summary: None,
+                    });
+                    fold.memo.insert(
+                        effect_id(&child.0, 0, 0),
+                        (input_hash.clone(), output.clone()),
+                    );
+                    node_last_output.insert(child, output);
                 }
             }
-            JournalEvent::NodeStarted { node } => {
-                fold.started.insert(node.clone());
-            }
-            JournalEvent::NodeCompleted { node } => {
-                fold.completed.insert(node.clone());
-                completed.push(node.clone());
-            }
-            // SP-6 s1 (whole-slice review): the recorded failure of a node, folded so a
-            // node kind that is TERMINAL on failure can read its own verdict back instead
-            // of re-deriving it. Nothing else consults `fold.failed`, and that is the
-            // point: a `NodeFailed` does NOT make a node terminal in general — a
-            // `ModelCall`/`Agent` whose provider died re-attempts on resume, and there are
-            // tests that require exactly that. FIRST wins, so the verdict a resume reads is
-            // the one the run actually stopped on.
-            JournalEvent::NodeFailed { node, error } => {
-                fold.failed.entry(node.clone()).or_insert(error.clone());
-                // SP-6 s4 review: the SET beside the first-wins verdict. `failed` answers
-                // "what did this run stop on"; this answers "is this exact row already
-                // written", which is the only question an idempotent append may ask. See
-                // `Fold::failure_messages`.
-                fold.failure_messages
-                    .entry(node.clone())
-                    .or_default()
-                    .insert(error.clone());
-                // SP-OPS-1.3: count ROWS, not distinct messages. The bound on the
-                // transient-retry loop is read from here precisely because the two maps
-                // above both collapse a provider that fails identically every time.
-                *fold.attempts.entry(node.clone()).or_insert(0) += 1;
-            }
-            // The cascade-skip record, folded so `cascade_skip_from` appends each node's
-            // `NodeSkipped` at most once ACROSS drives. It was a `_` catch-all until the
-            // SP-6 s4 review measured a terminally-failed-but-still-resumable run growing
-            // by one row per hard dependent per wake — the same bounded-growth class as
-            // the `NodeFailed` arm above, one edge further out. Read only by that guard;
-            // it does not make a node terminal (`ready_nodes` works off the per-drive
-            // `DriveState`, which is rebuilt from the graph every time).
-            JournalEvent::NodeSkipped { node } => {
-                fold.skipped.insert(node.clone());
-            }
-            // The intent phase of a two-phase Mutation (§7.3). An effect id in
-            // `intents` with no matching `EffectRecorded` is in-doubt on resume.
-            JournalEvent::EffectIntent {
-                effect_id,
-                idempotency_key,
-                ..
-            } => {
-                fold.intents
-                    .insert(effect_id.clone(), idempotency_key.clone());
-            }
-            // A blackboard publish (§8): fold it so a resume rehydrates the store
-            // (as refs, no blob load) and the publish-guard skips re-publishing.
-            JournalEvent::ContextWrite {
-                scope,
-                key,
-                content,
-                summary,
-                ..
-            } => {
-                fold.context.insert(
-                    (scope.clone(), key.clone()),
-                    ContextRef {
-                        key: key.clone(),
-                        scope: scope.clone(),
-                        content: content.clone(),
-                        summary: summary.clone(),
-                    },
-                );
-            }
-            JournalEvent::MapCompacted { node, children } => {
-                for c in children {
-                    let child = NodeId(format!("{}/{}", node.0, c.index));
-                    // SP-DATA-5: the compacted child's spend re-enters the ledger
-                    // under the SAME key its deleted `EffectRecorded` used —
-                    // `effect_id(child, 0, 0)`, exactly the id the memo below
-                    // reconstructs. Keying (rather than accumulating) is what keeps
-                    // folding idempotent: fold the same `MapCompacted` twice and the
-                    // second `insert` overwrites the first, so it counts ONCE; and if
-                    // a child's own record somehow survived alongside the manifest,
-                    // the identical key still counts it once rather than twice. This
-                    // is the same argument that makes `EffectRecorded`'s own
-                    // `usage.insert` safe against a duplicate `Confirmed` reconcile.
-                    if let Some(u) = c.usage {
-                        fold.usage.insert(effect_id(&child.0, 0, 0), u);
-                    }
-                    if c.status == ChildStatus::Ok
-                        && let (Some(digest), Some(input_hash)) = (&c.digest, &c.input_hash)
-                    {
-                        let output = EffectOutput::Ref(ContentRef {
-                            digest: digest.clone(),
-                            size: 0,
-                            summary: None,
-                        });
-                        fold.memo.insert(
-                            effect_id(&child.0, 0, 0),
-                            (input_hash.clone(), output.clone()),
-                        );
-                        node_last_output.insert(child, output);
-                    }
-                }
-            }
-            JournalEvent::PlanExpanded { node, subgraph, .. } => {
-                fold.expansions.insert(node.clone(), subgraph.clone());
-            }
-            JournalEvent::PlannerSelected { node, agent } => {
-                fold.selections.insert(node.clone(), agent.clone());
-            }
-            // SP-6 s1: an EXPLICIT arm, never the `_` catch-all below — a
-            // silently-swallowed `SignalReceived` would mean a node that can never be
-            // signalled, and it would compile perfectly. LAST wins: `insert` overwrites,
-            // so an operator can correct a mistaken decision before the run resumes.
-            JournalEvent::SignalReceived { node, payload } => {
-                fold.signals.insert(node.clone(), payload.clone());
-                fold.decision_seqs.insert(node.clone(), *seq);
-                fold.decision_rows
-                    .insert(*seq, DecisionContent::Signal(payload.clone()));
-            }
-            // AG-8 #136: the keyed counterpart — EXPLICIT for the same reason as
-            // above (a silently-swallowed keyed signal would mean a node that can
-            // never be answered by its business key). LAST wins per key.
-            JournalEvent::SignalReceivedKey { key, payload } => {
-                fold.keyed_signals.insert(key.clone(), payload.clone());
-                fold.keyed_decision_seqs.insert(key.clone(), *seq);
-                fold.decision_rows
-                    .insert(*seq, DecisionContent::Signal(payload.clone()));
-            }
-            // SP-6 s1: also EXPLICIT, for the same reason. FIRST wins —
-            // `entry().or_insert()`, NOT `insert` — the opposite asymmetry from
-            // `SignalReceived` above and deliberately so: overwriting here would let a
-            // later `SignalAwaited` push the deadline forward on every resume, so a run
-            // force-woken every ten minutes with a one-hour timeout would NEVER expire.
-            JournalEvent::SignalAwaited {
-                node,
-                deadline: Some(d),
-            } => {
-                fold.deadlines.entry(node.clone()).or_insert(Some(*d));
-                fold.signal_asks.insert(node.clone());
-            }
-            // The deadline-LESS gate. `None` is folded as a REAL value, not dropped: the
-            // map's key answers "has this node begun waiting?", which is a different
-            // question from "by when?". Whole-slice review I1 — the arm used to be an
-            // empty `{}`, which made the node's first-execution branch fire on EVERY
-            // drive and re-journal `SignalAwaited` each time. First-wins is unchanged;
-            // only what is remembered got wider.
-            JournalEvent::SignalAwaited {
-                node,
-                deadline: None,
-            } => {
-                fold.deadlines.entry(node.clone()).or_insert(None);
-                fold.signal_asks.insert(node.clone());
-            }
-            // Both `SignalAwaited` arms above also record this node in `signal_asks`, the
-            // per-kind counterpart of `menus`/`agent_prompts`. It is a SET rather than an
-            // `or_insert` of a value because this event carries nothing beyond the deadline
-            // (which belongs in the shared map), and set membership is idempotent, so
-            // first-wins and last-wins coincide.
-            // SP-6 s2: the ask. Deliberately EXPLICIT rather than folded with
-            // `SignalAwaited` by a catch-all — the menu has no analogue there, and a
-            // catch-all would silently absorb a future variant.
-            //
-            // FIRST wins for BOTH the deadline and the menu (`entry().or_insert`, never
-            // `insert`). For the deadline that is s1's never-expires fix. For the menu it
-            // is the §4 rule: a human was shown a menu, and a later ask must not change
-            // what their answer meant.
-            JournalEvent::GateAwaited {
-                node,
-                deadline,
-                options,
-            } => {
-                fold.deadlines.entry(node.clone()).or_insert(*deadline);
-                fold.menus.entry(node.clone()).or_insert(options.clone());
-            }
-            // SP-6 s2: the answer. LAST wins (`insert` overwrites) — an operator can
-            // correct a mistaken decision while the run is still paused.
-            JournalEvent::GateDecided {
-                node,
-                option,
-                actor,
-                note,
-            } => {
-                let decision = GateDecision {
+        }
+        JournalEvent::PlanExpanded { node, subgraph, .. } => {
+            fold.expansions.insert(node.clone(), subgraph.clone());
+        }
+        JournalEvent::PlannerSelected { node, agent } => {
+            fold.selections.insert(node.clone(), agent.clone());
+        }
+        // SP-6 s1: an EXPLICIT arm, never the `_` catch-all below — a
+        // silently-swallowed `SignalReceived` would mean a node that can never be
+        // signalled, and it would compile perfectly. LAST wins: `insert` overwrites,
+        // so an operator can correct a mistaken decision before the run resumes.
+        JournalEvent::SignalReceived { node, payload } => {
+            fold.signals.insert(node.clone(), payload.clone());
+            fold.decision_seqs.insert(node.clone(), seq);
+            fold.decision_rows
+                .insert(seq, DecisionContent::Signal(payload.clone()));
+        }
+        // AG-8 #136: the keyed counterpart — EXPLICIT for the same reason as
+        // above (a silently-swallowed keyed signal would mean a node that can
+        // never be answered by its business key). LAST wins per key.
+        JournalEvent::SignalReceivedKey { key, payload } => {
+            fold.keyed_signals.insert(key.clone(), payload.clone());
+            fold.keyed_decision_seqs.insert(key.clone(), seq);
+            fold.decision_rows
+                .insert(seq, DecisionContent::Signal(payload.clone()));
+        }
+        // SP-6 s1: also EXPLICIT, for the same reason. FIRST wins —
+        // `entry().or_insert()`, NOT `insert` — the opposite asymmetry from
+        // `SignalReceived` above and deliberately so: overwriting here would let a
+        // later `SignalAwaited` push the deadline forward on every resume, so a run
+        // force-woken every ten minutes with a one-hour timeout would NEVER expire.
+        JournalEvent::SignalAwaited {
+            node,
+            deadline: Some(d),
+        } => {
+            fold.deadlines.entry(node.clone()).or_insert(Some(*d));
+            fold.signal_asks.insert(node.clone());
+        }
+        // The deadline-LESS gate. `None` is folded as a REAL value, not dropped: the
+        // map's key answers "has this node begun waiting?", which is a different
+        // question from "by when?". Whole-slice review I1 — the arm used to be an
+        // empty `{}`, which made the node's first-execution branch fire on EVERY
+        // drive and re-journal `SignalAwaited` each time. First-wins is unchanged;
+        // only what is remembered got wider.
+        JournalEvent::SignalAwaited {
+            node,
+            deadline: None,
+        } => {
+            fold.deadlines.entry(node.clone()).or_insert(None);
+            fold.signal_asks.insert(node.clone());
+        }
+        // Both `SignalAwaited` arms above also record this node in `signal_asks`, the
+        // per-kind counterpart of `menus`/`agent_prompts`. It is a SET rather than an
+        // `or_insert` of a value because this event carries nothing beyond the deadline
+        // (which belongs in the shared map), and set membership is idempotent, so
+        // first-wins and last-wins coincide.
+        // SP-6 s2: the ask. Deliberately EXPLICIT rather than folded with
+        // `SignalAwaited` by a catch-all — the menu has no analogue there, and a
+        // catch-all would silently absorb a future variant.
+        //
+        // FIRST wins for BOTH the deadline and the menu (`entry().or_insert`, never
+        // `insert`). For the deadline that is s1's never-expires fix. For the menu it
+        // is the §4 rule: a human was shown a menu, and a later ask must not change
+        // what their answer meant.
+        JournalEvent::GateAwaited {
+            node,
+            deadline,
+            options,
+        } => {
+            fold.deadlines.entry(node.clone()).or_insert(*deadline);
+            fold.menus.entry(node.clone()).or_insert(options.clone());
+        }
+        // SP-6 s2: the answer. LAST wins (`insert` overwrites) — an operator can
+        // correct a mistaken decision while the run is still paused.
+        JournalEvent::GateDecided {
+            node,
+            option,
+            actor,
+            note,
+        } => {
+            let decision = GateDecision {
+                option: option.clone(),
+                actor: actor.clone(),
+                note: note.clone(),
+            };
+            fold.decision_rows
+                .insert(seq, DecisionContent::Gate(decision.clone()));
+            fold.gate_decisions.insert(node.clone(), decision);
+            fold.decision_seqs.insert(node.clone(), seq);
+        }
+        // SP-6 s3: the ask. EXPLICIT, never folded by a catch-all — a catch-all
+        // silently absorbing a new variant is how this codebase has shipped fold bugs.
+        //
+        // FIRST wins for BOTH the deadline and the prompt (`entry().or_insert`).
+        // The deadline goes into the SHARED map because `wait_or_expire` reads
+        // `deadline_for` and knows nothing about which kind recorded it. That makes
+        // this the THIRD writer of `Fold::deadlines` (after `SignalAwaited` and
+        // `GateAwaited`; SP-6 s4's `LoopGateAwaited`, two arms below, is the FOURTH).
+        // When a FIFTH is added, update the writer lists on `Fold::deadlines` and
+        // `Fold::deadline_for`, and give it a kind-specific record of its own plus
+        // the missing-ask arm that reads it — every reader of this map reasons from
+        // an explicit enumeration of these writers: `run_await_signal`,
+        // `run_human_gate`, `run_human_agent`, and s4's `run_human_loop_gate`.
+        //
+        // And the enumeration is restated OUTSIDE those arms, not only in them: FOUR
+        // `..._fails_loudly` kind-swap tests in `tests.rs`, one per kind, spell out the
+        // writer list in their rustdoc to explain why their arm is reachable at all;
+        // `human.rs`'s module header counts the kinds; and `durable-journal.md` states
+        // it for the feature docs. (There were only three of those tests until the s4
+        // review added `a_loop_gate_that_recorded_a_wait_without_a_menu_fails_loudly` —
+        // s3 shipped ITS copy missing and review found it, then s4 shipped the same
+        // way, so this sentence overstated what the suite held for two slices running.)
+        //
+        // s4's Task 4 updated the three arms and left every one of those sites saying
+        // THREE; its whole-slice review caught that, and the Tasks 6+7 review then
+        // found four more that had only become stale once the fourth EXECUTING kind
+        // landed. So the instruction is
+        // `rg -in 'all (THREE|FOUR|FIVE)|(three|four|five) waiting kinds' crates docs`
+        // and fix the WHOLE set — updating only the arms is how this went stale.
+        //
+        // `deadline` is folded THROUGH, `None` included — never `if
+        // deadline.is_some()`. The key alone answers "has this node begun asking?",
+        // and `AgentBacking::Human { timeout: None }` is a real configuration, so
+        // dropping the `None` would make an indefinite human agent re-ask on every
+        // drive (s1 shipped exactly that bug on the `SignalAwaited` arm above).
+        JournalEvent::AgentAwaited {
+            node,
+            deadline,
+            prompt,
+        } => {
+            fold.deadlines.entry(node.clone()).or_insert(*deadline);
+            fold.agent_prompts
+                .entry(node.clone())
+                .or_insert(prompt.clone());
+        }
+        // SP-6 s3: the answer. LAST wins (`insert` overwrites).
+        JournalEvent::AgentAnswered { node, text, actor } => {
+            let answer = AgentAnswer {
+                text: text.clone(),
+                actor: actor.clone(),
+            };
+            fold.decision_rows
+                .insert(seq, DecisionContent::Agent(answer.clone()));
+            fold.agent_answers.insert(node.clone(), answer);
+            fold.decision_seqs.insert(node.clone(), seq);
+        }
+        // SP-6 s4: the ask. EXPLICIT, never folded by a catch-all.
+        //
+        // FIRST wins for the deadline, the prompt AND the menu (`entry().or_insert`).
+        // This is the FOURTH writer of the SHARED `Fold::deadlines` map, after
+        // `SignalAwaited`, `GateAwaited` and `AgentAwaited` — the writer lists on
+        // `Fold::deadlines` and `Fold::deadline_for` name it, and the arm that reads
+        // its kind-specific record is `run_human_loop_gate`'s missing-MENU arm (this
+        // kind's version of the missing-ask guard: it reads `Fold::loop_gate_menu_for`,
+        // which answers "did the LOOP GATE kind begin here?" and hands back the menu
+        // the decision must be validated against in the same call).
+        //
+        // `deadline` is folded THROUGH, `None` included. A role with
+        // `backed_by: human { timeout: None }` gating a loop is a real configuration,
+        // and dropping the `None` would make it re-journal `LoopGateAwaited` on every
+        // drive — the bug s1 shipped on the `SignalAwaited` arm.
+        JournalEvent::LoopGateAwaited {
+            node,
+            deadline,
+            prompt,
+            menu,
+        } => {
+            fold.deadlines.entry(node.clone()).or_insert(*deadline);
+            fold.loop_gate_asks
+                .entry(node.clone())
+                .or_insert(LoopGateAsk {
+                    prompt: prompt.clone(),
+                    menu: menu.clone(),
+                });
+        }
+        // SP-6 s4: the decision. LAST wins (`insert` overwrites).
+        JournalEvent::LoopGateDecided {
+            node,
+            option,
+            actor,
+        } => {
+            fold.loop_gate_decisions.insert(
+                node.clone(),
+                LoopGateDecision {
                     option: option.clone(),
                     actor: actor.clone(),
-                    note: note.clone(),
-                };
-                fold.decision_rows
-                    .insert(*seq, DecisionContent::Gate(decision.clone()));
-                fold.gate_decisions.insert(node.clone(), decision);
-                fold.decision_seqs.insert(node.clone(), *seq);
-            }
-            // SP-6 s3: the ask. EXPLICIT, never folded by a catch-all — a catch-all
-            // silently absorbing a new variant is how this codebase has shipped fold bugs.
-            //
-            // FIRST wins for BOTH the deadline and the prompt (`entry().or_insert`).
-            // The deadline goes into the SHARED map because `wait_or_expire` reads
-            // `deadline_for` and knows nothing about which kind recorded it. That makes
-            // this the THIRD writer of `Fold::deadlines` (after `SignalAwaited` and
-            // `GateAwaited`; SP-6 s4's `LoopGateAwaited`, two arms below, is the FOURTH).
-            // When a FIFTH is added, update the writer lists on `Fold::deadlines` and
-            // `Fold::deadline_for`, and give it a kind-specific record of its own plus
-            // the missing-ask arm that reads it — every reader of this map reasons from
-            // an explicit enumeration of these writers: `run_await_signal`,
-            // `run_human_gate`, `run_human_agent`, and s4's `run_human_loop_gate`.
-            //
-            // And the enumeration is restated OUTSIDE those arms, not only in them: FOUR
-            // `..._fails_loudly` kind-swap tests in `tests.rs`, one per kind, spell out the
-            // writer list in their rustdoc to explain why their arm is reachable at all;
-            // `human.rs`'s module header counts the kinds; and `durable-journal.md` states
-            // it for the feature docs. (There were only three of those tests until the s4
-            // review added `a_loop_gate_that_recorded_a_wait_without_a_menu_fails_loudly` —
-            // s3 shipped ITS copy missing and review found it, then s4 shipped the same
-            // way, so this sentence overstated what the suite held for two slices running.)
-            //
-            // s4's Task 4 updated the three arms and left every one of those sites saying
-            // THREE; its whole-slice review caught that, and the Tasks 6+7 review then
-            // found four more that had only become stale once the fourth EXECUTING kind
-            // landed. So the instruction is
-            // `rg -in 'all (THREE|FOUR|FIVE)|(three|four|five) waiting kinds' crates docs`
-            // and fix the WHOLE set — updating only the arms is how this went stale.
-            //
-            // `deadline` is folded THROUGH, `None` included — never `if
-            // deadline.is_some()`. The key alone answers "has this node begun asking?",
-            // and `AgentBacking::Human { timeout: None }` is a real configuration, so
-            // dropping the `None` would make an indefinite human agent re-ask on every
-            // drive (s1 shipped exactly that bug on the `SignalAwaited` arm above).
-            JournalEvent::AgentAwaited {
-                node,
-                deadline,
-                prompt,
-            } => {
-                fold.deadlines.entry(node.clone()).or_insert(*deadline);
-                fold.agent_prompts
-                    .entry(node.clone())
-                    .or_insert(prompt.clone());
-            }
-            // SP-6 s3: the answer. LAST wins (`insert` overwrites).
-            JournalEvent::AgentAnswered { node, text, actor } => {
-                let answer = AgentAnswer {
-                    text: text.clone(),
-                    actor: actor.clone(),
-                };
-                fold.decision_rows
-                    .insert(*seq, DecisionContent::Agent(answer.clone()));
-                fold.agent_answers.insert(node.clone(), answer);
-                fold.decision_seqs.insert(node.clone(), *seq);
-            }
-            // SP-6 s4: the ask. EXPLICIT, never folded by a catch-all.
-            //
-            // FIRST wins for the deadline, the prompt AND the menu (`entry().or_insert`).
-            // This is the FOURTH writer of the SHARED `Fold::deadlines` map, after
-            // `SignalAwaited`, `GateAwaited` and `AgentAwaited` — the writer lists on
-            // `Fold::deadlines` and `Fold::deadline_for` name it, and the arm that reads
-            // its kind-specific record is `run_human_loop_gate`'s missing-MENU arm (this
-            // kind's version of the missing-ask guard: it reads `Fold::loop_gate_menu_for`,
-            // which answers "did the LOOP GATE kind begin here?" and hands back the menu
-            // the decision must be validated against in the same call).
-            //
-            // `deadline` is folded THROUGH, `None` included. A role with
-            // `backed_by: human { timeout: None }` gating a loop is a real configuration,
-            // and dropping the `None` would make it re-journal `LoopGateAwaited` on every
-            // drive — the bug s1 shipped on the `SignalAwaited` arm.
-            JournalEvent::LoopGateAwaited {
-                node,
-                deadline,
-                prompt,
-                menu,
-            } => {
-                fold.deadlines.entry(node.clone()).or_insert(*deadline);
-                fold.loop_gate_asks
-                    .entry(node.clone())
-                    .or_insert(LoopGateAsk {
-                        prompt: prompt.clone(),
-                        menu: menu.clone(),
-                    });
-            }
-            // SP-6 s4: the decision. LAST wins (`insert` overwrites).
-            JournalEvent::LoopGateDecided {
-                node,
-                option,
-                actor,
-            } => {
-                fold.loop_gate_decisions.insert(
-                    node.clone(),
-                    LoopGateDecision {
-                        option: option.clone(),
-                        actor: actor.clone(),
-                    },
-                );
-            }
-            // SP-6 s4: the drive that HONOURED a decision, recorded so no later drive
-            // re-derives that gate against a clock which has since passed its deadline.
-            // FIRST wins — the executor writes at most one, so a second can only come from
-            // a journal it did not write, and the first is the one that happened.
-            //
-            // This is the arm that makes `LoopGateDecided`'s LAST-wins rule bounded rather
-            // than unbounded: a correction wins right up to the drive that acts on the
-            // answer, and not after it.
-            JournalEvent::LoopGateSettled { node, option } => {
-                fold.loop_gate_settlements
-                    .entry(node.clone())
-                    .or_insert_with(|| option.clone());
-            }
-            // AG-2: hooks bookkeeping — the node whose "decided" hook already fired, and
-            // for WHICH decision row. An EXPLICIT arm, never the `_` catch-all: absorbed
-            // silently, every later drive of a still-live run would re-report a decision
-            // it is merely replaying, and it would compile perfectly. LAST wins, so the
-            // marker tracks the most recent decision reported; a duplicate changes nothing.
-            // The decision arms above record each row's content in `decision_rows`, which
-            // is what lets an identical redelivery count as the decision already reported.
-            //
-            // AG-2 × AG-15: a marker carrying an `effect_id` is a confirm-before-run CALL's,
-            // keyed by that call — never the node's, or it would cover whatever the node's
-            // own decided hook reports.
-            JournalEvent::DecisionHookFired {
-                node,
-                decision,
-                effect_id,
-            } => match effect_id {
-                Some(eid) => {
-                    fold.tool_confirm_hooks_fired.insert(eid.clone(), *decision);
-                }
-                None => {
-                    fold.decided_hooks_fired.insert(node.clone(), *decision);
-                }
-            },
-            // SP-DATA-5: the run's original cap, set once at submit. An EXPLICIT
-            // arm — not the `_` catch-all below — because a budget that silently
-            // never folds is a bug the compiler cannot catch for us (`budget` stays
-            // `Option`-shaped either way), so this must be deliberate, not implicit.
-            JournalEvent::RunStarted {
-                budget,
-                money_budget,
-                ..
-            } => {
-                fold.budget = budget.map(|b| b.total_tokens);
-                // AG-12: the money cap, independently of the token cap.
-                fold.money_budget = money_budget.map(|m| m.total_micro_usd);
-            }
-            // SP-DATA-5: an operator-issued raise (or lower). Latest value wins, so
-            // this OVERWRITES rather than accumulates — also an EXPLICIT arm for the
-            // same reason as `RunStarted` above: falling through to `_ => {}` would
-            // compile cleanly and silently make the budget un-raisable.
-            JournalEvent::BudgetRaised { new_total_tokens } => {
-                fold.budget = Some(*new_total_tokens);
-            }
-            // AG-12: the money twin — latest wins, EXPLICIT arm for the same reason.
-            //
-            // But it only MOVES a money cap; it never introduces one. A run that started
-            // without a money cap ledgers no cost, and a drive in flight when the raise is
-            // appended (cross-process, by torii or an operator) folded "no cap" at its
-            // start and keeps journaling `cost_micro_usd: None` for every call it makes —
-            // uncountable by any later fold. Honouring the raise would report a cap over
-            // spend the ledger never counted (AG-12 review, HIGH). `RunStarted` precedes
-            // every raise, so `is_some()` here is exactly "the run started with a cap".
-            JournalEvent::MoneyBudgetRaised {
-                new_total_micro_usd,
-            } => {
-                if fold.money_budget.is_some() {
-                    fold.money_budget = Some(*new_total_micro_usd);
-                }
-            }
-            // SP-7b: the `## Context` byte budget a turn was cut to. FIRST wins —
-            // `entry().or_insert()`, NOT `insert`. A budget a later record could move is not
-            // a fence: the determinism argument is that drive 2 reproduces drive 1's cut, and
-            // LAST-wins would let a second record shift a cut a completed turn was already
-            // hashed against. The two nearest templates in this same function — `expansions`
-            // (`PlanExpanded`) and `selections` (`PlannerSelected`) — are both LAST-wins, so
-            // this one token is the whole difference from the code most likely to be copied
-            // here, and both spellings compile.
-            //
-            // Also an EXPLICIT arm rather than the `_` catch-all below, for the same reason as
-            // the two SP-DATA-5 arms above: an unfolded budget compiles, runs, and silently
-            // makes every resume recompute the cut from a live window.
-            JournalEvent::ContextBudgeted {
-                effect_id,
-                budget_bytes,
-                dropped_tools,
-                ..
-            } => {
-                fold.context_budgets
-                    .entry(effect_id.clone())
-                    .or_insert_with(|| ContextBudget {
-                        budget_bytes: *budget_bytes,
-                        dropped_tools: dropped_tools.clone(),
-                    });
-            }
-            // AG-15: the ask FIRST-wins (its deadline must never move), the decision
-            // LAST-wins (an operator may correct it before the run resumes).
-            JournalEvent::ToolConfirmAwaited {
-                effect_id,
-                deadline,
-                ..
-            } => {
-                fold.tool_confirm_asks
-                    .entry(effect_id.clone())
-                    .or_insert(*deadline);
-            }
-            //
-            // AG-2 × AG-15: the row's `Seq` and content too, so the hook dispatch can tell a
-            // redelivery of the decision it reported from a correction.
-            JournalEvent::ToolConfirmDecided {
-                effect_id,
-                approved,
-                actor,
-                note,
-                ..
-            } => {
-                fold.tool_confirm_decisions
-                    .insert(effect_id.clone(), *approved);
-                fold.tool_confirm_decision_seqs
-                    .insert(effect_id.clone(), *seq);
-                fold.decision_rows.insert(
-                    *seq,
-                    DecisionContent::ToolConfirm(ToolConfirmDecision {
-                        approved: *approved,
-                        actor: actor.clone(),
-                        note: note.clone(),
-                    }),
-                );
-            }
-            // AG-15: FIRST row per target wins, so a duplicated hop can neither move the
-            // chain's current deadline nor lengthen the chain.
-            JournalEvent::AgentEscalated {
-                node, to, deadline, ..
-            } => {
-                let chain = fold.agent_escalations.entry(node.clone()).or_default();
-                if !chain.iter().any(|hop| &hop.to == to) {
-                    chain.push(super::AgentEscalation {
-                        to: to.clone(),
-                        deadline: *deadline,
-                    });
-                }
-            }
-            _ => {}
+                },
+            );
         }
+        // SP-6 s4: the drive that HONOURED a decision, recorded so no later drive
+        // re-derives that gate against a clock which has since passed its deadline.
+        // FIRST wins — the executor writes at most one, so a second can only come from
+        // a journal it did not write, and the first is the one that happened.
+        //
+        // This is the arm that makes `LoopGateDecided`'s LAST-wins rule bounded rather
+        // than unbounded: a correction wins right up to the drive that acts on the
+        // answer, and not after it.
+        JournalEvent::LoopGateSettled { node, option } => {
+            fold.loop_gate_settlements
+                .entry(node.clone())
+                .or_insert_with(|| option.clone());
+        }
+        // AG-2: hooks bookkeeping — the node whose "decided" hook already fired, and
+        // for WHICH decision row. An EXPLICIT arm, never the `_` catch-all: absorbed
+        // silently, every later drive of a still-live run would re-report a decision
+        // it is merely replaying, and it would compile perfectly. LAST wins, so the
+        // marker tracks the most recent decision reported; a duplicate changes nothing.
+        // The decision arms above record each row's content in `decision_rows`, which
+        // is what lets an identical redelivery count as the decision already reported.
+        //
+        // AG-2 × AG-15: a marker carrying an `effect_id` is a confirm-before-run CALL's,
+        // keyed by that call — never the node's, or it would cover whatever the node's
+        // own decided hook reports.
+        JournalEvent::DecisionHookFired {
+            node,
+            decision,
+            effect_id,
+        } => match effect_id {
+            Some(eid) => {
+                fold.tool_confirm_hooks_fired.insert(eid.clone(), *decision);
+            }
+            None => {
+                fold.decided_hooks_fired.insert(node.clone(), *decision);
+            }
+        },
+        // SP-DATA-5: the run's original cap, set once at submit. An EXPLICIT
+        // arm — not the `_` catch-all below — because a budget that silently
+        // never folds is a bug the compiler cannot catch for us (`budget` stays
+        // `Option`-shaped either way), so this must be deliberate, not implicit.
+        JournalEvent::RunStarted {
+            budget,
+            money_budget,
+            ..
+        } => {
+            fold.budget = budget.map(|b| b.total_tokens);
+            // AG-12: the money cap, independently of the token cap.
+            fold.money_budget = money_budget.map(|m| m.total_micro_usd);
+        }
+        // SP-DATA-5: an operator-issued raise (or lower). Latest value wins, so
+        // this OVERWRITES rather than accumulates — also an EXPLICIT arm for the
+        // same reason as `RunStarted` above: falling through to `_ => {}` would
+        // compile cleanly and silently make the budget un-raisable.
+        JournalEvent::BudgetRaised { new_total_tokens } => {
+            fold.budget = Some(*new_total_tokens);
+        }
+        // AG-12: the money twin — latest wins, EXPLICIT arm for the same reason.
+        //
+        // But it only MOVES a money cap; it never introduces one. A run that started
+        // without a money cap ledgers no cost, and a drive in flight when the raise is
+        // appended (cross-process, by torii or an operator) folded "no cap" at its
+        // start and keeps journaling `cost_micro_usd: None` for every call it makes —
+        // uncountable by any later fold. Honouring the raise would report a cap over
+        // spend the ledger never counted (AG-12 review, HIGH). `RunStarted` precedes
+        // every raise, so `is_some()` here is exactly "the run started with a cap".
+        JournalEvent::MoneyBudgetRaised {
+            new_total_micro_usd,
+        } => {
+            if fold.money_budget.is_some() {
+                fold.money_budget = Some(*new_total_micro_usd);
+            }
+        }
+        // SP-7b: the `## Context` byte budget a turn was cut to. FIRST wins —
+        // `entry().or_insert()`, NOT `insert`. A budget a later record could move is not
+        // a fence: the determinism argument is that drive 2 reproduces drive 1's cut, and
+        // LAST-wins would let a second record shift a cut a completed turn was already
+        // hashed against. The two nearest templates in this same function — `expansions`
+        // (`PlanExpanded`) and `selections` (`PlannerSelected`) — are both LAST-wins, so
+        // this one token is the whole difference from the code most likely to be copied
+        // here, and both spellings compile.
+        //
+        // Also an EXPLICIT arm rather than the `_` catch-all below, for the same reason as
+        // the two SP-DATA-5 arms above: an unfolded budget compiles, runs, and silently
+        // makes every resume recompute the cut from a live window.
+        JournalEvent::ContextBudgeted {
+            effect_id,
+            budget_bytes,
+            dropped_tools,
+            ..
+        } => {
+            fold.context_budgets
+                .entry(effect_id.clone())
+                .or_insert_with(|| ContextBudget {
+                    budget_bytes: *budget_bytes,
+                    dropped_tools: dropped_tools.clone(),
+                });
+        }
+        // AG-15: the ask FIRST-wins (its deadline must never move), the decision
+        // LAST-wins (an operator may correct it before the run resumes).
+        JournalEvent::ToolConfirmAwaited {
+            effect_id,
+            deadline,
+            ..
+        } => {
+            fold.tool_confirm_asks
+                .entry(effect_id.clone())
+                .or_insert(*deadline);
+        }
+        //
+        // AG-2 × AG-15: the row's `Seq` and content too, so the hook dispatch can tell a
+        // redelivery of the decision it reported from a correction.
+        JournalEvent::ToolConfirmDecided {
+            effect_id,
+            approved,
+            actor,
+            note,
+            ..
+        } => {
+            fold.tool_confirm_decisions
+                .insert(effect_id.clone(), *approved);
+            fold.tool_confirm_decision_seqs
+                .insert(effect_id.clone(), seq);
+            fold.decision_rows.insert(
+                seq,
+                DecisionContent::ToolConfirm(ToolConfirmDecision {
+                    approved: *approved,
+                    actor: actor.clone(),
+                    note: note.clone(),
+                }),
+            );
+        }
+        // AG-15: FIRST row per target wins, so a duplicated hop can neither move the
+        // chain's current deadline nor lengthen the chain.
+        JournalEvent::AgentEscalated {
+            node, to, deadline, ..
+        } => {
+            let chain = fold.agent_escalations.entry(node.clone()).or_default();
+            if !chain.iter().any(|hop| &hop.to == to) {
+                chain.push(super::AgentEscalation {
+                    to: to.clone(),
+                    deadline: *deadline,
+                });
+            }
+        }
+        _ => {}
     }
-    (fold, node_last_output, completed)
 }
 
 /// Project each Agent node's raw final model-turn output (`{model, text,
@@ -942,7 +953,7 @@ mod tests {
             dropped_deps: 0,
             dropped_tools: vec![dropped.to_string()],
         };
-        let (fold, _last, _completed) = fold_journal(&[(0, ev(1000, "a")), (1, ev(9999, "b"))]);
+        let fold = fold_journal(&[(0, ev(1000, "a")), (1, ev(9999, "b"))]);
         assert_eq!(
             fold.context_budgets.get(&eid),
             Some(&ContextBudget {
@@ -998,7 +1009,7 @@ mod tests {
             dropped_deps: 0,
             dropped_tools: vec![],
         };
-        let (fold, _last, _completed) = fold_journal(&[
+        let fold = fold_journal(&[
             (0, row("n1", "eid-node-1", 1000)),
             (1, row("n2", "eid-node-2", 9999)),
         ]);
@@ -1040,7 +1051,7 @@ mod tests {
                 node_plans: std::collections::HashMap::new(),
             },
         )];
-        let (fold, _last, _completed) = fold_journal(&events);
+        let fold = fold_journal(&events);
         assert_eq!(
             fold.expansions
                 .get(&NodeId("e".into()))
@@ -1064,7 +1075,7 @@ mod tests {
                 seq: 0,
             },
         )];
-        let (fold, _last, _completed) = fold_journal(&events);
+        let fold = fold_journal(&events);
         assert_eq!(fold.intents.get(&eid), Some(&"the-key".to_string()));
     }
 
@@ -1096,7 +1107,7 @@ mod tests {
                 },
             )
         };
-        let (fold, _, _) = fold_journal(&[ev(0), ev(1)]);
+        let fold = fold_journal(&[ev(0), ev(1)]);
         assert_eq!(
             fold.spent(),
             150,
@@ -1127,7 +1138,7 @@ mod tests {
                 },
             )
         };
-        let (fold, _, _) = fold_journal(&[mk("a", 100, 0), mk("b", 250, 1)]);
+        let fold = fold_journal(&[mk("a", 100, 0), mk("b", 250, 1)]);
         assert_eq!(fold.spent(), 350);
     }
 
@@ -1173,15 +1184,15 @@ mod tests {
                 cost_micro_usd: None,
             }),
         };
-        let (fold, _, _) = fold_journal(&[(0, manifest())]);
+        let fold = fold_journal(&[(0, manifest())]);
         assert_eq!(fold.spent(), 300, "each compacted child counts once");
-        let (twice, _, _) = fold_journal(&[(0, manifest()), (1, manifest())]);
+        let twice = fold_journal(&[(0, manifest()), (1, manifest())]);
         assert_eq!(
             twice.spent(),
             300,
             "folding the manifest twice is idempotent"
         );
-        let (mixed, _, _) = fold_journal(&[(0, survivor), (1, manifest())]);
+        let mixed = fold_journal(&[(0, survivor), (1, manifest())]);
         assert_eq!(
             mixed.spent(),
             300,
@@ -1200,11 +1211,11 @@ mod tests {
         let json = r#"{"MapCompacted":{"node":"m","children":[
             {"index":0,"status":"Ok","digest":"abc","input_hash":"h"}]}}"#;
         let event: JournalEvent = serde_json::from_str(json).expect("old manifest deserializes");
-        let (fold, last, _) = fold_journal(&[(0, event)]);
+        let fold = fold_journal(&[(0, event)]);
         assert_eq!(fold.spent(), 0, "no usage recorded ⇒ no usage folded");
         assert!(
             fold.memo.contains_key(&effect_id("m/0", 0, 0))
-                && last.contains_key(&NodeId("m/0".into())),
+                && fold.node_last_output.contains_key(&NodeId("m/0".into())),
             "the memo rebuild is untouched by the added field"
         );
     }
@@ -1236,7 +1247,7 @@ mod tests {
                 },
             ),
         ];
-        let (fold, _, _) = fold_journal(&evs);
+        let fold = fold_journal(&evs);
         assert_eq!(
             fold.budget(),
             Some(2_000),
@@ -1302,7 +1313,7 @@ mod tests {
                 },
             ),
         ];
-        let (fold, _, _) = fold_journal(&evs);
+        let fold = fold_journal(&evs);
         assert_eq!(fold.money_budget(), Some(3_000), "latest money raise wins");
         assert_eq!(
             fold.budget(),
@@ -1311,7 +1322,7 @@ mod tests {
         );
         assert_eq!(crate::executor::money_spend_of(&evs), (0, Some(3_000)));
 
-        let (money_only, _, _) = fold_journal(&[(
+        let money_only = fold_journal(&[(
             0,
             JournalEvent::RunStarted {
                 version: "v1".into(),
@@ -1350,7 +1361,7 @@ mod tests {
                 },
             ),
         ];
-        let (fold, _, _) = fold_journal(&evs);
+        let fold = fold_journal(&evs);
         assert_eq!(fold.money_budget(), None);
         assert_eq!(crate::executor::money_spend_of(&evs), (0, None));
     }
@@ -1361,7 +1372,7 @@ mod tests {
     #[test]
     fn money_spend_is_keyed_by_effect_id_and_survives_compaction() {
         use orchestrator_core::{ChildStatus, CompactChild, JournalEvent, NodeId, TokenUsage};
-        let (fold, _, _) = fold_journal(&[
+        let fold = fold_journal(&[
             priced_effect("a", 300, 0),
             priced_effect("a", 300, 1),
             priced_effect("b", 50, 2),
@@ -1390,7 +1401,7 @@ mod tests {
                 }],
             },
         );
-        let (fold, _, _) = fold_journal(&[manifest.clone(), manifest]);
+        let fold = fold_journal(&[manifest.clone(), manifest]);
         assert_eq!(
             fold.money_spent(),
             1_000,
@@ -1413,7 +1424,7 @@ mod tests {
                 money_budget: None,
             },
         )];
-        let (fold, _, _) = fold_journal(&evs);
+        let fold = fold_journal(&evs);
         assert_eq!(fold.budget(), None);
         assert_eq!(fold.spent(), 0);
     }
@@ -1427,7 +1438,7 @@ mod tests {
                 payload: serde_json::json!({"decision": "approved"}),
             },
         )];
-        let (fold, _, _) = fold_journal(&evs);
+        let fold = fold_journal(&evs);
         assert_eq!(
             fold.signal_for(&NodeId("gate".into())).unwrap()["decision"],
             "approved"
@@ -1447,7 +1458,7 @@ mod tests {
                 },
             )
         };
-        let (fold, _, _) = fold_journal(&[sig(0, "rejected"), sig(1, "approved")]);
+        let fold = fold_journal(&[sig(0, "rejected"), sig(1, "approved")]);
         assert_eq!(
             fold.signal_for(&NodeId("gate".into())).unwrap()["decision"],
             "approved"
@@ -1470,7 +1481,7 @@ mod tests {
                 },
             )
         };
-        let (fold, _, _) = fold_journal(&[ev(0, t0), ev(1, t1)]);
+        let fold = fold_journal(&[ev(0, t0), ev(1, t1)]);
         assert_eq!(
             fold.deadline_for(&NodeId("gate".into())),
             Some(Some(t0)),
@@ -1493,7 +1504,7 @@ mod tests {
                 },
             )
         };
-        let (fold, _, _) = fold_journal(&[ev(0)]);
+        let fold = fold_journal(&[ev(0)]);
         assert_eq!(
             fold.deadline_for(&NodeId("gate".into())),
             Some(None),
@@ -1511,13 +1522,13 @@ mod tests {
                 ),
             },
         );
-        let (fold, _, _) = fold_journal(&[ev(0), later]);
+        let fold = fold_journal(&[ev(0), later]);
         assert_eq!(fold.deadline_for(&NodeId("gate".into())), Some(None));
     }
 
     #[test]
     fn a_node_with_no_signal_and_no_deadline_folds_to_none() {
-        let (fold, _, _) = fold_journal(&[]);
+        let fold = fold_journal(&[]);
         assert_eq!(fold.signal_for(&NodeId("gate".into())), None);
         assert_eq!(fold.deadline_for(&NodeId("gate".into())), None);
         assert_eq!(fold.failure_for(&NodeId("gate".into())), None);
@@ -1541,7 +1552,7 @@ mod tests {
                 },
             )
         };
-        let (fold, _, _) = fold_journal(&[fail(0, "deadline passed"), fail(1, "something else")]);
+        let fold = fold_journal(&[fail(0, "deadline passed"), fail(1, "something else")]);
         assert_eq!(
             fold.failure_for(&NodeId("gate".into())),
             Some("deadline passed"),
@@ -1573,7 +1584,7 @@ mod tests {
                 },
             )
         };
-        let (fold, _, _) = fold_journal(&[fail(0), fail(1), fail(2)]);
+        let fold = fold_journal(&[fail(0), fail(1), fail(2)]);
         assert_eq!(
             fold.attempts_for(&NodeId("n1".into())),
             3,
@@ -1638,7 +1649,7 @@ mod tests {
                 },
             ),
         ];
-        let (fold, _, _) = fold_journal(&events);
+        let fold = fold_journal(&events);
 
         let d = fold
             .gate_decision_for(&NodeId("release".into()))
@@ -1684,7 +1695,7 @@ mod tests {
                 options: vec![gopt("approve", GateOutcome::Complete)],
             },
         )];
-        let (fold, _, _) = fold_journal(&events);
+        let fold = fold_journal(&events);
         assert_eq!(fold.deadline_for(&NodeId("release".into())), Some(None));
         assert!(fold.menu_for(&NodeId("release".into())).is_some());
     }
@@ -1728,7 +1739,7 @@ mod tests {
                 },
             ),
         ];
-        let (fold, _, _) = fold_journal(&events);
+        let fold = fold_journal(&events);
 
         let a = fold
             .agent_answer_for(&NodeId("review".into()))
@@ -1774,7 +1785,7 @@ mod tests {
                 prompt: "Ship it?".into(),
             },
         )];
-        let (fold, _, _) = fold_journal(&events);
+        let fold = fold_journal(&events);
 
         assert_eq!(
             fold.deadline_for(&NodeId("review".into())),
@@ -1845,7 +1856,7 @@ mod tests {
                 },
             ),
         ];
-        let (fold, _, _) = fold_journal(&events);
+        let fold = fold_journal(&events);
 
         assert_eq!(
             fold.deadline_for(&node),
@@ -1918,7 +1929,7 @@ mod tests {
     fn a_loop_gate_decisions_actor_folds_verbatim_including_an_empty_one() {
         let claimed_empty = NodeId("lp/0/__gate__".into());
         let named = NodeId("lp/1/__gate__".into());
-        let (fold, _, _) = fold_journal(&[
+        let fold = fold_journal(&[
             (
                 1,
                 JournalEvent::LoopGateDecided {
@@ -1980,7 +1991,7 @@ mod tests {
     #[test]
     fn a_deadline_less_loop_gate_records_that_it_began_asking() {
         let node = NodeId("lp/0/__gate__".into());
-        let (fold, _, _) = fold_journal(&[(
+        let fold = fold_journal(&[(
             1,
             JournalEvent::LoopGateAwaited {
                 node: node.clone(),

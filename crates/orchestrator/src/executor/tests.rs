@@ -20306,14 +20306,13 @@ mod waiting_node_helpers {
     /// built through the real `fold_journal` rather than by poking private fields, so
     /// these tests break if the folding contract changes under them.
     fn folded_await(deadline: Option<DateTime<Utc>>) -> Fold {
-        let (fold, _, _) = fold_journal(&[(
+        fold_journal(&[(
             0,
             JournalEvent::SignalAwaited {
                 node: gate(),
                 deadline,
             },
-        )]);
-        fold
+        )])
     }
 
     /// The arm with no independent guard before this test, and the one Task 5 depends on.
@@ -30237,6 +30236,249 @@ mod loop_resume_tier {
             journaled_chain(&journal, run, "lp/1").await.as_deref(),
             Some("c"),
             "no tier configured ⇒ the resume replans at the planner's own chain"
+        );
+    }
+}
+
+/// AG-8 #148 — tail-only fold after snapshot: a resume seeds from the latest
+/// [`Snapshot`]'s serialized fold and folds only the journal tail
+/// (`Seq > snapshot.seq`), reproducing the full fold exactly. A snapshot
+/// without state (written before the field existed) falls back to a full fold;
+/// a corrupt state is loud, never silently wrong.
+mod tail_fold {
+    use super::*;
+    use orchestrator_core::EffectClass;
+
+    /// The §9.5 seed: L's 2 iterations succeed, n2 fails (no RunCompleted).
+    /// A resume must then re-spend exactly n2 whether it folds the whole
+    /// journal or the tail.
+    #[tokio::test]
+    async fn a_snapshot_resume_matches_a_full_fold() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let graph = loop_then_modelcall_graph();
+        let (gw1, _c1) = failing_after_gateway(2).await; // L iters 1,2 ok; n2 (call 3) fails
+        let o1 = Executor::new(Arc::new(gw1), Arc::new(journal.clone()), "v1")
+            .run(run, &graph)
+            .await
+            .expect("seed");
+        assert!(o1.failed.is_some(), "n2 fails, L completed: {o1:?}");
+
+        // The drive wrote a round-boundary snapshot carrying the full fold state.
+        let snap = journal
+            .latest_snapshot(run)
+            .await
+            .unwrap()
+            .expect("a snapshot was written");
+        assert!(
+            snap.state.is_some(),
+            "the snapshot carries the serialized fold state"
+        );
+
+        let (gw2, calls2) = recording_gateway().await;
+        let o2 = Executor::new(Arc::new(gw2), Arc::new(journal.clone()), "v1")
+            .start(run, &graph)
+            .await
+            .expect("resume");
+        assert!(o2.failed.is_none(), "{:?}", o2.failed);
+        assert_eq!(
+            calls2.lock().unwrap().len(),
+            1,
+            "the tail resume re-spent only n2 (L's iterations replayed from the snapshot fold)"
+        );
+        assert!(
+            o2.completed.contains(&NodeId("L".into()))
+                && o2.completed.contains(&NodeId("n2".into())),
+            "both nodes complete on resume: {o2:?}"
+        );
+    }
+
+    /// A pre-#148 snapshot (no serialized state) falls back to folding the
+    /// whole journal — the slice-1/2 path, byte-identical behavior.
+    #[tokio::test]
+    async fn a_snapshot_without_state_falls_back_to_a_full_fold() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let graph = loop_then_modelcall_graph();
+        let (gw1, _c1) = failing_after_gateway(2).await;
+        Executor::new(Arc::new(gw1), Arc::new(journal.clone()), "v1")
+            .run(run, &graph)
+            .await
+            .expect("seed");
+        // A hand-written stateless snapshot, as the old writer produced.
+        journal
+            .snapshot(
+                run,
+                orchestrator_core::Snapshot {
+                    seq: 0,
+                    completed: vec![],
+                    skipped: vec![],
+                    outputs: vec![],
+                    spent: 0,
+                    budget: None,
+                    spent_micro_usd: 0,
+                    money_budget_micro_usd: None,
+                    version: "v1".into(),
+                    state: None,
+                },
+            )
+            .await
+            .expect("the old-style snapshot lands");
+
+        let (gw2, calls2) = recording_gateway().await;
+        let o2 = Executor::new(Arc::new(gw2), Arc::new(journal.clone()), "v1")
+            .start(run, &graph)
+            .await
+            .expect("resume via the full fold");
+        assert!(o2.failed.is_none(), "{:?}", o2.failed);
+        assert_eq!(
+            calls2.lock().unwrap().len(),
+            1,
+            "the stateless-snapshot fallback re-spent only n2"
+        );
+    }
+
+    /// A snapshot whose recorded executor version disagrees with ours refuses
+    /// with the version fence, exactly like a wrong-version `RunStarted` does —
+    /// the tail path never resumes across a version seam.
+    #[tokio::test]
+    async fn a_snapshot_from_another_version_is_fenced() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let graph = loop_then_modelcall_graph();
+        let (gw1, _c1) = failing_after_gateway(2).await;
+        Executor::new(Arc::new(gw1), Arc::new(journal.clone()), "v1")
+            .run(run, &graph)
+            .await
+            .expect("seed");
+        let mut snap = journal
+            .latest_snapshot(run)
+            .await
+            .unwrap()
+            .expect("a snapshot was written");
+        snap.version = "v0-other".into();
+        journal
+            .snapshot(run, snap)
+            .await
+            .expect("the doctored snapshot lands");
+
+        let (gw2, _c2) = recording_gateway().await;
+        let err = Executor::new(Arc::new(gw2), Arc::new(journal.clone()), "v1")
+            .start(run, &graph)
+            .await
+            .expect_err("a foreign-version snapshot must be refused");
+        assert!(
+            matches!(err, OrchestratorError::VersionFenceMismatch { .. }),
+            "the snapshot path fences like the RunStarted path: {err:?}"
+        );
+    }
+
+    /// A snapshot whose serialized state does not parse fails loud.
+    #[tokio::test]
+    async fn a_corrupt_snapshot_state_fails_loud() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let graph = loop_then_modelcall_graph();
+        let (gw1, _c1) = failing_after_gateway(2).await;
+        Executor::new(Arc::new(gw1), Arc::new(journal.clone()), "v1")
+            .run(run, &graph)
+            .await
+            .expect("seed");
+        let mut snap = journal
+            .latest_snapshot(run)
+            .await
+            .unwrap()
+            .expect("a snapshot was written");
+        snap.state = Some(serde_json::json!({ "memo": "not a map" }));
+        journal
+            .snapshot(run, snap)
+            .await
+            .expect("the corrupt snapshot lands");
+
+        let (gw2, _c2) = recording_gateway().await;
+        let err = Executor::new(Arc::new(gw2), Arc::new(journal.clone()), "v1")
+            .start(run, &graph)
+            .await
+            .expect_err("a corrupt snapshot state must be refused, not folded silently");
+        assert!(
+            matches!(
+                err,
+                OrchestratorError::Journal(orchestrator_core::JournalError::Backend(_))
+            ),
+            "corruption surfaces as a loud journal error: {err:?}"
+        );
+    }
+
+    /// The serialized fold round-trips through JSON: build a journal slice
+    /// exercising every non-primitive fold field family (tuple-keyed context
+    /// map, integer-keyed decision rows, optional values, nested maps), fold
+    /// it, serialize, deserialize, and require the same total state.
+    #[test]
+    fn the_serialized_fold_round_trips() {
+        use orchestrator_core::EffectId;
+        let events: Vec<(Seq, JournalEvent)> = vec![
+            (
+                0,
+                JournalEvent::EffectRecorded {
+                    node: NodeId("a".into()),
+                    effect_id: EffectId("e0".into()),
+                    class: EffectClass::Pure,
+                    input_hash: "h".into(),
+                    seq: 0,
+                    output: orchestrator_core::EffectOutput::Inline(serde_json::json!({"x": 1})),
+                    observation: None,
+                    usage: None,
+                },
+            ),
+            (
+                1,
+                JournalEvent::ContextWrite {
+                    scope: orchestrator_core::Scope::Node(NodeId("a".into())),
+                    key: orchestrator_core::ContextKey("result.0".into()),
+                    content: orchestrator_core::ContentRef {
+                        digest: orchestrator_core::Digest("abc".into()),
+                        size: 1,
+                        summary: Some("s".into()),
+                    },
+                    summary: Some("s".into()),
+                    seq: 0,
+                },
+            ),
+            (
+                2,
+                JournalEvent::SignalReceivedKey {
+                    key: "k".into(),
+                    payload: serde_json::json!(1),
+                },
+            ),
+            (
+                3,
+                JournalEvent::LoopGateDecided {
+                    node: NodeId("lp".into()),
+                    option: "continue".into(),
+                    actor: "op".into(),
+                },
+            ),
+            (
+                4,
+                JournalEvent::NodeStarted {
+                    node: NodeId("a".into()),
+                },
+            ),
+            (
+                5,
+                JournalEvent::NodeCompleted {
+                    node: NodeId("a".into()),
+                },
+            ),
+        ];
+        let fold = fold_journal(&events);
+        let json = serde_json::to_value(&fold).expect("the fold serializes");
+        let back: super::Fold = serde_json::from_value(json.clone()).expect("and parses back");
+        assert_eq!(
+            serde_json::to_value(&back).expect("re-serializes"),
+            json,
+            "the fold round-trips identically through JSON"
         );
     }
 }
