@@ -133,7 +133,8 @@ fn check_agent_refs(graph: &Graph, registry: &Registry, errs: &mut Vec<PlanError
                 match gate {
                     GateSpec::Agent { agent, .. }
                     | GateSpec::AgentReasoning { agent, .. }
-                    | GateSpec::Human { agent, .. } => {
+                    | GateSpec::Human { agent, .. }
+                    | GateSpec::HumanOnce { agent, .. } => {
                         if registry.agent(&agent.0).is_none() {
                             errs.push(PlanError::UnknownAgent(agent.0.clone()));
                         }
