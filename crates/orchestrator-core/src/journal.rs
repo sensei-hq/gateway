@@ -974,6 +974,27 @@ pub struct Snapshot {
     pub spent_micro_usd: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub money_budget_micro_usd: Option<u64>,
+    /// AG-8 #148: the executor version that wrote this snapshot — the version
+    /// fence for a tail-only resume, which cannot re-read `RunStarted`.
+    /// `#[serde(default)]` so pre-#148 snapshots deserialize as `""` (and
+    /// therefore refuse a tail resume: an empty version never matches an
+    /// executor's, and a same-binary writer always sets it). Skipped when
+    /// empty so a snapshot written before this field existed (or by a
+    /// backend without it) serializes byte-identically to before.
+    #[serde(default, skip_serializing_if = "is_empty_str")]
+    pub version: String,
+    /// AG-8 #148: the whole folded resume state at `seq`, serialized by the
+    /// executor (its own fold shape; an opaque blob to this struct). `None`
+    /// (the default) marks a snapshot written before this field existed — or a
+    /// backend that cannot carry it — and forces the resume onto the full fold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<serde_json::Value>,
+}
+
+/// `skip_serializing_if` predicate for the snapshot's version: an empty version
+/// is the pre-#148 shape, so it is omitted rather than written.
+fn is_empty_str(v: &str) -> bool {
+    v.is_empty()
 }
 
 /// `skip_serializing_if` predicate for the snapshot's money spend: zero is the

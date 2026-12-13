@@ -2,6 +2,7 @@
 //! gateway, journaling every step so a crashed run can resume (Task 4).
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::Arc;
 
 use gateway::Gateway;
@@ -11,6 +12,7 @@ use orchestrator_core::{
     OrchestratorError, OrchestratorHooks, PLANNER_AREA, Planner, PlannerSelector, Registry,
     RegistryHandle, RunBudget, RunId, Scope, Seq, SystemClock, TokenBudget, effect_id,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::agent::tools::{ReconcileRegistry, ToolRegistry};
 
@@ -153,11 +155,52 @@ pub struct PauseInfo {
     pub reason: String,
 }
 
+/// Serde adapters for the two map shapes a JSON OBJECT cannot carry (AG-8
+/// #148): tuple keys and integer keys both serialize as `[[key, value], …]`
+/// arrays, which JSON can always read back. Used by [`Fold::context`] and
+/// [`Fold::decision_rows`].
+fn ser_map_pairs<K, V, S>(map: &HashMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    K: Serialize,
+    V: Serialize,
+    S: serde::Serializer,
+{
+    map.iter().collect::<Vec<_>>().serialize(serializer)
+}
+
+fn de_map_pairs<'de, K, V, D>(deserializer: D) -> Result<HashMap<K, V>, D::Error>
+where
+    K: Deserialize<'de> + Eq + Hash,
+    V: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Vec::<(K, V)>::deserialize(deserializer).map(|v| v.into_iter().collect())
+}
+
 /// The state folded from a journal on resume: the effect memo plus which nodes
 /// have already been started/completed (so an Agent node's `NodeStarted`/
 /// `NodeCompleted` are appended at most once across resumes).
-#[derive(Default)]
+///
+/// AG-8 #148: [`Fold`] is itself the snapshot payload — `write_snapshot`
+/// serializes the fold folded through the current `Seq` and a resume parses it
+/// back and folds only the tail. The three drive-local fields
+/// (`live_money`, `live_spend`, `serial_gate`) are excluded: they are per-drive
+/// counters by construction and restart at zero on every drive.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Fold {
+    /// The highest journal `Seq` this fold has been folded through (`None`
+    /// before any event). The resume seam: a snapshot writes this fold at
+    /// `covered_seq`, and `write_snapshot` reaches it by folding this drive's
+    /// own deltas onto it, so the stored state is always exact at its `seq`.
+    covered_seq: Option<Seq>,
+    /// Each node's **last** recorded output as a ref-or-inline (no blob
+    /// loaded), mirroring `fold_journal`'s second return — embedded here so a
+    /// snapshot carries it instead of re-deriving it from the journal head.
+    node_last_output: HashMap<NodeId, EffectOutput>,
+    /// Completed nodes in completion order (the ordered mirror of
+    /// [`Fold::completed`]), for reconstructing a terminal outcome the same
+    /// order the full fold produces.
+    completed_order: Vec<NodeId>,
     /// Each effect's structural id → its recorded `(input_hash, output)`. The
     /// output is a ref-or-inline [`EffectOutput`]: folding stores it verbatim
     /// (no blob load); a node materializes lazily via [`Executor::materialize`]
@@ -192,6 +235,11 @@ struct Fold {
     /// store is rehydrated from these (refs, no blob load), and a completed node
     /// whose key is already here is NOT re-published — the guard against a
     /// memoized replay re-`put`ting (which would collide) or re-journaling.
+    #[serde(
+        serialize_with = "ser_map_pairs",
+        deserialize_with = "de_map_pairs",
+        default
+    )]
     context: HashMap<(Scope, ContextKey), ContextRef>,
     /// Runtime graph expansions folded from `PlanExpanded` events (§4.4). The
     /// structural analog of `memo`: on resume, `run_expand` replays the journaled
@@ -334,6 +382,11 @@ struct Fold {
     /// rather than by node because the reported row need not be the node's current one:
     /// a correction can land between the drive's fold and its marker write. Read only by
     /// [`Fold::decided_hook_fired`].
+    #[serde(
+        serialize_with = "ser_map_pairs",
+        deserialize_with = "de_map_pairs",
+        default
+    )]
     decision_rows: HashMap<Seq, DecisionContent>,
     /// SP-6 s1 (whole-slice review): each node's journaled `NodeFailed` message, FIRST
     /// wins. Read through exactly ONE consumer — [`gate_precheck`](Executor::gate_precheck),
@@ -411,6 +464,7 @@ struct Fold {
     money_budget: Option<u64>,
     /// AG-12: micro-dollars dispatched by THIS drive, not yet visible in `usage` — the
     /// money twin of `live_spend`, for the same reason.
+    #[serde(skip, default)]
     live_money: Arc<std::sync::atomic::AtomicU64>,
     /// SP-DATA-5: tokens dispatched by THIS drive, not yet visible in `usage`.
     ///
@@ -422,6 +476,7 @@ struct Fold {
     /// at all. Interior-mutable (and shared with a `Map`'s concurrent children) because
     /// the fold is handed out immutably; see [`dispatch::Meter`] for the ordering
     /// rationale.
+    #[serde(skip, default)]
     live_spend: Arc<std::sync::atomic::AtomicU64>,
     /// SP-DATA-5 (whole-slice review, Critical 1): the 1-permit gate a BUDGETED run
     /// holds across its whole check→dispatch→charge sequence, so at most one model
@@ -432,6 +487,7 @@ struct Fold {
     ///
     /// Taken ONLY when `budget.is_some()` — see [`dispatch::Meter`] for the trade
     /// this makes and why an unbudgeted run must never touch it.
+    #[serde(skip, default)]
     serial_gate: Arc<tokio::sync::Mutex<()>>,
     /// SP-7b: the journaled context cut per effect id, folded FIRST-wins from
     /// `JournalEvent::ContextBudgeted`. See that variant for why the budget is the durable
@@ -479,7 +535,7 @@ struct Fold {
 }
 
 /// AG-15: one folded `AgentEscalated` hop.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct AgentEscalation {
     to: String,
     deadline: Option<chrono::DateTime<chrono::Utc>>,
@@ -499,7 +555,7 @@ struct AgentEscalation {
 /// `source_window`, `retained_bytes` and `dropped_deps` are NOT folded: they are the audit
 /// channel (spec §5.5) and no replay reads them, so folding them would invite a reader to
 /// treat a disclosure figure as a replay input.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ContextBudget {
     budget_bytes: u64,
     /// Tool names in the order the writing drive dropped them (reverse activation order) —
@@ -508,7 +564,7 @@ struct ContextBudget {
 }
 
 /// SP-6 s3: a folded `AgentAnswered`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct AgentAnswer {
     text: String,
     /// ATTRIBUTION, NOT AUTHENTICATION — see `JournalEvent::AgentAnswered`.
@@ -517,7 +573,7 @@ struct AgentAnswer {
 
 /// AG-2 re-review: the content of one decision row — exactly what its decided hook
 /// reports. Two rows with equal content are the same decision, delivered twice.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum DecisionContent {
     Signal(serde_json::Value),
     Gate(GateDecision),
@@ -526,7 +582,7 @@ enum DecisionContent {
 }
 
 /// AG-2 × AG-15: a folded `ToolConfirmDecided` — what `on_tool_confirm_decided` reports.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct ToolConfirmDecision {
     approved: bool,
     /// ATTRIBUTION, NOT AUTHENTICATION — see `JournalEvent::ToolConfirmDecided`.
@@ -535,7 +591,7 @@ struct ToolConfirmDecision {
 }
 
 /// SP-6 s2: a folded `GateDecided`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct GateDecision {
     option: String,
     /// ATTRIBUTION, NOT AUTHENTICATION — see `JournalEvent::GateDecided`.
@@ -544,7 +600,7 @@ struct GateDecision {
 }
 
 /// SP-6 s4: a folded `LoopGateDecided`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct LoopGateDecision {
     option: String,
     /// ATTRIBUTION, NOT AUTHENTICATION — see `JournalEvent::LoopGateDecided`.
@@ -561,7 +617,7 @@ struct LoopGateDecision {
 }
 
 /// SP-6 s4: a folded `LoopGateAwaited` — what the human was shown.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct LoopGateAsk {
     prompt: String,
     menu: Vec<orchestrator_core::LoopGateOption>,
@@ -964,7 +1020,7 @@ impl Fold {
 /// about when it found a chokepoint bypassed by one of several call sites — and the
 /// diverged copy would stay silently wrong on every resume, growing with each one.
 pub fn spend_of(events: &[(Seq, JournalEvent)]) -> (u64, Option<u64>) {
-    let (fold, _, _) = fold_journal(events);
+    let fold = fold_journal(events);
     (fold.spent(), fold.budget())
 }
 
@@ -976,7 +1032,7 @@ pub fn spend_of(events: &[(Seq, JournalEvent)]) -> (u64, Option<u64>) {
 /// then — see `TokenUsage::cost_micro_usd`), so on a run that never had one this is
 /// `(0, None)`.
 pub fn money_spend_of(events: &[(Seq, JournalEvent)]) -> (u64, Option<u64>) {
-    let (fold, _, _) = fold_journal(events);
+    let fold = fold_journal(events);
     (fold.money_spent(), fold.money_budget())
 }
 
@@ -1426,6 +1482,13 @@ impl Executor {
         graph: &Graph,
     ) -> Result<RunOutcome, OrchestratorError> {
         graph.validate_dag()?;
+        // AG-8 #148: a snapshot carrying the whole folded state lets the resume
+        // fold ONLY the tail. Fall back to the full load whenever none exists
+        // (or none carries state — a pre-#148 snapshot or an unsupported
+        // backend).
+        if let Some((fold, terminal)) = self.snapshot_tail_fold(run).await? {
+            return self.resume_with_fold(run, graph, fold, terminal).await;
+        }
         let events = self
             .journal
             .load(run)
@@ -1467,8 +1530,76 @@ impl Executor {
         let terminal = events
             .iter()
             .any(|(_, e)| matches!(e, JournalEvent::RunCompleted));
-        let (fold, node_last_output, completed) = fold_journal(&events);
+        let fold = fold_journal(&events);
+        self.resume_with_fold(run, graph, fold, terminal).await
+    }
 
+    /// AG-8 #148: the tail-only resume fold. Parse the latest snapshot's stored
+    /// fold and fold the journal tail (events past `snapshot.seq`) onto it.
+    /// `Ok(None)` means "no usable snapshot" (none written, or none carrying
+    /// state) and the caller runs the full fold. A snapshot whose recorded
+    /// version disagrees fences exactly like a wrong-version `RunStarted`; a
+    /// state that does not parse, or whose coverage disagrees with its `seq`,
+    /// is loud — a tail fold that cannot prove it reproduces the full fold must
+    /// refuse, never approximate. The returned `bool` is the `RunCompleted`
+    /// scan over the tail (a snapshot always precedes its run's completion row,
+    /// so the row is always in the tail when the run finished).
+    async fn snapshot_tail_fold(
+        &self,
+        run: RunId,
+    ) -> Result<Option<(Fold, bool)>, OrchestratorError> {
+        let Some(snap) = self
+            .journal
+            .latest_snapshot(run)
+            .await
+            .map_err(OrchestratorError::Journal)?
+        else {
+            return Ok(None);
+        };
+        let Some(state) = snap.state else {
+            return Ok(None);
+        };
+        if snap.version != self.version {
+            return Err(OrchestratorError::VersionFenceMismatch {
+                recorded: snap.version,
+                current: self.version.clone(),
+            });
+        }
+        let mut fold: Fold = serde_json::from_value(state).map_err(|e| {
+            OrchestratorError::Journal(orchestrator_core::JournalError::Backend(format!(
+                "snapshot state for {run:?} does not parse: {e}"
+            )))
+        })?;
+        if fold.covered_seq != Some(snap.seq) {
+            return Err(OrchestratorError::Journal(
+                orchestrator_core::JournalError::Backend(format!(
+                    "snapshot for {run:?} covers {:?}, not its own seq {}",
+                    fold.covered_seq, snap.seq
+                )),
+            ));
+        }
+        let tail = self
+            .journal
+            .load_since(run, snap.seq)
+            .await
+            .map_err(OrchestratorError::Journal)?;
+        let terminal = tail
+            .iter()
+            .any(|(_, e)| matches!(e, JournalEvent::RunCompleted));
+        support::fold_into(&mut fold, &tail);
+        Ok(Some((fold, terminal)))
+    }
+
+    /// Drive (or terminally re-read) a resume from a folded state — reached
+    /// identically by the full fold and the tail fold, so the two paths cannot
+    /// diverge past their fold.
+    async fn resume_with_fold(
+        &self,
+        run: RunId,
+        graph: &Graph,
+        fold: Fold,
+        terminal: bool,
+    ) -> Result<RunOutcome, OrchestratorError> {
         if terminal {
             // Already done: return the folded outcome WITHOUT re-driving (which
             // would append a second `RunCompleted`). Materialize each node's final
@@ -1482,10 +1613,10 @@ impl Executor {
             // thing on THIS path that can restore it, and without it a completed degraded
             // node reads back as un-degraded (`project_agent_outputs` owns the reasoning).
             let mut outcome = RunOutcome {
-                completed,
+                completed: fold.completed_order.clone(),
                 ..RunOutcome::default()
             };
-            for (node, output) in &node_last_output {
+            for (node, output) in &fold.node_last_output {
                 outcome
                     .outputs
                     .insert(node.clone(), self.materialize(output).await?);

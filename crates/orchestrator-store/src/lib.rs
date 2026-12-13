@@ -275,6 +275,8 @@ mod tests {
             budget: None,
             spent_micro_usd: 0,
             money_budget_micro_usd: None,
+            version: "v1".into(),
+            state: Some(serde_json::json!({ "fold": "shape-is-opaque-here" })),
         };
         journal.snapshot(run, snap).await.unwrap();
         let got = journal
@@ -295,6 +297,8 @@ mod tests {
             budget: None,
             spent_micro_usd: 0,
             money_budget_micro_usd: None,
+            version: "v1".into(),
+            state: None,
         };
         journal.snapshot(run, snap2).await.unwrap();
         assert_eq!(journal.latest_snapshot(run).await.unwrap().unwrap().seq, s1);
