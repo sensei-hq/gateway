@@ -29964,6 +29964,283 @@ mod loop_carried_state {
     }
 }
 
+/// AG-8 #146 — replanning at a lower tier on resume: when a journal-continuation
+/// drive produces a fresh graph for a coordinator iteration, a configured
+/// resume tier rewrites its `ModelCall`-chained nodes to the fallback chain;
+/// a fresh run never does, and without the config a resume keeps the planner's
+/// own chains. Journaled (pre-crash) iterations replay verbatim at their own tier.
+mod loop_resume_tier {
+    use super::*;
+    use crate::test_support::{two_window_chain_config, two_window_chain_gateway};
+    use std::sync::{Arc, Mutex};
+
+    fn lp() -> NodeId {
+        NodeId("lp".into())
+    }
+
+    fn working_node() -> Node {
+        Node {
+            id: NodeId("ok".into()),
+            kind: NodeKind::ModelCall {
+                chain: "c".into(),
+                payload: serde_json::json!({ "prompt": "fine" }),
+            },
+            deps: vec![],
+        }
+    }
+
+    fn tier_graph(max_iters: usize) -> Graph {
+        Graph {
+            nodes: vec![Node {
+                id: lp(),
+                kind: NodeKind::Loop {
+                    body: LoopBody::Expand {
+                        planner: orchestrator_core::PlannerRef::Injected,
+                    },
+                    input: serde_json::json!({ "goal": "g" }),
+                    gate: GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
+                    max_iters,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
+                },
+                deps: vec![],
+            }],
+        }
+    }
+
+    /// The crash graph: the same coordinator, but its gate asks a human once
+    /// (AG-8 #140) — so drive 1 pauses after iteration 0 with `lp/1` never
+    /// expanded, which is exactly the seam the resume tier serves.
+    fn gated_tier_graph(max_iters: usize) -> Graph {
+        Graph {
+            nodes: vec![Node {
+                id: lp(),
+                kind: NodeKind::Loop {
+                    body: LoopBody::Expand {
+                        planner: orchestrator_core::PlannerRef::Injected,
+                    },
+                    input: serde_json::json!({ "goal": "g" }),
+                    gate: GateSpec::HumanOnce {
+                        agent: AgentRef("reviewer".into()),
+                    },
+                    max_iters,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
+                },
+                deps: vec![],
+            }],
+        }
+    }
+
+    /// The human answer that keeps the loop iterating ("zzz-never" never
+    /// appears in the recorder's canned output).
+    fn decided(text: &str) -> JournalEvent {
+        JournalEvent::LoopGateDecided {
+            node: lp(),
+            option: text.to_string(),
+            actor: "operator".to_string(),
+        }
+    }
+
+    /// A gateway that knows a second, cheaper chat chain `"cheaper"` on the
+    /// same model as `"c"`'s primary entry (the recorder model serves both).
+    async fn tier_gateway() -> gateway::Gateway {
+        let (gateway, _calls) = two_window_chain_gateway().await;
+        let mut config = two_window_chain_config();
+        config.chains.insert(
+            "cheaper".into(),
+            kernel::types::config::FallbackChainConfig {
+                id: "cheaper".into(),
+                capability: kernel::types::capability::Capability::TextChat,
+                models: vec![kernel::types::config::ChainEntry {
+                    model: "small".into(),
+                    router: Some("r".into()),
+                    api_model_id: None,
+                    priority: 1,
+                    plane: Default::default(),
+                }],
+                fallback_triggers: Vec::new(),
+            },
+        );
+        gateway.update_config(config).await;
+        gateway
+    }
+
+    /// A planner that records inputs and always emits the working graph.
+    struct RecordingPlanner {
+        seen: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl orchestrator_core::Planner for RecordingPlanner {
+        async fn plan(&self, input: &serde_json::Value) -> Result<Graph, OrchestratorError> {
+            self.seen.lock().unwrap().push(input.clone());
+            Ok(Graph {
+                nodes: vec![working_node()],
+            })
+        }
+    }
+
+    /// The chain every `ModelCall` node in the `PlanExpanded` subgraph for
+    /// `path` carries, from the journal.
+    async fn journaled_chain(journal: &InMemoryJournal, run: RunId, path: &str) -> Option<String> {
+        let events = journal.load(run).await.unwrap();
+        events.iter().find_map(|(_, e)| match e {
+            JournalEvent::PlanExpanded { node, subgraph, .. } if node == &NodeId(path.into()) => {
+                subgraph.nodes.iter().find_map(|n| match &n.kind {
+                    NodeKind::ModelCall { chain, .. } => Some(chain.clone()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+    }
+
+    /// A fresh run with the tier configured never retier: the planner's own
+    /// chain ships and dispatches.
+    #[tokio::test]
+    async fn a_fresh_run_never_uses_the_resume_tier() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let gateway = tier_gateway().await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let planner: Arc<dyn orchestrator_core::Planner> =
+            Arc::new(RecordingPlanner { seen: seen.clone() });
+        let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+            .with_planner(planner)
+            .with_resume_chain("cheaper");
+        let out = exec
+            .run(run, &tier_graph(1))
+            .await
+            .expect("run yields an outcome");
+        assert!(out.failed.is_none(), "the loop completes: {out:?}");
+        assert_eq!(
+            journaled_chain(&journal, run, "lp/0").await.as_deref(),
+            Some("c"),
+            "a fresh run plans at the planner's own chain, never the tier"
+        );
+    }
+
+    /// The core behavior: iteration 0's expansion is journaled pre-crash at the
+    /// primary chain; the resume replays it verbatim and plans iteration 1
+    /// fresh at the fallback tier.
+    #[tokio::test]
+    async fn a_resumed_run_replans_at_the_lower_tier() {
+        use super::human_agent::human_registry;
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        // Drive 1 (fresh): iteration 0 plans + executes, then the
+        // once-per-loop human gate asks and the run PAUSES — no RunCompleted,
+        // and lp/1 was never expanded.
+        let (gw1, _c1) = recording_gateway().await;
+        let seen1 = Arc::new(Mutex::new(Vec::new()));
+        let planner1: Arc<dyn orchestrator_core::Planner> = Arc::new(RecordingPlanner {
+            seen: seen1.clone(),
+        });
+        let exec1 = Executor::new(Arc::new(gw1), Arc::new(journal.clone()), "v1")
+            .with_planner(planner1)
+            .with_registry(human_registry(Some(chrono::Duration::hours(1))))
+            .with_clock(Arc::new(AdvanceableClock::at(1_000)))
+            .with_resume_chain("cheaper");
+        let o1 = exec1.run(run, &gated_tier_graph(2)).await.expect("drive 1");
+        assert!(
+            o1.paused.is_some() && o1.failed.is_none(),
+            "drive 1 pauses on the gate ask: {o1:?}"
+        );
+        assert_eq!(
+            journaled_chain(&journal, run, "lp/0").await.as_deref(),
+            Some("c"),
+            "lp/0 was journaled at the primary chain before the crash"
+        );
+        assert!(
+            journaled_chain(&journal, run, "lp/1").await.is_none(),
+            "no PlanExpanded for lp/1 exists yet — the resume must plan it"
+        );
+        // The human answers "never stop", then drive 2 resumes: lp/0 replays
+        // from the journal verbatim; lp/1 is planned fresh at "cheaper".
+        journal
+            .append(run, decided("zzz-never"))
+            .await
+            .expect("the answer lands");
+        let seen2 = Arc::new(Mutex::new(Vec::new()));
+        let planner2: Arc<dyn orchestrator_core::Planner> = Arc::new(RecordingPlanner {
+            seen: seen2.clone(),
+        });
+        let gateway2 = tier_gateway().await;
+        let exec2 = Executor::new(Arc::new(gateway2), Arc::new(journal.clone()), "v1")
+            .with_planner(planner2)
+            .with_registry(human_registry(Some(chrono::Duration::hours(1))))
+            .with_clock(Arc::new(AdvanceableClock::at(1_000)))
+            .with_resume_chain("cheaper");
+        let o2 = exec2
+            .start(run, &gated_tier_graph(2))
+            .await
+            .expect("resume");
+        assert!(o2.failed.is_none(), "the resumed loop completes: {o2:?}");
+        assert_eq!(
+            journaled_chain(&journal, run, "lp/0").await.as_deref(),
+            Some("c"),
+            "lp/0 replays at its journaled (primary) tier — history is not rewritten"
+        );
+        assert_eq!(
+            journaled_chain(&journal, run, "lp/1").await.as_deref(),
+            Some("cheaper"),
+            "lp/1 is planned fresh ON RESUME at the fallback tier"
+        );
+        assert_eq!(
+            seen2.lock().unwrap().len(),
+            1,
+            "only the fresh iteration replanned; lp/0 replayed without a planner call"
+        );
+    }
+
+    /// Without a configured tier, a resumed replan keeps the planner's own chain.
+    #[tokio::test]
+    async fn without_a_configured_tier_a_resume_replans_at_the_primary_chain() {
+        use super::human_agent::human_registry;
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let (gw1, _c1) = recording_gateway().await;
+        let seen1 = Arc::new(Mutex::new(Vec::new()));
+        let planner1: Arc<dyn orchestrator_core::Planner> = Arc::new(RecordingPlanner {
+            seen: seen1.clone(),
+        });
+        let exec1 = Executor::new(Arc::new(gw1), Arc::new(journal.clone()), "v1")
+            .with_planner(planner1)
+            .with_registry(human_registry(Some(chrono::Duration::hours(1))))
+            .with_clock(Arc::new(AdvanceableClock::at(1_000)));
+        let o1 = exec1.run(run, &gated_tier_graph(2)).await.expect("drive 1");
+        assert!(
+            o1.paused.is_some(),
+            "drive 1 pauses on the gate ask: {o1:?}"
+        );
+
+        journal
+            .append(run, decided("zzz-never"))
+            .await
+            .expect("the answer lands");
+        let (gw2, _c2) = recording_gateway().await;
+        let seen2 = Arc::new(Mutex::new(Vec::new()));
+        let planner2: Arc<dyn orchestrator_core::Planner> = Arc::new(RecordingPlanner {
+            seen: seen2.clone(),
+        });
+        let exec2 = Executor::new(Arc::new(gw2), Arc::new(journal.clone()), "v1")
+            .with_planner(planner2)
+            .with_registry(human_registry(Some(chrono::Duration::hours(1))))
+            .with_clock(Arc::new(AdvanceableClock::at(1_000)));
+        let o2 = exec2
+            .start(run, &gated_tier_graph(2))
+            .await
+            .expect("resume");
+        assert!(o2.failed.is_none(), "the resumed loop completes: {o2:?}");
+        assert_eq!(
+            journaled_chain(&journal, run, "lp/1").await.as_deref(),
+            Some("c"),
+            "no tier configured ⇒ the resume replans at the planner's own chain"
+        );
+    }
+}
+
 /// AG-8 #141 — human-backed agents WITH tools: the human answers in the same
 /// `tool_calls` contract as a model turn, the calls dispatch through the journaled
 /// pipeline (all effect classes), and the loop continues until a round produces no

@@ -116,6 +116,16 @@ pub struct Executor {
     /// Run-scoped expansion counters (seeded from the journal on resume) the caps
     /// are checked against. Reset per run by `run_inner`/`start_inner`.
     expansion_counters: Arc<ExpansionCounters>,
+    /// AG-8 #146: the fallback chain a resumed coordinator re-plans at (the
+    /// lower tier). Configured via
+    /// [`with_resume_chain`](Self::with_resume_chain); `None` (the default) ⇒
+    /// resumed iterations re-plan at the planner's own chains, byte-identical.
+    resume_chain: Option<String>,
+    /// Whether THIS drive continues a journaled run (`start` with a non-empty
+    /// journal) rather than starting a fresh one. Set on the per-drive clone in
+    /// `start_inner` exactly like the expansion seed; read by the Loop-`Expand`
+    /// arm to decide whether the resume tier applies.
+    resumed: bool,
 }
 
 /// The terminal outcome of a run: the nodes that completed, the first failure,
@@ -1024,6 +1034,8 @@ impl Executor {
             max_expansions: 32,
             max_nodes: 512,
             expansion_counters: Arc::new(ExpansionCounters::default()),
+            resume_chain: None,
+            resumed: false,
         }
     }
 
@@ -1254,6 +1266,23 @@ impl Executor {
         self
     }
 
+    /// Wire the fallback chain a resumed coordinator (`Loop` + `Expand`) replans
+    /// its fresh iterations at (AG-8 #146): when a journal-continuation drive
+    /// produces an iteration's graph, every `ModelCall`-chained node in it
+    /// dispatches at this chain instead of its own. Fresh runs never see it.
+    /// Default none ⇒ resumed iterations keep their planner chains.
+    pub fn with_resume_chain(mut self, chain: impl Into<String>) -> Self {
+        self.resume_chain = Some(chain.into());
+        self
+    }
+
+    /// Mark this per-drive clone as a journal continuation (AG-8 #146) — set in
+    /// `start_inner` on the non-empty-journal branch only. `run()` never sets it.
+    fn with_resumed(mut self) -> Self {
+        self.resumed = true;
+        self
+    }
+
     /// A per-run clone with FRESH expansion counters seeded to `(expansions, nodes)`
     /// — 0/0 for a fresh `run`, or the journal's expansion tally for a resume — so the
     /// caps span the crash seam and every nested `run_expand` shares one counter.
@@ -1471,10 +1500,13 @@ impl Executor {
         //
         // Seed the expansion counters from the journaled expansions so the caps span
         // the crash seam, then rehydrate + resume off that per-run clone.
+        // AG-8 #146: mark the clone as a journal continuation so fresh iterations
+        // planned by a coordinator re-plan at the configured resume tier.
         let seed_nodes: usize = fold.expansions.values().map(|g| g.nodes.len()).sum();
         let this = self
             .clone()
-            .with_expansion_seed(fold.expansions.len(), seed_nodes);
+            .with_expansion_seed(fold.expansions.len(), seed_nodes)
+            .with_resumed();
         this.rehydrate_context(run, &fold).await?;
         // The RUN's own graph: a human-backed `Agent` node here is at the one
         // position §5.5 permits.
