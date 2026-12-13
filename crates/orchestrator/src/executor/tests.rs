@@ -2839,6 +2839,10 @@ fn label(event: &JournalEvent) -> String {
         JournalEvent::MapCompacted { node, children } => {
             format!("MapCompacted({}x{})", node.0, children.len())
         }
+        // AG-8 #149: the same exhaustiveness discipline for the agent manifest.
+        JournalEvent::AgentCompacted { node, turns } => {
+            format!("AgentCompacted({}x{})", node.0, turns.len())
+        }
         JournalEvent::PlanExpanded { node, .. } => format!("PlanExpanded({})", node.0),
         JournalEvent::PlannerSelected { node, agent } => {
             format!("PlannerSelected({}->{})", node.0, agent.0)
@@ -28695,21 +28699,33 @@ async fn a_budgeted_turn_replays_after_the_window_changes_underneath_it() {
         3 * (300_000 - orchestrator_core::MIN_OUTPUT_TOKENS - 2),
         rows[0]
     );
+    // AG-8 #149: a completed agent's pure turns compact into an AgentCompacted
+    // manifest — so after drive 2 the row is gone from the journal, and the
+    // memo entry that staged the replay lives in the manifest instead. Zero
+    // surviving rows plus the manifest entry is the compaction-era form of
+    // "recorded ONCE — it replayed from its memo rather than being re-run"
+    // (`calls2 == 1` alone cannot show this: a wrongly re-run turn 0 would
+    // consume that one scripted response and finalize).
+    let events = journal.load(run).await.expect("loads");
     assert_eq!(
-        journal
-            .load(run)
-            .await
-            .expect("loads")
+        events
             .iter()
             .filter(|(_, e)| matches!(
                 e,
                 JournalEvent::EffectRecorded { effect_id, .. } if effect_id == &turn0_eid
             ))
             .count(),
-        1,
-        "turn 0's model effect is recorded ONCE across both drives — it replayed from its \
-         memo rather than being re-run. `calls2 == 1` alone cannot show this: a wrongly \
-         re-run turn 0 would consume that one scripted response and finalize"
+        0,
+        "turn 0's model effect is compacted away after B completed (AG-8 #149)"
+    );
+    assert!(
+        events.iter().any(|(_, e)| matches!(
+            e,
+            JournalEvent::AgentCompacted { node, turns }
+                if node == &NodeId("B".into())
+                    && turns.iter().any(|t| t.index == 0)
+        )),
+        "the turn survived as a manifest entry with its digest: {events:?}"
     );
 }
 
@@ -30479,6 +30495,193 @@ mod tail_fold {
             serde_json::to_value(&back).expect("re-serializes"),
             json,
             "the fold round-trips identically through JSON"
+        );
+    }
+}
+
+/// AG-8 #149 — compaction of agent child runs: a completed `Agent` node's Pure
+/// model turns are collapsed into one `AgentCompacted` manifest (removed rows,
+/// manifest replays them from the CAS on resume) while tool effects stay
+/// verbatim. Never without a content store, never for a failed agent, never for
+/// a human-backed agent (which has no model turns to collapse).
+mod agent_turn_compaction {
+    use super::*;
+    use orchestrator_store::InMemoryContentStore;
+
+    fn calc_tools() -> Arc<ToolRegistry> {
+        Arc::new(ToolRegistry::default().with_tool(Arc::new(Calc)))
+    }
+
+    /// The two-turn agent: turn 0 calls `calc`, turn 1 answers "done". Journals
+    /// three EffectRecorded rows for n1: turn-0 model, calc, turn-1 model.
+    async fn two_turn_gateway() -> gateway::Gateway {
+        let (gateway, _calls) = scripted_gateway(vec![
+            tool_call_response("t1", "calc", "{\"op\":\"add\",\"a\":2,\"b\":3}"),
+            final_response("done"),
+        ])
+        .await;
+        gateway
+    }
+
+    fn two_turn_graph() -> Graph {
+        Graph {
+            nodes: vec![agent_node("n1", "a", "compute")],
+        }
+    }
+
+    async fn labels(journal: &InMemoryJournal, run: RunId) -> Vec<String> {
+        journal
+            .load(run)
+            .await
+            .unwrap()
+            .iter()
+            .map(|(_, e)| label(e))
+            .collect()
+    }
+
+    /// The core behavior: a completed agent's pure model turns collapse into
+    /// one manifest, the tool effect survives verbatim, and the resume replays
+    /// the turns from the manifest with zero gateway calls.
+    #[tokio::test]
+    async fn a_completed_agents_pure_turns_compact_and_resume_without_respend() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let gateway = two_turn_gateway().await;
+        let content = InMemoryContentStore::new();
+        let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+            .with_registry(tool_agent_registry())
+            .with_tools(calc_tools())
+            .with_content_store(Arc::new(content.clone()));
+        let out = exec.run(run, &two_turn_graph()).await.expect("run");
+        assert!(out.failed.is_none(), "{:?}", out.failed);
+        assert_eq!(out.outputs[&NodeId("n1".into())]["text"], "done");
+
+        let labels = labels(&journal, run).await;
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|l| l.starts_with("AgentCompacted"))
+                .count(),
+            1,
+            "exactly one manifest, the turns collapsed: {labels:?}"
+        );
+        assert_eq!(
+            labels.iter().filter(|l| *l == "EffectRecorded(n1)").count(),
+            1,
+            "only the calc tool effect survives verbatim (both model turns compacted): {labels:?}"
+        );
+        // The manifest carries both turns.
+        let events = journal.load(run).await.unwrap();
+        let turns = events.iter().find_map(|(_, e)| match e {
+            JournalEvent::AgentCompacted { turns, .. } => Some(turns.len()),
+            _ => None,
+        });
+        assert_eq!(turns, Some(2), "two turn entries in the manifest");
+
+        // Resume: replay from the manifest + surviving tool row, zero gateway calls.
+        let (gw2, calls2) = recording_gateway().await;
+        let exec2 = Executor::new(Arc::new(gw2), Arc::new(journal.clone()), "v1")
+            .with_registry(tool_agent_registry())
+            .with_tools(calc_tools())
+            .with_content_store(Arc::new(content));
+        let o2 = exec2.start(run, &two_turn_graph()).await.expect("resume");
+        assert!(o2.failed.is_none(), "{:?}", o2.failed);
+        assert_eq!(
+            calls2.lock().unwrap().len(),
+            0,
+            "the compacted resume re-spent nothing: {o2:?}"
+        );
+        assert_eq!(o2.outputs[&NodeId("n1".into())]["text"], "done");
+    }
+
+    /// Without a content store there is nowhere to keep the collapsed content
+    /// addressable, so nothing is ever compacted.
+    #[tokio::test]
+    async fn an_agent_without_a_content_store_is_never_compacted() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let gateway = two_turn_gateway().await;
+        let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+            .with_registry(tool_agent_registry())
+            .with_tools(calc_tools());
+        let out = exec.run(run, &two_turn_graph()).await.expect("run");
+        assert!(out.failed.is_none(), "{:?}", out.failed);
+        let labels = labels(&journal, run).await;
+        assert!(
+            !labels.iter().any(|l| l.starts_with("AgentCompacted")),
+            "no CAS ⇒ no manifest: {labels:?}"
+        );
+        assert_eq!(
+            labels.iter().filter(|l| *l == "EffectRecorded(n1)").count(),
+            3,
+            "all three child records survive verbatim: {labels:?}"
+        );
+    }
+
+    /// A failed agent keeps its turn records: its resume re-attempts them.
+    #[tokio::test]
+    async fn a_failed_agent_is_never_compacted() {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let (gateway, _calls) = scripted_gateway(vec![
+            tool_call_response("t1", "calc", "{\"op\":\"add\",\"a\":1,\"b\":1}"),
+            tool_call_response("t2", "calc", "{\"op\":\"add\",\"a\":1,\"b\":1}"),
+        ])
+        .await;
+        let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+            .with_registry(tool_agent_registry())
+            .with_tools(calc_tools())
+            .with_content_store(Arc::new(InMemoryContentStore::new()))
+            .with_max_steps(2);
+        let out = exec.run(run, &two_turn_graph()).await.expect("run");
+        assert!(
+            out.failed.is_some(),
+            "max_steps halts the never-final agent: {out:?}"
+        );
+        let labels = labels(&journal, run).await;
+        assert!(
+            !labels.iter().any(|l| l.starts_with("AgentCompacted")),
+            "a failed agent is never compacted: {labels:?}"
+        );
+    }
+
+    /// A human-backed agent has no model turns to collapse — its tool effects
+    /// and answers stay verbatim.
+    #[tokio::test]
+    async fn a_human_agent_is_never_compacted() {
+        use super::human_agent::human_registry;
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let (gw, _calls) = recording_gateway().await;
+        let exec = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry(human_registry(Some(chrono::Duration::hours(1))))
+            .with_clock(Arc::new(AdvanceableClock::at(1_000)))
+            .with_content_store(Arc::new(InMemoryContentStore::new()));
+        let graph = Graph {
+            nodes: vec![agent_node("n1", "reviewer", "review the MSA")],
+        };
+        let o1 = exec.start(run, &graph).await.expect("asks");
+        assert!(
+            o1.paused.is_some(),
+            "the run pauses awaiting the answer: {o1:?}"
+        );
+        journal
+            .append(
+                run,
+                JournalEvent::AgentAnswered {
+                    node: NodeId("n1".into()),
+                    text: "approved".into(),
+                    actor: "operator".into(),
+                },
+            )
+            .await
+            .expect("the answer lands");
+        let o2 = exec.start(run, &graph).await.expect("drives");
+        assert!(o2.failed.is_none(), "{:?}", o2.failed);
+        let labels = labels(&journal, run).await;
+        assert!(
+            !labels.iter().any(|l| l.starts_with("AgentCompacted")),
+            "a human-backed agent has no model turns to compact: {labels:?}"
         );
     }
 }
