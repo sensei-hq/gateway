@@ -5925,9 +5925,10 @@ async fn loop_over_an_expand_body_refines_across_iterations() {
     );
 }
 
-/// AC3 (behavioral) — the Expand-body refine threads: iteration 1's planner input IS
-/// iteration 0's output (sink map), not the original input. A recording planner captures
-/// each plan(input) call; asserting seen[1] carries iter-0's sink proves the refine.
+/// AC3 (behavioral, AG-8 #145) — the Expand-body carry: iteration 1's planner input
+/// carries iteration 0's output (sink map) as `previous_output` AND still carries the
+/// original input (a raw refine thread would drop it). A recording planner captures
+/// each plan(input) call; asserting seen[1] carries iter-0's sink proves the carry.
 #[tokio::test]
 async fn loop_expand_body_refine_threads_prior_output_into_next_planner_input() {
     use std::sync::Mutex;
@@ -5979,20 +5980,31 @@ async fn loop_expand_body_refine_threads_prior_output_into_next_planner_input() 
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2, "planner called once per iteration: {seen:?}");
     assert_eq!(
-        seen[0],
+        seen[0]["original_input"],
         serde_json::json!({ "goal": "start" }),
-        "iter 0 sees the initial input"
+        "iter 0 sees the initial input as original_input"
     );
-    // iter 1's planner input is iter 0's OUTPUT (the sink map {n1: {model,text}}), NOT the initial input.
+    assert_eq!(
+        seen[0]["previous_output"],
+        serde_json::Value::Null,
+        "iter 0 has no progress yet"
+    );
+    // iter 1's planner input carries iter 0's OUTPUT (the sink map {n1: {model,text}})
+    // as previous_output, alongside the still-present original input (#145).
     assert!(
-        seen[1].get("n1").is_some(),
-        "iter 1 planner input must carry iter 0's sink output (refine); got {:?}",
+        seen[1]["previous_output"].get("n1").is_some(),
+        "iter 1 planner input must carry iter 0's sink output as previous_output; got {:?}",
         seen[1]
+    );
+    assert_eq!(
+        seen[1]["original_input"],
+        serde_json::json!({ "goal": "start" }),
+        "iter 1 still carries the original input (the carry)"
     );
     assert_ne!(
         seen[1],
         serde_json::json!({ "goal": "start" }),
-        "iter 1 must NOT re-see the initial input"
+        "iter 1 must NOT re-see the bare initial input"
     );
 }
 
@@ -29741,6 +29753,214 @@ mod loop_replan {
             "an all-failing loop fails after the bound, surfacing the last failure: {out:?}"
         );
         assert_eq!(seen.lock().unwrap().len(), 2, "every slot replanned");
+    }
+}
+
+/// AG-8 #145 — carrying state across iterations: an `Expand` body's planner
+/// input always carries the original loop input plus the latest successful
+/// output (and the latest failure, when the previous iteration failed), on
+/// every iteration — not just the previous slot's raw value. Non-Expand
+/// bodies keep chaining raw values (guarded by the existing threading tests).
+mod loop_carried_state {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn lp() -> NodeId {
+        NodeId("lp".into())
+    }
+
+    fn failing_node() -> Node {
+        Node {
+            id: NodeId("boom".into()),
+            kind: NodeKind::ModelCall {
+                chain: "no-such-chain".into(),
+                payload: serde_json::json!({}),
+            },
+            deps: vec![],
+        }
+    }
+
+    fn working_node() -> Node {
+        Node {
+            id: NodeId("ok".into()),
+            kind: NodeKind::ModelCall {
+                chain: "c".into(),
+                payload: serde_json::json!({ "prompt": "fine" }),
+            },
+            deps: vec![],
+        }
+    }
+
+    fn state_graph(max_iters: usize) -> Graph {
+        Graph {
+            nodes: vec![Node {
+                id: lp(),
+                kind: NodeKind::Loop {
+                    body: LoopBody::Expand {
+                        planner: orchestrator_core::PlannerRef::Injected,
+                    },
+                    input: serde_json::json!({ "goal": "g" }),
+                    gate: GateSpec::Pure(LoopGate::TextContains("zzz-never".into())),
+                    max_iters,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
+                },
+                deps: vec![],
+            }],
+        }
+    }
+
+    /// Records planner inputs; each emission is `emissions[i]` (the last one
+    /// repeats when the loop plans more often than the script runs long).
+    struct ScriptPlanner {
+        emissions: Vec<Graph>,
+        seen: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl orchestrator_core::Planner for ScriptPlanner {
+        async fn plan(&self, input: &serde_json::Value) -> Result<Graph, OrchestratorError> {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(input.clone());
+            let i = (seen.len() - 1).min(self.emissions.len() - 1);
+            Ok(self.emissions[i].clone())
+        }
+    }
+
+    fn graph_with(node: Node) -> Graph {
+        Graph { nodes: vec![node] }
+    }
+
+    /// Every planner input carries the original input and the latest output:
+    /// iteration 0 has no progress yet (`previous_output: null`), iteration 1
+    /// sees iteration 0's sink output alongside the still-present original.
+    #[tokio::test]
+    async fn every_planner_input_carries_the_original_and_the_latest_output() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let planner: Arc<dyn orchestrator_core::Planner> = Arc::new(ScriptPlanner {
+            emissions: vec![graph_with(working_node())],
+            seen: seen.clone(),
+        });
+        let (gateway, _c) = recording_gateway().await;
+        let exec = Executor::new(Arc::new(gateway), Arc::new(InMemoryJournal::new()), "v1")
+            .with_planner(planner);
+        let out = exec
+            .run(RunId(uuid::Uuid::new_v4()), &state_graph(2))
+            .await
+            .expect("run");
+        assert!(out.failed.is_none(), "the loop completes: {out:?}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "two planner calls: {seen:?}");
+        assert_eq!(
+            seen[0]["original_input"],
+            serde_json::json!({ "goal": "g" }),
+            "iter 0 carries the loop's original input"
+        );
+        assert_eq!(
+            seen[0]["previous_output"],
+            serde_json::Value::Null,
+            "iter 0 has no progress yet"
+        );
+        assert_eq!(
+            seen[0]["last_failure"],
+            serde_json::Value::Null,
+            "iter 0 has no failure"
+        );
+        assert_eq!(
+            seen[1]["original_input"],
+            serde_json::json!({ "goal": "g" }),
+            "iter 1 still carries the original input (not just the latest)"
+        );
+        assert!(
+            seen[1]["previous_output"]["ok"].is_object(),
+            "iter 1's previous_output is iter 0's sink map: {:?}",
+            seen[1]["previous_output"]
+        );
+        assert_eq!(
+            seen[1]["last_failure"],
+            serde_json::Value::Null,
+            "iter 1 follows a success, so no failure rides along"
+        );
+    }
+
+    /// A failure does not drop the carried state: the next planner input still
+    /// has the original input, carries the failure text, and `previous_output`
+    /// is null (nothing has succeeded yet).
+    #[tokio::test]
+    async fn a_failure_keeps_the_original_and_adds_the_failure() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let planner: Arc<dyn orchestrator_core::Planner> = Arc::new(ScriptPlanner {
+            emissions: vec![graph_with(failing_node()), graph_with(working_node())],
+            seen: seen.clone(),
+        });
+        let (gateway, _c) = recording_gateway().await;
+        let exec = Executor::new(Arc::new(gateway), Arc::new(InMemoryJournal::new()), "v1")
+            .with_planner(planner);
+        exec.run(RunId(uuid::Uuid::new_v4()), &state_graph(2))
+            .await
+            .expect("run");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "two planner calls: {seen:?}");
+        assert_eq!(
+            seen[1]["original_input"],
+            serde_json::json!({ "goal": "g" }),
+            "the original survives a failure"
+        );
+        assert_eq!(
+            seen[1]["previous_output"],
+            serde_json::Value::Null,
+            "nothing succeeded yet, so previous_output stays null"
+        );
+        assert!(
+            seen[1]["last_failure"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "the failure text rides along: {:?}",
+            seen[1]["last_failure"]
+        );
+    }
+
+    /// After a success, a failure, then a success: the third planner input's
+    /// `previous_output` is the last SUCCESSFUL output (iteration 0's), not
+    /// null and not the failed slot's (empty) product.
+    #[tokio::test]
+    async fn a_later_failure_keeps_the_last_successful_output() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let planner: Arc<dyn orchestrator_core::Planner> = Arc::new(ScriptPlanner {
+            emissions: vec![
+                graph_with(working_node()),
+                graph_with(failing_node()),
+                graph_with(working_node()),
+            ],
+            seen: seen.clone(),
+        });
+        let (gateway, _c) = recording_gateway().await;
+        let exec = Executor::new(Arc::new(gateway), Arc::new(InMemoryJournal::new()), "v1")
+            .with_planner(planner);
+        let out = exec
+            .run(RunId(uuid::Uuid::new_v4()), &state_graph(3))
+            .await
+            .expect("run");
+        assert!(out.failed.is_none(), "the loop completes: {out:?}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "three planner calls: {seen:?}");
+        assert_eq!(
+            seen[2]["original_input"],
+            serde_json::json!({ "goal": "g" }),
+            "the original is still there on iteration 2"
+        );
+        assert!(
+            seen[2]["previous_output"]["ok"].is_object(),
+            "previous_output is the last successful sink (iter 0), kept across iter 1's failure: {:?}",
+            seen[2]["previous_output"]
+        );
+        assert!(
+            seen[2]["last_failure"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "iter 2 sees iter 1's failure: {:?}",
+            seen[2]["last_failure"]
+        );
     }
 }
 

@@ -541,14 +541,18 @@ impl Executor {
         }
 
         let mut current_input = input.clone();
+        // AG-8 #145: the loop's original input, carried (for Expand) into every
+        // iteration's planner input; never mutated.
+        let original_input = input.clone();
         let mut last_output = serde_json::Value::Null;
         let mut converged = false;
         let mut iterations = 0usize;
-        // AG-8 #144: whether any iteration succeeded, and the most recent failure.
-        // A loop whose iterations were ALL consumed by failures has no output worth
+        // AG-8 #144: whether any iteration succeeded, and the failure of the
+        // immediately preceding iteration (`None` after a success). A loop whose
+        // iterations were ALL consumed by failures has no output worth
         // completing with — it fails instead (no silent finalize).
         let mut succeeded_any = false;
-        let mut last_failure: Option<String> = None;
+        let mut pending_failure: Option<String> = None;
         // AG-8 #143: the money backstop threshold (budget minus the synthesis
         // reserve). A budgeted loop with no reserve runs to its full budget — the
         // run-level money cap still guards the finalize turn itself.
@@ -569,12 +573,21 @@ impl Executor {
             // iteration that replans: `iterations` is work consumed, not successes.
             iterations += 1;
             let path = format!("{}/{}", loop_node.id.0, i);
+            // AG-8 #145: an Expand planner reads the carried state (original +
+            // latest progress + pending failure); every other body keeps the
+            // raw threaded value in `current_input`.
+            let body_input = if matches!(body, LoopBody::Expand { .. }) {
+                carried_state(&original_input, &last_output, &pending_failure)
+            } else {
+                current_input.clone()
+            };
             let output = match self
-                .run_loop_body(run, &path, body, &current_input, fold)
+                .run_loop_body(run, &path, body, &body_input, fold)
                 .await?
             {
                 LoopBodyOutcome::Output(o) => {
                     succeeded_any = true;
+                    pending_failure = None;
                     o
                 }
                 LoopBodyOutcome::Failed(message) => {
@@ -584,11 +597,7 @@ impl Executor {
                     // Any other body has nothing to replan with and keeps failing
                     // the Loop exactly as before.
                     if matches!(body, LoopBody::Expand { .. }) {
-                        last_failure = Some(message.clone());
-                        current_input = serde_json::json!({
-                            "previous_input": current_input,
-                            "last_failure": message,
-                        });
+                        pending_failure = Some(message);
                         continue;
                     }
                     let msg = format!("loop {:?} failed at iteration {i}: {message}", loop_node.id);
@@ -731,8 +740,8 @@ impl Executor {
             // object instead would leave a ModelCall body with no `prompt` (an
             // empty request every iteration) — a silent no-op refine. A `Subgraph`
             // body does not thread (each iteration is a fresh re-run over `input`);
-            // an `Expand` body threads the whole output (its sink map) as the next
-            // planner input.
+            // an `Expand` body does not read `current_input` at all (AG-8 #145):
+            // its planner input is the carried state built at the call site.
             let text = output
                 .get("text")
                 .cloned()
@@ -752,12 +761,20 @@ impl Executor {
         // tail (no extra dispatch, no extra spend). A finalize failure fails the
         // Loop — it IS a body turn; a finalize pause pauses it.
         if backstopped {
+            // The finalize turn is a body turn, so it reads the same input the
+            // next iteration would have (carried state for Expand, raw thread
+            // otherwise).
+            let finalize_input = if matches!(body, LoopBody::Expand { .. }) {
+                carried_state(&original_input, &last_output, &pending_failure)
+            } else {
+                current_input.clone()
+            };
             last_output = match self
                 .run_loop_body(
                     run,
                     &format!("{}/finalize", loop_node.id.0),
                     body,
-                    &current_input,
+                    &finalize_input,
                     fold,
                 )
                 .await?
@@ -784,7 +801,7 @@ impl Executor {
         // at least the finalize succeeded.
         if !succeeded_any
             && !backstopped
-            && let Some(message) = last_failure
+            && let Some(message) = pending_failure
         {
             let msg = format!(
                 "loop {:?} failed after {iterations} failed iterations (last failure: {message})",
@@ -901,6 +918,25 @@ enum LoopBodyOutcome {
     Paused(String),
 }
 
+/// AG-8 #145 — the carried state an `Expand` planner sees on each iteration:
+/// the loop's ORIGINAL input (which a raw refine thread drops after the first
+/// iteration), the latest successful output as progress, and the failure text
+/// when the immediately preceding iteration failed (AG-8 #144's replan
+/// context). All three ride every iteration so the planner's input shape is
+/// uniform; `previous_output` is `Null` before the first success and
+/// `last_failure` is `Null` when the previous slot succeeded.
+fn carried_state(
+    original_input: &serde_json::Value,
+    previous_output: &serde_json::Value,
+    last_failure: &Option<String>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "original_input": original_input,
+        "previous_output": previous_output,
+        "last_failure": last_failure.as_ref().map_or(serde_json::Value::Null, |f| serde_json::Value::String(f.clone())),
+    })
+}
+
 impl Executor {
     async fn run_loop_body(
         &self,
@@ -956,8 +992,8 @@ impl Executor {
             },
             // An Expand body: plan+execute a fresh graph under `path` each turn
             // (shared `drive_expand_with` — resume/cap/journal), the `Completed`
-            // sink map is the turn's output; a failure fails the Loop, a pause
-            // pauses it.
+            // sink map is the turn's output; a failure is returned as `Failed`
+            // (the Loop replans per AG-8 #144), a pause pauses it.
             LoopBody::Expand { planner } => match self
                 .drive_expand_with(run, &NodeId(path.to_string()), input, planner, fold)
                 .await?
