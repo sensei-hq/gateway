@@ -8254,3 +8254,59 @@ async fn a_failing_trace_write_cannot_fail_the_call() {
         "and the ledger row lands: the two writes are independent"
     );
 }
+
+/// AG-8 #151 — the `chains()` accessor: the live chain configs, mirroring
+/// `config.chains` one-for-one.
+#[tokio::test]
+async fn chains_lists_the_configured_chains() {
+    let gw = test_gateway();
+    let chains = gw.chains().await;
+    assert_eq!(
+        chains.keys().cloned().collect::<Vec<_>>(),
+        vec!["chat_chain"],
+        "the single configured chain, by id: {chains:?}"
+    );
+    assert_eq!(
+        chains["chat_chain"].capability,
+        Capability::TextChat,
+        "and with its own config, not just its name"
+    );
+}
+
+/// The accessor reads the LIVE config (a swapped config is visible on the next
+/// call — nothing is cached); an empty config reads back empty.
+#[tokio::test]
+async fn chains_follows_update_config_and_reads_empty() {
+    let gw = test_gateway();
+    let mut config = test_config_with_noop();
+    config.chains.insert(
+        "other".into(),
+        FallbackChainConfig {
+            id: "other".into(),
+            capability: Capability::TextEmbed,
+            models: vec![],
+            fallback_triggers: vec![],
+        },
+    );
+    gw.update_config(config).await;
+    let ids: Vec<String> = {
+        let mut keys: Vec<_> = gw.chains().await.keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(
+        ids,
+        vec!["chat_chain", "other"],
+        "both chains after the swap"
+    );
+
+    let gw = Gateway::new(
+        GatewayConfig::default(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    );
+    assert!(
+        gw.chains().await.is_empty(),
+        "no chains configured ⇒ no chains"
+    );
+}
