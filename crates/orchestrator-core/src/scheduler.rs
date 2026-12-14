@@ -12,6 +12,10 @@ use chrono::{DateTime, Duration, Utc};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RunStatus {
+    /// AG-8 #162: queued by a detached submit — never driven yet, due to be
+    /// claimed (and flipped to `Waking`) once its `next_wake` arrives. A
+    /// never-driven row: the first claim is a FULL run, not a resume.
+    Pending,
     /// In-flight — either `submit`'s initial drive or a claimed wake; lease-protected.
     Waking,
     /// Awaiting a wake at `next_wake` (a NULL `next_wake` ⇒ needs `force_wake`).
@@ -31,6 +35,7 @@ pub enum RunStatus {
 impl RunStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
+            RunStatus::Pending => "pending",
             RunStatus::Waking => "waking",
             RunStatus::Paused => "paused",
             RunStatus::Completed => "completed",
@@ -41,6 +46,7 @@ impl RunStatus {
     }
     pub fn from_db_str(s: &str) -> Option<Self> {
         Some(match s {
+            "pending" => RunStatus::Pending,
             "waking" => RunStatus::Waking,
             "paused" => RunStatus::Paused,
             "completed" => RunStatus::Completed,
@@ -117,8 +123,10 @@ impl RunLock for UncontendedRunLock {
 /// A durable store of the scheduler's wake set — one row per submitted run holding its ORIGINAL graph
 /// (so any process can re-drive `Executor::start(run, graph)` at the deadline) + its schedule/status.
 ///
-/// The status transitions are: `enqueue` → `waking`; a paused drive → `record_paused` (`paused`); a
-/// terminal drive → `record_terminal` (`completed`|`failed`); `cancel` → `cancelled`. `record_paused`/
+/// The status transitions are: `enqueue` → `waking`; `enqueue_pending` → `pending`
+/// (AG-8 #162 — claimed to `waking` when its `next_wake` arrives); a paused drive →
+/// `record_paused` (`paused`); a terminal drive → `record_terminal`
+/// (`completed`|`failed`); `cancel` → `cancelled`. `record_paused`/
 /// `record_terminal` are CONDITIONAL on the row being `waking`, so a concurrent `cancel` wins and a
 /// cancelled row is never resurrected.
 #[async_trait::async_trait]
@@ -145,6 +153,22 @@ pub trait SchedulerStore: Send + Sync {
         graph: &Graph,
         now: DateTime<Utc>,
     ) -> Result<(), OrchestratorError>;
+
+    /// AG-8 #162: insert a NEW run `pending` (queued, never driven) — the detached-submit
+    /// mirror of [`enqueue`](Self::enqueue) (same loudness, same graph storage, due at the
+    /// enqueue `now`). Defaulted so a pre-existing backend keeps compiling: without an
+    /// override it falls back to `enqueue` (the row lands `waking` instead of `pending` —
+    /// still never inline-driven by `submit_detached` — and is claimed as a stale `waking`
+    /// once its lease ages; the status reads `waking` rather than `pending` until the
+    /// backend learns the state).
+    async fn enqueue_pending(
+        &self,
+        run: RunId,
+        graph: &Graph,
+        now: DateTime<Utc>,
+    ) -> Result<(), OrchestratorError> {
+        self.enqueue(run, graph, now).await
+    }
 
     /// A drive PAUSED: `waking` → `paused` with `next_wake` (`None` ⇒ NULL, no timer). Conditional on
     /// the current status being `waking`; a no-op (not an error) otherwise.
