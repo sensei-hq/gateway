@@ -79,7 +79,11 @@ provider⇒`RunPaused`, R3). Default tools use the structural key ⇒ byte-ident
   **halts** (never a silent re-run or re-memoize).
 - **Version fence** — `RunStarted` records the executor `version`. A resume by
   an executor of a different version is refused (`VersionFenceMismatch`) rather
-  than folding a journal it may misinterpret.
+  than folding a journal it may misinterpret. The one exception (AG-8 #163):
+  a mismatch that is *only* a moved registry generation — both versions carry
+  `#cfg`, the base matches, only the generation differs — resumes and re-pins
+  to the current generation, journalling a `RunRePinned` marker (terminal
+  runs re-read folded: no marker).
 
 ## Resume / fold
 
@@ -152,6 +156,13 @@ Feature: Durable executor (spine)
     When an executor of version "v2" tries to resume it
     Then it refuses with VersionFenceMismatch { recorded: "v1", current: "v2" }
     And the gateway is never called
+
+  Scenario: A resume across a moved generation re-pins
+    Given a journal whose RunStarted recorded version "v1#cfg0"
+    And the registry has reloaded to generation 1
+    When the (now generation-1-pinned) executor resumes it
+    Then it drives to completion (journaled effects replay via the memo)
+    And a RunRePinned marker { old_version: "v1#cfg0", new_version: "v1#cfg1" } is journaled
 
   Scenario: Strict journal fails loud
     Given an ExecutionJournal whose append always errors
