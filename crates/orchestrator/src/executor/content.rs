@@ -221,6 +221,66 @@ pub(super) fn scrub_secret_values(v: &serde_json::Value, secrets: &[&str]) -> se
     scrub_walk(v, &ordered)
 }
 
+/// Mint per-call tokenization for resolved secrets (AG-8 #161): each secret is
+/// replaced by an opaque token, so a tool executes holding NO plaintext. Returns
+/// `(tokenized, backref)` — the map to inject into the tool ctx, and the
+/// token→secret restore pairs to undo the tokenization on the tool's result.
+/// Tokens are random and live only in this call's frame: never journaled
+/// (what journals is the restored + scrubbed output), never hashed, and useless
+/// after the call ends (each call mints fresh ones).
+pub(super) fn tokenize_secrets(
+    resolved: &std::collections::HashMap<String, orchestrator_core::Secret>,
+) -> (
+    std::collections::HashMap<String, orchestrator_core::Secret>,
+    Vec<(String, String)>,
+) {
+    let mut tokenized = std::collections::HashMap::with_capacity(resolved.len());
+    let mut backref = Vec::with_capacity(resolved.len());
+    for (cred_ref, secret) in resolved {
+        let token = format!("gw-token-{}", uuid::Uuid::new_v4());
+        backref.push((token.clone(), secret.expose().to_string()));
+        tokenized.insert(cred_ref.clone(), orchestrator_core::Secret::new(token));
+    }
+    (tokenized, backref)
+}
+
+/// Undo [`tokenize_secrets`] on a tool result (AG-8 #161): replace every
+/// occurrence of each token with its secret, in every string leaf — the mirror
+/// of [`scrub_secret_values`], which the executor runs on the RESTORED value
+/// next, so a restored secret is scrubbed to `[REDACTED]` exactly like an
+/// un-tokenized echo always was. Whole-token exact replace, same leaf walk.
+pub(super) fn restore_tokens(
+    v: &serde_json::Value,
+    backref: &[(String, String)],
+) -> serde_json::Value {
+    if backref.is_empty() {
+        return v.clone();
+    }
+    restore_walk(v, backref)
+}
+
+/// The recursive string-leaf walker for [`restore_tokens`].
+fn restore_walk(v: &serde_json::Value, backref: &[(String, String)]) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => {
+            let mut out = s.clone();
+            for (token, secret) in backref {
+                out = out.replace(token.as_str(), secret);
+            }
+            serde_json::Value::String(out)
+        }
+        serde_json::Value::Array(a) => {
+            serde_json::Value::Array(a.iter().map(|x| restore_walk(x, backref)).collect())
+        }
+        serde_json::Value::Object(o) => serde_json::Value::Object(
+            o.iter()
+                .map(|(k, x)| (k.clone(), restore_walk(x, backref)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// The recursive string-leaf walker for [`scrub_secret_values`]. `secrets` is already
 /// filtered non-empty and length-sorted (longest first) by the public entry point.
 fn scrub_walk(v: &serde_json::Value, secrets: &[&str]) -> serde_json::Value {
@@ -261,6 +321,59 @@ mod tests {
                 "no partial leak regardless of secret order: {order:?}"
             );
         }
+    }
+
+    /// AG-8 #161: restore is the scrub's mirror — a token ANYWHERE in a string
+    /// leaf (nested, embedded) comes back as its secret, and unknown strings
+    /// are untouched.
+    #[test]
+    fn restore_swaps_tokens_back_everywhere() {
+        let backref = vec![
+            ("gw-token-t1".to_string(), "s1".to_string()),
+            ("gw-token-t2".to_string(), "s2".to_string()),
+        ];
+        let v = serde_json::json!({
+            "a": ["gw-token-t1", {"b": "x gw-token-t2 y"}],
+            "c": "untouched",
+        });
+        let got = super::restore_tokens(&v, &backref);
+        assert_eq!(
+            got,
+            serde_json::json!({ "a": ["s1", {"b": "x s2 y"}], "c": "untouched" })
+        );
+    }
+
+    /// No mappings ⇒ identity (calls without credentials are byte-identical).
+    #[test]
+    fn restore_with_no_mappings_is_identity() {
+        let v = serde_json::json!({ "a": "gw-token-t1" });
+        assert_eq!(super::restore_tokens(&v, &[]), v);
+    }
+
+    /// tokenize mints distinct per-secret tokens and recovers them with restore.
+    #[test]
+    fn tokenized_secrets_round_trip() {
+        let mut resolved = std::collections::HashMap::new();
+        resolved.insert(
+            "a".to_string(),
+            orchestrator_core::Secret::new("sa".to_string()),
+        );
+        resolved.insert(
+            "b".to_string(),
+            orchestrator_core::Secret::new("sb".to_string()),
+        );
+        let (tokenized, backref) = super::tokenize_secrets(&resolved);
+        assert_ne!(
+            tokenized["a"].expose(),
+            tokenized["b"].expose(),
+            "distinct tokens per secret"
+        );
+        let v = serde_json::json!([tokenized["a"].expose(), tokenized["b"].expose()]);
+        assert_eq!(
+            super::restore_tokens(&v, &backref),
+            serde_json::json!(["sa", "sb"]),
+            "and they restore to the real secrets"
+        );
     }
 }
 

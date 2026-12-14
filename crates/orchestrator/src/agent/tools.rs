@@ -42,9 +42,11 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
-    /// The raw, EXPOSED (plaintext) injected secret values, for the executor's per-call
-    /// exact-value scrub (Task 3). Named to self-document the exposure at the call site,
-    /// matching the [`Secret::expose`](orchestrator_core::Secret::expose) convention.
+    /// The raw, EXPOSED injected credential values exactly as the tool saw them, for the
+    /// executor's per-call exact-value scrub (Task 3). Named to self-document the exposure
+    /// at the call site, matching the [`Secret::expose`](orchestrator_core::Secret::expose)
+    /// convention. Under AG-8 #161 tokenization these are the per-call tokens (the
+    /// executor restores them to the real secrets first and scrubs those).
     pub fn exposed_secret_values(&self) -> Vec<&str> {
         self.credentials
             .values()

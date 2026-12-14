@@ -1681,6 +1681,12 @@ impl Executor {
                 }
             }
         }
+        // AG-8 #161: reversible tokenization — the tool receives per-call opaque
+        // tokens, never the secrets themselves; `backref` undoes them on the
+        // tool's result (and feeds the real secrets to the scrub below). The
+        // tokens live only in this call's frame: never journaled/hashed, and
+        // useless after the call ends.
+        let (tokenized, backref) = super::content::tokenize_secrets(&resolved);
         // SP-4 s5: thread the effective idempotency key into the tool via `call_ctx`
         // (journaled in the Intent for a Mutation; the structural key for Pure/
         // Observation, which ignore it) so a real tool can send the SAME key to its
@@ -1697,7 +1703,7 @@ impl Executor {
         let ctx = crate::agent::tools::ToolContext {
             idempotency_key: idempotency_key.to_string(),
             effect_id: teid.clone(),
-            credentials: std::sync::Arc::new(resolved),
+            credentials: std::sync::Arc::new(tokenized),
             workspace_root,
             sandbox,
             timeout_secs: Some(60),
@@ -1705,14 +1711,20 @@ impl Executor {
         };
         match self.tools.execute_ctx_async(&call.name, args, &ctx).await {
             Ok(result) => {
+                // AG-8 #161: undo the tokenization — tokens the tool echoed back are
+                // restored to the real secrets, so everything downstream (scrub,
+                // pattern redactor, journal, prompt) behaves exactly like an
+                // un-tokenized call.
+                let restored = super::content::restore_tokens(&result, &backref);
                 // SP-4 broker: scrub the EXACT injected credential VALUES first. A tool echoes
                 // its own credential verbatim, so a whole-value match always succeeds here;
                 // doing this BEFORE the s2 pattern redactor prevents a wrapped/composite secret
                 // (whose high-entropy span the pattern would fragment) from partially surviving.
                 // Per-call + pure ⇒ a tool holds only its own creds, so this stays
                 // determinism-safe.
-                let result =
-                    super::content::scrub_secret_values(&result, &ctx.exposed_secret_values());
+                let secret_values: Vec<&str> =
+                    backref.iter().map(|(_, secret)| secret.as_str()).collect();
+                let result = super::content::scrub_secret_values(&restored, &secret_values);
                 // SP-4 s2: then pattern-redact the residual. Both passes are pure ⇒ the
                 // journaled record and the value fed back to the agent are identical (live ==
                 // journaled == replayed).

@@ -11736,10 +11736,13 @@ async fn declared_credential_is_injected_into_call_ctx() {
         .await
         .expect("run");
     assert!(outcome.failed.is_none(), "{:?}", outcome.failed);
-    assert_eq!(
-        *seen.lock().unwrap(),
-        vec![Some(secret.clone())],
-        "the declared credential was resolved + injected into the call ctx"
+    // AG-8 #161: the tool saw a per-call TOKEN (never the plaintext).
+    let v = seen.lock().unwrap()[0]
+        .clone()
+        .expect("the tool saw a credential value");
+    assert!(
+        v.contains("gw-token-") && v != secret,
+        "resolved + injected as a per-call token, never plaintext: {v}"
     );
 
     // Companion: a tool that declares NO credential gets an EMPTY map (even with a broker
@@ -12031,12 +12034,16 @@ impl Tool for AuthTool {
         _args: serde_json::Value,
         ctx: &ToolContext,
     ) -> Result<serde_json::Value, OrchestratorError> {
-        // Do real work with the secret (authenticate) — but return only a masked boolean:
-        // `authed == true` can ONLY arise from `expose() == self.expect`, never a raw echo.
+        // AG-8 #161: the tool receives a per-call TOKEN, never the secret — so
+        // authenticity is "a well-shaped token arrived" (post-tokenization there
+        // is intentionally no way for a tool to hold the real secret).
         let authed = ctx
             .credentials
             .get("api_token")
-            .map(|s| s.expose() == self.expect)
+            .map(|s| {
+                let v = s.expose();
+                v.starts_with("gw-token-") && v != self.expect
+            })
             .unwrap_or(false);
         Ok(serde_json::json!({ "authed": authed }))
     }
@@ -12089,10 +12096,13 @@ async fn broker_not_reinvoked_for_a_memoized_tool_on_resume() {
         1,
         "the seed run resolved the declared credential exactly once"
     );
-    assert_eq!(
-        *seed_seen.lock().unwrap(),
-        vec![Some(secret.clone())],
-        "the seed run's tool saw the real injected secret"
+    // AG-8 #161: the seed run's tool saw a per-call token, never the secret.
+    let v = seed_seen.lock().unwrap()[0]
+        .clone()
+        .expect("the tool saw a credential value");
+    assert!(
+        v.contains("gw-token-") && v != secret,
+        "the seed run's tool saw a per-call token: {v}"
     );
 
     // Truncate to the prefix ending at the tool's `EffectRecorded` — the effect is memoized,
@@ -12208,15 +12218,15 @@ async fn agent_tool_authenticates_with_injected_secret_no_plaintext_e2e() {
     );
     assert_eq!(outcome.completed, vec![n1.clone()]);
 
-    // The tool genuinely authenticated with the REAL injected secret (`authed == true` can
-    // only arise from `expose() == secret`), yet its output is a MASKED boolean.
+    // The tool genuinely authenticated with the per-call token (`authed == true` can only
+    // arise from an injected token, never plaintext), yet its output is a MASKED boolean.
     let tool_eid = effect_id("n1", 0, 1);
     let events = journal.load(run).await.unwrap();
     let out = recorded_output(&events, &tool_eid).expect("tool effect recorded");
     assert_eq!(
         out,
         serde_json::json!({ "authed": true }),
-        "the tool authenticated with the real secret and returned a masked confirmation: {out}"
+        "the tool authenticated with the per-call token and returned a masked confirmation: {out}"
     );
 
     // Whole-journal scan: the plaintext secret appears in NO event, anywhere.
@@ -30912,10 +30922,13 @@ mod vault_broker {
             .await
             .expect("run");
         assert!(outcome.failed.is_none(), "{:?}", outcome.failed);
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![Some("sk-live-42".to_string())],
-            "the vault-resolved secret reached the tool's ctx"
+        // AG-8 #161: the vault-resolved secret reached the tool AS A TOKEN.
+        let v = seen.lock().unwrap()[0]
+            .clone()
+            .expect("the tool saw a credential value");
+        assert!(
+            v.contains("gw-token-") && v != "sk-live-42",
+            "the vault-resolved secret reached the tool's ctx as a token: {v}"
         );
     }
 
@@ -30932,6 +30945,119 @@ mod vault_broker {
                 .is_none(),
             "no router with that name in the tenant ⇒ miss"
         );
+    }
+}
+
+/// AG-8 #161 — reversible tokenization: a secret reaches a tool only as an
+/// opaque per-call token (the tool never holds plaintext), and a token the
+/// tool returns is restored to its secret before the existing scrub/redact
+/// chain runs. Scoped to one tool call and never journaled (the restored +
+/// scrubbed output is what journals — same as before).
+mod tool_tokenization {
+    use super::*;
+
+    /// `CredTool` with echo: the tool hands back whatever it saw in its ctx,
+    /// so an echo over the token shows the restore leg in the journaled output.
+    fn echo_tools(seen: Arc<std::sync::Mutex<Vec<Option<String>>>>) -> Arc<ToolRegistry> {
+        Arc::new(ToolRegistry::default().with_tool(Arc::new(CredTool {
+            declares: vec!["api_token".into()],
+            seen,
+            echo: true,
+        })))
+    }
+
+    async fn run_echo(
+        seen: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        scripted: Vec<kernel::types::io::ChatResponse>,
+    ) -> (InMemoryJournal, RunId) {
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let (gateway, _calls) = scripted_gateway(scripted).await;
+        let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+            .with_registry(cred_registry())
+            .with_tools(echo_tools(seen))
+            .with_credential_broker(Arc::new(crate::agent::tools::StaticCredentialBroker::new(
+                broker_map(&[("api_token", "tok-abcdef123456")]),
+            )));
+        let graph = Graph {
+            nodes: vec![agent_node("n1", "a", "do it")],
+        };
+        let out = exec.run(run, &graph).await.expect("run");
+        assert!(out.failed.is_none(), "{:?}", out.failed);
+        (journal, run)
+    }
+
+    /// The tool saw a TOKEN (never the plaintext), and the token it echoed was
+    /// restored to the secret before the always-on exact-value scrub ran. No
+    /// pattern redactor is wired: the `[REDACTED]` below comes from the exact
+    /// scrub, which is exactly what an un-tokenized echo always produced —
+    /// same outcome on a tokenized call.
+    #[tokio::test]
+    async fn a_secret_reaches_the_tool_as_a_token_and_restores_on_return() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (journal, run) = run_echo(
+            seen.clone(),
+            vec![
+                tool_call_response("t1", "cred_probe", "{}"),
+                final_response("done"),
+            ],
+        )
+        .await;
+        let token = seen.lock().unwrap()[0]
+            .clone()
+            .expect("the tool saw a credential value");
+        assert_ne!(
+            token, "tok-abcdef123456",
+            "the tool never holds plaintext: {token}"
+        );
+        assert!(
+            token.contains("gw-token-"),
+            "the value is the executor's token, shaped to be recognized: {token}"
+        );
+        drop(seen);
+        // The journaled tool output shows `[REDACTED]`: the echoed token was
+        // restored to the secret BEFORE the always-on exact-value scrub ran —
+        // an unrestored token would have journaled as-is (the scrub cannot
+        // match it), so `[REDACTED]` proves the restore leg fired.
+        let events = journal.load(run).await.unwrap();
+        let leaked = events.iter().find_map(|(_, e)| match e {
+            JournalEvent::EffectRecorded {
+                output: orchestrator_core::EffectOutput::Inline(v),
+                ..
+            } if v.get("leaked").is_some() => v.get("leaked").cloned(),
+            _ => None,
+        });
+        assert_eq!(
+            leaked,
+            Some(serde_json::json!("[REDACTED]")),
+            "restored-then-scrubbed, never the raw token: {events:?}"
+        );
+    }
+
+    /// Each call mints its own token: a leaked token from one call is useless
+    /// in the next (the mapping is ephemeral, per-call state).
+    #[tokio::test]
+    async fn each_call_mints_a_fresh_token() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        run_echo(
+            seen.clone(),
+            vec![
+                tool_call_response("t1", "cred_probe", "{}"),
+                tool_call_response("t2", "cred_probe", "{}"),
+                final_response("done"),
+            ],
+        )
+        .await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "two tool calls: {seen:?}");
+        assert_ne!(seen[0], seen[1], "calls see distinct tokens");
+        for t in seen.iter() {
+            assert_ne!(
+                t.as_deref(),
+                Some("tok-abcdef123456"),
+                "neither is plaintext"
+            );
+        }
     }
 }
 
