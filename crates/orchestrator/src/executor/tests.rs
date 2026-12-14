@@ -18052,7 +18052,7 @@ mod scheduler_driver {
     use super::*;
     use crate::Scheduler;
     use crate::scheduler::SupervisorPolicy;
-    use crate::test_support::{FakeClock, gated_gateway};
+    use crate::test_support::{FakeClock, gated_gateway, metered_latency_gateway};
     use chrono::{DateTime, Duration, Utc};
     use orchestrator_core::{
         OrchestratorError, RunId, RunStatus, ScheduledRun, SchedulerStore, WakeAttempt,
@@ -18160,6 +18160,122 @@ mod scheduler_driver {
             if fail {
                 return Err(OrchestratorError::Store("backend down".into()));
             }
+            self.inner.claim_due(now, lease, limit).await
+        }
+        async fn begin_wake_attempt(
+            &self,
+            run: RunId,
+            retry_at: &(dyn Fn(u32) -> DateTime<Utc> + Send + Sync),
+        ) -> Result<Option<WakeAttempt>, OrchestratorError> {
+            self.inner.begin_wake_attempt(run, retry_at).await
+        }
+        async fn record_wake_failed(
+            &self,
+            run: RunId,
+            retry_at: DateTime<Utc>,
+            error: &str,
+        ) -> Result<(), OrchestratorError> {
+            self.inner.record_wake_failed(run, retry_at, error).await
+        }
+        async fn status(&self, run: RunId) -> Result<Option<ScheduledRun>, OrchestratorError> {
+            self.inner.status(run).await
+        }
+        async fn list_paused(&self) -> Result<Vec<ScheduledRun>, OrchestratorError> {
+            self.inner.list_paused().await
+        }
+        async fn cancel(&self, run: RunId) -> Result<(), OrchestratorError> {
+            self.inner.cancel(run).await
+        }
+        async fn force_wake(
+            &self,
+            run: RunId,
+            now: DateTime<Utc>,
+        ) -> Result<(), OrchestratorError> {
+            self.inner.force_wake(run, now).await
+        }
+        async fn count_terminal_before(
+            &self,
+            before: DateTime<Utc>,
+        ) -> Result<u64, OrchestratorError> {
+            self.inner.count_terminal_before(before).await
+        }
+        async fn prune_terminal(&self, before: DateTime<Utc>) -> Result<u64, OrchestratorError> {
+            self.inner.prune_terminal(before).await
+        }
+    }
+
+    /// AG-8 #165: a store that counts `renew_lease` calls — the only way to observe the
+    /// scheduler's renewal ticker (a second worker's stale-lease reclaim is invisible from
+    /// outside: the run lock excludes, so a reclaim-that-found-a-live-drive looks exactly
+    /// like a quiet tick). A full delegate for the same reason `LegacyStore` is.
+    struct RenewCountingStore {
+        inner: InMemorySchedulerStore,
+        renewals: Arc<std::sync::Mutex<Vec<DateTime<Utc>>>>,
+    }
+
+    impl RenewCountingStore {
+        fn renewals(&self) -> usize {
+            self.renewals.lock().unwrap().len()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SchedulerStore for RenewCountingStore {
+        async fn try_lock_run(
+            &self,
+            run: RunId,
+        ) -> Result<Option<Box<dyn orchestrator_core::RunLock>>, OrchestratorError> {
+            self.inner.try_lock_run(run).await
+        }
+        async fn enqueue(
+            &self,
+            run: RunId,
+            graph: &Graph,
+            now: DateTime<Utc>,
+        ) -> Result<(), OrchestratorError> {
+            self.inner.enqueue(run, graph, now).await
+        }
+        async fn enqueue_pending(
+            &self,
+            run: RunId,
+            graph: &Graph,
+            now: DateTime<Utc>,
+        ) -> Result<(), OrchestratorError> {
+            self.inner.enqueue_pending(run, graph, now).await
+        }
+        fn subscribe(&self) -> Box<dyn WakeReceiver> {
+            self.inner.subscribe()
+        }
+        async fn renew_lease(
+            &self,
+            run: RunId,
+            now: DateTime<Utc>,
+        ) -> Result<(), OrchestratorError> {
+            self.renewals.lock().unwrap().push(now);
+            self.inner.renew_lease(run, now).await
+        }
+        async fn record_paused(
+            &self,
+            run: RunId,
+            next_wake: Option<DateTime<Utc>>,
+            reason: &str,
+        ) -> Result<(), OrchestratorError> {
+            self.inner.record_paused(run, next_wake, reason).await
+        }
+        async fn record_terminal(
+            &self,
+            run: RunId,
+            status: RunStatus,
+            reason: Option<&str>,
+        ) -> Result<(), OrchestratorError> {
+            self.inner.record_terminal(run, status, reason).await
+        }
+        async fn claim_due(
+            &self,
+            now: DateTime<Utc>,
+            lease: Duration,
+            limit: usize,
+        ) -> Result<Vec<(RunId, Graph)>, OrchestratorError> {
             self.inner.claim_due(now, lease, limit).await
         }
         async fn begin_wake_attempt(
@@ -18421,6 +18537,86 @@ mod scheduler_driver {
             RunStatus::Completed,
             "the hinted run completed"
         );
+    }
+
+    /// AG-8 #165: a drive that runs long past the lease renews it repeatedly while it is
+    /// running, so no second worker can reclaim it as stale mid-drive. Lease 300ms with a
+    /// ~900ms drive: the ticker renews at ~100ms cadence (~9 expected; ≥3 tolerates a
+    /// 3× runner slowdown).
+    #[tokio::test]
+    async fn a_long_drive_renews_its_lease_repeatedly_while_running() {
+        let journal = InMemoryJournal::new();
+        let renewals: Arc<std::sync::Mutex<Vec<DateTime<Utc>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = Arc::new(RenewCountingStore {
+            inner: InMemorySchedulerStore::new(),
+            renewals: renewals.clone(),
+        });
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(DateTime::<Utc>::from_timestamp(1_000_000, 0).unwrap());
+        let (gw, calls) =
+            metered_latency_gateway(None, std::time::Duration::from_millis(900)).await;
+        let exec =
+            Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1").with_clock(clock.clone());
+        let sched = Scheduler::new(
+            store.clone(),
+            exec,
+            Arc::new(journal.clone()),
+            clock.clone(),
+        )
+        .with_lease(Duration::milliseconds(300));
+        sched
+            .submit_detached(run, one_node_graph())
+            .await
+            .expect("detach");
+        assert_eq!(sched.tick().await.unwrap(), 1, "the tick drives it");
+        assert!(
+            store.renewals() >= 3,
+            "a 900ms drive under a 300ms lease renews repeatedly, got {}",
+            store.renewals()
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "exactly one drive ran — renewal never re-dispatches"
+        );
+    }
+
+    /// AG-8 #165: a drive that finishes before the first renewal interval renews nothing
+    /// (the guard is aborted before its first sleep completes) — a fast fleet does not churn.
+    #[tokio::test]
+    async fn a_fast_drive_triggers_no_renewal() {
+        let journal = InMemoryJournal::new();
+        let renewals: Arc<std::sync::Mutex<Vec<DateTime<Utc>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = Arc::new(RenewCountingStore {
+            inner: InMemorySchedulerStore::new(),
+            renewals: renewals.clone(),
+        });
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(DateTime::<Utc>::from_timestamp(1_000_000, 0).unwrap());
+        let (gw, calls) = recording_gateway().await;
+        let exec =
+            Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1").with_clock(clock.clone());
+        // Default lease (60s) → first renewal at 20s real: a fast drive renews nothing,
+        // timing-insensitive (no real-time sleep is involved on the assertion path).
+        let sched = Scheduler::new(
+            store.clone(),
+            exec,
+            Arc::new(journal.clone()),
+            clock.clone(),
+        );
+        sched
+            .submit_detached(run, one_node_graph())
+            .await
+            .expect("detach");
+        assert_eq!(sched.tick().await.unwrap(), 1);
+        assert_eq!(
+            store.renewals(),
+            0,
+            "a fast drive renews nothing — the guard aborts before its first sleep"
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1, "exactly one drive ran");
     }
 
     /// AG-8 #164: a subscription through the scheduler observes the store's hint

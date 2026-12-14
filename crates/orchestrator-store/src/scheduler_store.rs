@@ -221,6 +221,20 @@ impl SchedulerStore for InMemorySchedulerStore {
         })
     }
 
+    /// AG-8 #165: bump `claimed_at` (and `updated_at` — it is a row change; the prune-age
+    /// stamp now measures from the last activity, as the module's parity note below says).
+    /// Conditional on `waking`, like every other transition.
+    async fn renew_lease(&self, run: RunId, now: DateTime<Utc>) -> Result<(), OrchestratorError> {
+        let mut m = self.lock();
+        if let Some(r) = m.get_mut(&run)
+            && r.status == RunStatus::Waking
+        {
+            r.claimed_at = Some(now);
+            r.updated_at = now;
+        }
+        Ok(())
+    }
+
     async fn record_paused(
         &self,
         run: RunId,
@@ -413,13 +427,13 @@ impl SchedulerStore for InMemorySchedulerStore {
 /// the set that is ever considered — so no age, and no future status added to the enum,
 /// makes a live run eligible.
 ///
-/// PARITY NOTE: this store stamps `updated_at` only at `enqueue`/`claim_due` — its transition
-/// methods take no `now` and cannot read a clock — whereas torii's `PgSchedulerStore` sets
-/// `updated_at = now()` on every transition. So an in-memory row's age is measured from its
-/// last enqueue/claim rather than from the moment it went terminal, which can make it
-/// eligible slightly sooner. That gap is confined to the non-durable reference store (torii
-/// only ever prunes Postgres) and cannot affect the safety property, which is keyed on status
-/// alone.
+/// PARITY NOTE: this store stamps `updated_at` at `enqueue`/`claim_due`/`renew_lease` (AG-8
+/// #165 — a renewal IS a row change) — its OTHER transition methods take no `now` and cannot
+/// read a clock — whereas torii's `PgSchedulerStore` sets `updated_at = now()` on every
+/// transition. So an in-memory row's age is measured from its last enqueue/claim/renewal
+/// rather than from the moment it went terminal, which can make it eligible slightly sooner.
+/// That gap is confined to the non-durable reference store (torii only ever prunes Postgres)
+/// and cannot affect the safety property, which is keyed on status alone.
 fn prunable(r: &Row, before: DateTime<Utc>) -> bool {
     r.status.is_terminal() && r.updated_at < before
 }
@@ -556,9 +570,9 @@ mod tests {
 
     // ---- SP-DATA-4.1 #7: retention pruning -------------------------------------------
     //
-    // `updated_at` in THIS store is stamped at `enqueue`/`claim_due` only (its transition
-    // methods take no `now`), so these tests age a row by enqueuing it at `t(0)` and then
-    // pruning with a cutoff decades later — see `prune_terminal`'s impl comment.
+    // `updated_at` in THIS store is stamped at `enqueue`/`claim_due`/`renew_lease` only (its
+    // other transition methods take no `now`), so these tests age a row by enqueuing it at
+    // `t(0)` and then pruning with a cutoff decades later — see `prune_terminal`'s impl comment.
 
     /// A cutoff so far past every row's `updated_at` that age can never be the reason a
     /// row survives — ~31 years after `t(0)`. The safety tests below rely on this: if a
@@ -780,5 +794,54 @@ mod tests {
             .await
             .expect("a collapsed hint follows a hint flood")
             .expect("the hint resolves");
+    }
+
+    /// AG-8 #165: renewing a waking row pushes the stale-lease reclaim out to the renewed
+    /// deadline — the live-but-slow drive is not reclaimed mid-drive.
+    #[tokio::test]
+    async fn renew_lease_pushes_the_reclaim_past_the_renewed_deadline() {
+        let s = InMemorySchedulerStore::new();
+        let a = run();
+        s.enqueue(a, &g(), t(0)).await.unwrap(); // waking, claimed_at = t(0), lease 60s
+        s.renew_lease(a, t(59)).await.unwrap(); // claimed_at = t(59)
+        assert!(
+            s.claim_due(t(61), lease(), 100).await.unwrap().is_empty(),
+            "the renewed row is not reclaimed one second past its ORIGINAL deadline"
+        );
+        let due = s.claim_due(t(120), lease(), 100).await.unwrap();
+        assert_eq!(
+            due.len(),
+            1,
+            "once the RENEWED lease has lapsed, the row is reclaimable again"
+        );
+        assert_eq!(due[0].0, a);
+    }
+
+    /// Renewal is conditional on `waking`, like every other transition: unknown and paused
+    /// rows are a no-op (`Ok`), never an error and never a status change.
+    #[tokio::test]
+    async fn renew_lease_is_conditional_on_waking() {
+        let s = InMemorySchedulerStore::new();
+        let unknown = run();
+        s.renew_lease(unknown, t(10)).await.unwrap();
+        assert!(
+            s.status(unknown).await.unwrap().is_none(),
+            "renewing an unknown run creates nothing"
+        );
+        let a = run();
+        s.enqueue(a, &g(), t(0)).await.unwrap();
+        s.record_paused(a, Some(t(10)), "gated").await.unwrap();
+        s.renew_lease(a, t(20)).await.unwrap();
+        assert_eq!(
+            s.status(a).await.unwrap().unwrap().status,
+            RunStatus::Paused,
+            "renewing a paused row does not wake it"
+        );
+        let due = s.claim_due(t(11), lease(), 100).await.unwrap();
+        assert_eq!(
+            due.len(),
+            1,
+            "a paused row's own deadline still fires after a renewal no-op"
+        );
     }
 }

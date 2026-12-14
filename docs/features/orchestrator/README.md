@@ -27,6 +27,9 @@ status: partial
 > the wake-hint clause: override `subscribe` with `LISTEN`/`NOTIFY` (notify on
 > every commit that inserts or updates a wake row) alongside `enqueue_pending`
 > — a hint-driven driver degrades to polling without it, but the testkit fails.
+> AG-8 #165 adds lease renewal: override `renew_lease` as
+> `UPDATE ... SET claimed_at = $now WHERE run = $run AND status = 'waking'`, or a
+> slow drive is reclaimed as stale mid-drive and the testkit fails.
 
 The agentic execution framework that wraps the gateway: a hierarchical,
 runtime-expandable graph of agents on a durable step-journal, resumable without
