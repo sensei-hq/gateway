@@ -794,6 +794,24 @@ pub async fn scheduler(s: &dyn SchedulerStore) {
     );
 
     wake_attempts(s, t2 + Duration::days(30), lease).await;
+
+    // AG-8 #164: a store that exposes a subscription must signal when a row becomes
+    // claimable, so a hint-driven driver stays live without polling. The default
+    // subscription never signals — a store that overrides nothing here fails this clause,
+    // exactly like the wake-attempt clause above: the suite is what forces the override.
+    // (`enqueue_pending` is the clause's probe: it lands due-immediately, and a backend
+    // without an `enqueue_pending` override lands `waking` instead — also no hint — so
+    // this clause pins BOTH overrides at once. The generous timeout is a hang guard, not
+    // a performance bound: hint delivery is immediate when present.)
+    let hint = s.subscribe();
+    let th = t2 + Duration::days(40);
+    s.enqueue_pending(fresh_run(), &empty_graph(), th)
+        .await
+        .expect("enqueue_pending");
+    tokio::time::timeout(std::time::Duration::from_secs(10), hint.changed())
+        .await
+        .expect("scheduler: a wake hint follows enqueue_pending")
+        .expect("scheduler: the wake hint resolves");
 }
 
 fn claimed_runs(v: Vec<(RunId, Graph)>) -> Vec<RunId> {

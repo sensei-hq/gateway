@@ -23,7 +23,10 @@ status: partial
 > `last_wake_error TEXT` (cleared by `record_paused`); overrides of `begin_wake_attempt`
 > and `record_wake_failed`; and `claim_due`'s stale-`waking` arm gaining
 > `AND (next_wake IS NULL OR next_wake <= $now)`, so a lost drive waits out its armed
-> retry. Overriding the two methods alone still fails the testkit.
+> retry. Overriding the two methods alone still fails the testkit. AG-8 #164 adds
+> the wake-hint clause: override `subscribe` with `LISTEN`/`NOTIFY` (notify on
+> every commit that inserts or updates a wake row) alongside `enqueue_pending`
+> — a hint-driven driver degrades to polling without it, but the testkit fails.
 
 The agentic execution framework that wraps the gateway: a hierarchical,
 runtime-expandable graph of agents on a durable step-journal, resumable without
