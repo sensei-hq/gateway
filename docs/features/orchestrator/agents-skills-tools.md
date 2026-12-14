@@ -115,10 +115,15 @@ source: crates/orchestrator*
 > the broker provides the credential out-of-band). A tool **declares** its credential refs
 > on `ToolSpec.credentials: Vec<String>` (alongside `permissions`); `record_tool_effect`
 > resolves each ref via an injected async **`CredentialBroker`** (`Executor::with_credential_broker`,
-> default none; demo `StaticCredentialBroker`, real impl wraps `vault::Vault`) and injects
-> the resolved **`Secret`**s (`Zeroizing<String>`, `[REDACTED]` Debug, audited `expose()`)
+> default none; demo `StaticCredentialBroker`, real vault-backed impl
+> `VaultCredentialBroker` (AG-8 #160)) and injects the resolved **`Secret`**s
+> (`Zeroizing<String>`, `[REDACTED]` Debug, audited `expose()`)
 > into `ToolContext.credentials: Arc<HashMap<String,Secret>>` — resolved **before** the sync
-> `call_ctx` (forced by the async-broker / sync-tool boundary). **Ephemeral:** never
+> `call_ctx` (forced by the async-broker / sync-tool boundary). **Reversible
+> tokenization (AG-8 #161):** the tool receives per-call opaque tokens
+> (`gw-token-<uuid>`), never the secrets themselves; a token the tool echoes
+> back is restored to its secret before the scrub below runs, so downstream
+> behavior is identical to an un-tokenized call. **Ephemeral:** never
 > journaled / hashed (`input_hash` is over `args`) / re-injected on a memoized resume (the
 > broker is not re-consulted for a replayed tool). **Echo-leak closed** by a per-call
 > exact-value scrub of the tool's output (pure over *this* call's output + creds — not a
@@ -128,7 +133,7 @@ source: crates/orchestrator*
 > `NodeFailed` + `ToolOutcome::Failed`, tool never runs. **Confused-deputy safe:** a tool
 > sees only its *own* declared creds. **No broker + empty `credentials` ⇒ byte-identical.**
 > **Deferred:** sandbox egress confinement + resource-cap killing (blocked on the
-> tool-execution-model), the real vault-backed broker, per-tenant credential scoping.
+> tool-execution-model), per-tenant credential scoping.
 >
 > **SP-4 s3 — workspace isolation (in-process jail + real fs tools):** the first tools that
 > do REAL I/O — **`fs_write`** (Mutation) + **`fs_read`** (Observation) — confined to a durable
