@@ -1,10 +1,10 @@
 # Changelog — sensei gateway
 
-One entry per workspace release (v0.1.0 … v0.15.0). The workspace version is
+One entry per workspace release (v0.1.0 … v0.16.0). The workspace version is
 tracked in `Cargo.toml`; every crate inherits it, and `site/package.json`
 carries its own copy, so bump both together.
 
-## Unreleased
+## 0.16.0 (2026-12-14) — AG-8 (#135–#166), #199, #200
 
 ### Breaking for store implementors
 
@@ -17,6 +17,25 @@ carries its own copy, so bump both together.
   signal payload must be refused with `PayloadTooLarge` and write nothing) or that drops
   `Snapshot.state` / `Snapshot.version`. `orchestrator_testkit::scheduler` now fails a store
   that cannot read back every status, including `pending` from `enqueue_pending`.
+- `SchedulerStore` gained defaulted wake/lease methods (#164, #165): `subscribe()` (wake
+  hints — a Postgres store overrides it with LISTEN/NOTIFY) and `renew_lease()` (lease
+  renewal while a batch drives). They compile without overrides — a hint-driven or long-drive
+  consumer degrades until they are overridden — but the testkit now fails a store that
+  doesn't override them, so adopt both on the first re-pin. `enqueue_pending` (#162) likewise
+  defaults to `enqueue`: without the override a store keeps working but never surfaces
+  `Pending`. A resume across a moved registry generation now re-pins (new
+  `JournalEvent::RunRePinned`, #163) instead of fencing.
+
+### New scheduler surface
+
+- `Scheduler::submit_detached` with a real `Pending` status (#162); `Scheduler::wait_for_wake`
+  and `Scheduler::run_forever` with `SupervisorPolicy` (#164, #166).
+
+### New embedding surface
+
+- Per-step `ExecutionLocation` on every `Attempt` (gh#37) and a real `VaultCredentialBroker`
+  over sensei-vault (#160) — both already depended on post-tag; this release makes them
+  pinnable.
 
 ## 0.15.0 (2026-12-09) — Issues #23, #39, #96, #97, #99–#113
 
