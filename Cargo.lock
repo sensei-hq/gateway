@@ -3909,6 +3909,7 @@ dependencies = [
  "sensei-kernel",
  "sensei-orchestrator-core",
  "sensei-orchestrator-store",
+ "sensei-vault",
  "serde",
  "serde_json",
  "sha2 0.10.9",

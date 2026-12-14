@@ -30686,6 +30686,255 @@ mod agent_turn_compaction {
     }
 }
 
+/// AG-8 #160 — a real `VaultCredentialBroker`: a single-tenant broker over the
+/// sensei-vault `Vault` resolves a tool's declared credential ref when the
+/// ref names a router in the broker's tenant. A miss is `Ok(None)` (the tool
+/// fails loud upstream); a vault backend failure is loud, never a miss.
+mod vault_broker {
+    use super::*;
+    use orchestrator_core::CredentialBroker;
+    use vault::store::StoreError;
+    use vault::{StaticKekProvider, VaultStore};
+
+    /// A minimal in-memory `VaultStore` fake (the same shape the vault crate's
+    /// own `MemoryStore` has: sealed bytes in, sealed bytes out, router names
+    /// by id). Only the resolve path is real; every other method errors.
+    type DekMap = std::collections::HashMap<uuid::Uuid, (Vec<u8>, i32)>;
+    type CredMap = std::collections::HashMap<(uuid::Uuid, uuid::Uuid), (Vec<u8>, bool)>;
+    type NameMap = std::collections::HashMap<uuid::Uuid, String>;
+
+    #[derive(Default, Clone)]
+    struct MemVault {
+        deks: Arc<std::sync::Mutex<DekMap>>,
+        creds: Arc<std::sync::Mutex<CredMap>>,
+        names: Arc<std::sync::Mutex<NameMap>>,
+    }
+
+    impl MemVault {
+        fn name_router(&self, id: uuid::Uuid, name: &str) {
+            self.names.lock().unwrap().insert(id, name.to_string());
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VaultStore for MemVault {
+        async fn get_encrypted_dek(
+            &self,
+            tenant: uuid::Uuid,
+        ) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(self
+                .deks
+                .lock()
+                .unwrap()
+                .get(&tenant)
+                .map(|(s, _)| s.clone()))
+        }
+
+        async fn insert_dek_if_absent(
+            &self,
+            tenant: uuid::Uuid,
+            sealed: &[u8],
+            _actor: &str,
+        ) -> Result<bool, StoreError> {
+            let mut d = self.deks.lock().unwrap();
+            if d.contains_key(&tenant) {
+                return Ok(false);
+            }
+            d.insert(tenant, (sealed.to_vec(), 1));
+            Ok(true)
+        }
+
+        async fn upsert_credential(
+            &self,
+            tenant: uuid::Uuid,
+            router: uuid::Uuid,
+            sealed: &[u8],
+            _label: Option<&str>,
+            _actor: &str,
+        ) -> Result<uuid::Uuid, StoreError> {
+            self.creds
+                .lock()
+                .unwrap()
+                .insert((tenant, router), (sealed.to_vec(), true));
+            Ok(router)
+        }
+
+        async fn deactivate_credential(
+            &self,
+            tenant: uuid::Uuid,
+            router: uuid::Uuid,
+            _actor: &str,
+        ) -> Result<(), StoreError> {
+            if let Some(cell) = self.creds.lock().unwrap().get_mut(&(tenant, router)) {
+                cell.1 = false;
+            }
+            Ok(())
+        }
+
+        async fn get_active_credential(
+            &self,
+            tenant: uuid::Uuid,
+            router: uuid::Uuid,
+        ) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(self
+                .creds
+                .lock()
+                .unwrap()
+                .get(&(tenant, router))
+                .filter(|(_, active)| *active)
+                .map(|(sealed, _)| sealed.clone()))
+        }
+
+        async fn list_active_credentials(
+            &self,
+            tenant: uuid::Uuid,
+        ) -> Result<Vec<vault::StoredCredential>, StoreError> {
+            let creds = self.creds.lock().unwrap();
+            let names = self.names.lock().unwrap();
+            Ok(creds
+                .iter()
+                .filter(|((t, _), (_, active))| *t == tenant && *active)
+                .map(|((_, r), (sealed, _))| vault::StoredCredential {
+                    router_id: *r,
+                    router_name: names.get(r).cloned().unwrap_or_default(),
+                    sealed: sealed.clone(),
+                })
+                .collect())
+        }
+
+        async fn rotate_dek(
+            &self,
+            _tenant: uuid::Uuid,
+            _new_sealed_dek: &[u8],
+            _resealed: &[(uuid::Uuid, Vec<u8>)],
+            _actor: &str,
+        ) -> Result<i32, StoreError> {
+            Err(StoreError::Backend("fake".into()))
+        }
+
+        async fn update_credential_blob(
+            &self,
+            _tenant: uuid::Uuid,
+            _router: uuid::Uuid,
+            _sealed: &[u8],
+            _actor: &str,
+        ) -> Result<(), StoreError> {
+            Err(StoreError::Backend("fake".into()))
+        }
+
+        async fn list_all_dek_blobs(&self) -> Result<Vec<vault::DekBlob>, StoreError> {
+            Err(StoreError::Backend("fake".into()))
+        }
+
+        async fn apply_dek_rewraps(
+            &self,
+            _rewraps: &[(vault::DekBlob, Vec<u8>)],
+        ) -> Result<(), StoreError> {
+            Err(StoreError::Backend("fake".into()))
+        }
+
+        async fn store_oauth(
+            &self,
+            _tenant: uuid::Uuid,
+            _router: uuid::Uuid,
+            _record: vault::SealedOAuth<'_>,
+            _actor: &str,
+        ) -> Result<uuid::Uuid, StoreError> {
+            Err(StoreError::Backend("fake".into()))
+        }
+
+        async fn get_active_oauth(
+            &self,
+            _tenant: uuid::Uuid,
+            _router: uuid::Uuid,
+        ) -> Result<Option<Vec<u8>>, StoreError> {
+            Err(StoreError::Backend("fake".into()))
+        }
+
+        async fn deactivate_oauth(
+            &self,
+            _tenant: uuid::Uuid,
+            _router: uuid::Uuid,
+            _actor: &str,
+        ) -> Result<(), StoreError> {
+            Err(StoreError::Backend("fake".into()))
+        }
+
+        async fn list_active_oauth(
+            &self,
+            _tenant: uuid::Uuid,
+        ) -> Result<Vec<vault::StoredCredential>, StoreError> {
+            Err(StoreError::Backend("fake".into()))
+        }
+    }
+
+    /// A vault with one credential stored (router uuid, named "api_token") under
+    /// one tenant, plus the broker bound to that tenant.
+    async fn seeded() -> crate::agent::tools::VaultCredentialBroker<StaticKekProvider, MemVault> {
+        let tenant = uuid::Uuid::new_v4();
+        let store = MemVault::default();
+        let router = uuid::Uuid::new_v4();
+        store.name_router(router, "api_token");
+        let vault = vault::Vault::new(StaticKekProvider::new([7u8; 32]), store);
+        vault
+            .store_router_key(tenant, router, "sk-live-42", None, "test")
+            .await
+            .expect("seeds the router key");
+        crate::agent::tools::VaultCredentialBroker::new(vault, tenant)
+    }
+
+    /// The vault-backed broker resolves a declared ref by router NAME within
+    /// its tenant, and injects it exactly like the static broker does.
+    #[tokio::test]
+    async fn a_declared_credential_resolves_through_the_vault() {
+        let broker = seeded().await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let (gateway, _calls) = scripted_gateway(vec![
+            tool_call_response("t1", "cred_probe", "{}"),
+            final_response("done"),
+        ])
+        .await;
+        let tools = Arc::new(ToolRegistry::default().with_tool(Arc::new(CredTool {
+            declares: vec!["api_token".into()],
+            seen: seen.clone(),
+            echo: false,
+        })));
+        let journal = InMemoryJournal::new();
+        let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+            .with_registry(cred_registry())
+            .with_tools(tools)
+            .with_credential_broker(Arc::new(broker));
+        let graph = Graph {
+            nodes: vec![agent_node("n1", "a", "charge the card")],
+        };
+        let outcome = exec
+            .run(RunId(uuid::Uuid::new_v4()), &graph)
+            .await
+            .expect("run");
+        assert!(outcome.failed.is_none(), "{:?}", outcome.failed);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Some("sk-live-42".to_string())],
+            "the vault-resolved secret reached the tool's ctx"
+        );
+    }
+
+    /// A ref that names no router in the tenant is a MISS (`Ok(None)`), which
+    /// the executor turns into a loud node failure — never a silent plaintext.
+    #[tokio::test]
+    async fn an_unknown_router_ref_is_a_loud_miss() {
+        let broker = seeded().await;
+        assert!(
+            broker
+                .resolve("no-such-router")
+                .await
+                .expect("resolve returns Ok")
+                .is_none(),
+            "no router with that name in the tenant ⇒ miss"
+        );
+    }
+}
+
 /// AG-8 #141 — human-backed agents WITH tools: the human answers in the same
 /// `tool_calls` contract as a model turn, the calls dispatch through the journaled
 /// pipeline (all effect classes), and the loop continues until a round produces no
