@@ -18067,6 +18067,112 @@ mod scheduler_driver {
         }
     }
 
+    /// AG-8 #164: a subscription through the scheduler observes the store's hint
+    /// when a run is detached — the event-driven half of driving.
+    #[tokio::test]
+    async fn a_subscriber_sees_a_hint_when_a_run_is_detached() {
+        let journal = InMemoryJournal::new();
+        let store = Arc::new(InMemorySchedulerStore::new());
+        let clock = FakeClock::new(DateTime::<Utc>::from_timestamp(1_000_000, 0).unwrap());
+        let (gw, _calls) = recording_gateway().await;
+        let exec =
+            Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1").with_clock(clock.clone());
+        let sched = Scheduler::new(
+            store.clone(),
+            exec,
+            Arc::new(journal.clone()),
+            clock.clone(),
+        );
+        let hint = sched.subscribe();
+        sched
+            .submit_detached(RunId(uuid::Uuid::new_v4()), one_node_graph())
+            .await
+            .expect("detach");
+        tokio::time::timeout(std::time::Duration::from_secs(5), hint.changed())
+            .await
+            .expect("the detached submit signals through the scheduler's subscription")
+            .expect("the hint resolves");
+    }
+
+    /// AG-8 #164: `wait_for_wake` drives what is due, then blocks for the NEXT hint — a
+    /// hint arriving mid-wait returns well before the poll interval.
+    #[tokio::test]
+    async fn wait_for_wake_returns_promptly_on_a_hint() {
+        let journal = InMemoryJournal::new();
+        let store = Arc::new(InMemorySchedulerStore::new());
+        let clock = FakeClock::new(DateTime::<Utc>::from_timestamp(1_000_000, 0).unwrap());
+        let (gw, calls) = recording_gateway().await;
+        let exec =
+            Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1").with_clock(clock.clone());
+        let sched = Scheduler::new(
+            store.clone(),
+            exec,
+            Arc::new(journal.clone()),
+            clock.clone(),
+        );
+        // Nothing to drive; a 50ms-later detached submit must end the 30s wait early.
+        let run2 = RunId(uuid::Uuid::new_v4());
+        let store2 = store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            store2
+                .enqueue_pending(run2, &one_node_graph(), Utc::now())
+                .await
+                .expect("detach");
+        });
+        let started = std::time::Instant::now();
+        let driven = sched
+            .wait_for_wake(Duration::seconds(30))
+            .await
+            .expect("wait");
+        assert_eq!(driven, 0, "nothing was due at the wait's first tick");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the hint ended the wait, not the poll interval"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            0,
+            "the hint only triggers a re-check on the caller's next iteration"
+        );
+    }
+
+    /// AG-8 #164: with no hint, `wait_for_wake` still returns after one poll interval,
+    /// having driven what was due (the poll fallback that keeps stores without hints live).
+    #[tokio::test]
+    async fn wait_for_wake_drives_due_work_then_waits_one_poll_interval() {
+        let journal = InMemoryJournal::new();
+        let store = Arc::new(InMemorySchedulerStore::new());
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(DateTime::<Utc>::from_timestamp(1_000_000, 0).unwrap());
+        let (gw, calls) = recording_gateway().await;
+        let exec =
+            Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1").with_clock(clock.clone());
+        let sched = Scheduler::new(
+            store.clone(),
+            exec,
+            Arc::new(journal.clone()),
+            clock.clone(),
+        );
+        sched
+            .submit_detached(run, one_node_graph())
+            .await
+            .expect("detach");
+        // The detached submit's hint predates the wait's subscription (which happens
+        // inside `wait_for_wake`), so this exercises the poll fallback: one short interval.
+        let started = std::time::Instant::now();
+        let driven = sched
+            .wait_for_wake(Duration::milliseconds(50))
+            .await
+            .expect("wait");
+        assert_eq!(driven, 1, "the due run is driven on the wait's first tick");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the wait returns after one poll interval, not a hang"
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1, "exactly one drive ran");
+    }
+
     /// AG-8 #162: a detached submit lands `Pending` without any drive, and the
     /// next tick drives it to completion as a fresh run.
     #[tokio::test]

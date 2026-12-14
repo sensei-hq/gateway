@@ -120,6 +120,37 @@ impl RunLock for UncontendedRunLock {
     }
 }
 
+/// A subscription to wake hints (AG-8 #164) — the event-driven counterpart of polling
+/// [`SchedulerStore::claim_due`].
+///
+/// A hint is **lossy and spurious-tolerant**: it means only "something may have become
+/// claimable — re-check", never "this specific run is due". Hints may arrive for work another
+/// worker already claimed, may be coalesced (a lagging subscriber sees one hint for a flood),
+/// and are never delivered for a wake that is merely a deadline passing (time does not emit —
+/// the poll interval owns that half). A driver MUST treat every hint as a trigger to run
+/// `tick()` and MUST keep its poll-interval fallback for stores whose hints are absent or
+/// incomplete; correctness never depends on a hint arriving.
+#[async_trait::async_trait]
+pub trait WakeReceiver: Send + Sync {
+    /// Wait for the next hint. Returns once a hint has been observed; a hint generated while
+    /// the caller was not waiting is buffered (or coalesced) and returned by the next call.
+    async fn changed(&self) -> Result<(), OrchestratorError>;
+}
+
+/// The receiver a store that does not override
+/// [`SchedulerStore::subscribe`] hands out: it never signals, so a
+/// hint-driven driver on such a store degrades to its poll interval — same behaviour as before
+/// #164, never a hang.
+pub struct NeverWake;
+
+#[async_trait::async_trait]
+impl WakeReceiver for NeverWake {
+    async fn changed(&self) -> Result<(), OrchestratorError> {
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+}
+
 /// A durable store of the scheduler's wake set — one row per submitted run holding its ORIGINAL graph
 /// (so any process can re-drive `Executor::start(run, graph)` at the deadline) + its schedule/status.
 ///
@@ -168,6 +199,22 @@ pub trait SchedulerStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<(), OrchestratorError> {
         self.enqueue(run, graph, now).await
+    }
+
+    /// AG-8 #164: subscribe to wake hints — subscribe BEFORE the first `tick()`, so a hint
+    /// generated between that tick and the wait is observed, not lost. A hint only ever means
+    /// "re-check" (see [`WakeReceiver`]): signal on every transition that makes a row
+    /// claimable (`enqueue_pending`, `record_paused` with a deadline, `record_wake_failed`,
+    /// `force_wake`).
+    ///
+    /// Defaulted to a receiver that never signals, so a third-party backend keeps compiling and
+    /// behaves exactly as before #164 (pure polling). The in-memory store overrides it with a
+    /// broadcast channel; torii's `PgSchedulerStore` must override it with `LISTEN`/`NOTIFY`
+    /// (notify on every commit that inserts or updates a wake row) — until it does, a
+    /// hint-driven driver on Postgres degrades to its poll interval, which is live but slower
+    /// than a push.
+    fn subscribe(&self) -> Box<dyn WakeReceiver> {
+        Box::new(NeverWake)
     }
 
     /// A drive PAUSED: `waking` → `paused` with `next_wake` (`None` ⇒ NULL, no timer). Conditional on

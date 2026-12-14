@@ -56,5 +56,6 @@ pub use registry::{
     SemanticScorer, SkillDef, ToolSpec, validate_args_against_schema,
 };
 pub use scheduler::{
-    RunLock, RunStatus, ScheduledRun, SchedulerStore, UncontendedRunLock, WakeAttempt,
+    NeverWake, RunLock, RunStatus, ScheduledRun, SchedulerStore, UncontendedRunLock, WakeAttempt,
+    WakeReceiver,
 };

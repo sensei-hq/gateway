@@ -7,6 +7,11 @@
 //! `claim_due` prevents a thundering herd while a crash between drive and record self-heals on the next
 //! tick.
 //!
+//! AG-8 #164: a store may also PUSH a wake hint (see [`WakeReceiver`]) whenever a row becomes
+//! claimable, so a driver can block on the next hint instead of polling to the next deadline.
+//! Hints never replace the poll interval — they are advisory only — but on stores that send
+//! them [`wait_for_wake`](Scheduler::wait_for_wake) returns at the hint, not at the interval.
+//!
 //! AG-3: a wake that keeps failing is not re-driven forever — each claimed wake is counted, a failed
 //! or lost one is backed off ([`WakeRetryPolicy`]), and past `max_attempts` the run is filed `Failed`.
 //!
@@ -24,7 +29,7 @@
 use crate::executor::{Executor, RunOutcome};
 use orchestrator_core::{
     Clock, ExecutionJournal, Graph, JournalError, JournalEvent, OrchestratorError, RunBudget,
-    RunId, RunStatus, ScheduledRun, SchedulerStore, Seq, TokenBudget, WakeAttempt,
+    RunId, RunStatus, ScheduledRun, SchedulerStore, Seq, TokenBudget, WakeAttempt, WakeReceiver,
 };
 use std::sync::Arc;
 
@@ -271,6 +276,39 @@ impl Scheduler {
             .status(run)
             .await?
             .expect("just enqueued — the row exists"))
+    }
+
+    /// AG-8 #164: subscribe to wake hints (see [`WakeReceiver`]). Subscribe BEFORE the first
+    /// [`tick`](Self::tick) so a hint generated between that tick and the wait is observed, not
+    /// lost; a hint generated before the subscription is covered by the tick that follows it.
+    pub fn subscribe(&self) -> Box<dyn WakeReceiver> {
+        self.store.subscribe()
+    }
+
+    /// AG-8 #164: the event-driven counterpart of the poll loop — one [`tick`](Self::tick),
+    /// then block until the next wake hint or `poll_interval`, whichever comes first. Returns
+    /// the runs the tick drove; loop to drain hints (a hint means "re-check", so the CALLER
+    /// ticks again — this returns without re-driving what the hint announced).
+    ///
+    /// The subscription happens BEFORE the tick, so a hint landing mid-tick is buffered and
+    /// ends this wait immediately (the next iteration drives it at once). A hint the store
+    /// never sends — a store without hints, or a wake that is merely a deadline passing —
+    /// degrades to the poll interval, which therefore bounds how late a deadline can fire:
+    /// pick it no larger than your lateness tolerance.
+    pub async fn wait_for_wake(
+        &self,
+        poll_interval: chrono::Duration,
+    ) -> Result<usize, OrchestratorError> {
+        let rx = self.subscribe();
+        let driven = self.tick().await?;
+        // Hints are advisory (see [`WakeReceiver`]): a hint error degrades to the poll
+        // interval exactly like a timeout does — the next tick re-checks either way.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(poll_interval.num_milliseconds().max(0) as u64),
+            rx.changed(),
+        )
+        .await;
+        Ok(driven)
     }
 
     /// Claim due wakes and re-drive each via `Executor::start`; record each outcome; return the count

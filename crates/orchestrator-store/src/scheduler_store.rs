@@ -5,9 +5,17 @@
 use chrono::{DateTime, Duration, Utc};
 use orchestrator_core::graph::Graph;
 use orchestrator_core::ids::RunId;
-use orchestrator_core::{OrchestratorError, RunStatus, ScheduledRun, SchedulerStore, WakeAttempt};
+use orchestrator_core::{
+    OrchestratorError, RunStatus, ScheduledRun, SchedulerStore, WakeAttempt, WakeReceiver,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+/// AG-8 #164: the in-memory hint channel's backlog. A subscriber that lags past this many
+/// hints coalesces them into one re-check (hints are lossy by contract — see
+/// [`WakeReceiver`]); the capacity only bounds how many hints a live subscriber can skip,
+/// never correctness.
+const WAKE_HINT_CAPACITY: usize = 1024;
 
 #[derive(Clone)]
 struct Row {
@@ -25,7 +33,7 @@ struct Row {
 }
 
 /// In-memory durable-scheduler store. `Clone` shares one Arc-backed map.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct InMemorySchedulerStore {
     rows: Arc<Mutex<HashMap<RunId, Row>>>,
     /// SP-OPS-1.4: runs currently being driven. In-process, but NOT vacuous — one
@@ -33,6 +41,19 @@ pub struct InMemorySchedulerStore {
     /// clone this store across tasks, so two concurrent drives of one run are reachable
     /// here exactly as they are across processes.
     driving: Arc<Mutex<std::collections::HashSet<RunId>>>,
+    /// AG-8 #164: the hint channel behind `SchedulerStore::subscribe`. The sender is cloned
+    /// with the store (like the Arc-backed maps), so every clone signals every subscriber.
+    wakes: tokio::sync::broadcast::Sender<()>,
+}
+
+impl Default for InMemorySchedulerStore {
+    fn default() -> Self {
+        Self {
+            rows: Arc::new(Mutex::new(HashMap::new())),
+            driving: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            wakes: tokio::sync::broadcast::channel(WAKE_HINT_CAPACITY).0,
+        }
+    }
 }
 
 /// The in-memory hold: removes its run from `driving` on release, and on drop, so a panicking
@@ -58,12 +79,43 @@ impl Drop for MemRunLock {
     }
 }
 
+/// The in-memory [`WakeReceiver`]: hints sent after the subscription are buffered up to
+/// [`WAKE_HINT_CAPACITY`]; a flood beyond that coalesces into ONE re-check. `changed` takes
+/// `&self`, so the receiver is internally mutable behind a tokio `Mutex` (the async-aware one —
+/// `recv` borrows `&mut`, and a `std` mutex held across that await would trip the
+/// await-holding-lock lint).
+struct MemWakeReceiver {
+    rx: tokio::sync::Mutex<tokio::sync::broadcast::Receiver<()>>,
+}
+
+#[async_trait::async_trait]
+impl WakeReceiver for MemWakeReceiver {
+    async fn changed(&self) -> Result<(), OrchestratorError> {
+        match self.rx.lock().await.recv().await {
+            Ok(()) => Ok(()),
+            // The subscriber lagged: the missed hints collapse into this one re-check.
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Ok(()),
+            // Every sender dropped (the store itself): never signal again — the poll fallback
+            // owns liveness from here, rather than spinning on an immediately-resolving hint.
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+    }
+}
+
 impl InMemorySchedulerStore {
     pub fn new() -> Self {
         Self::default()
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RunId, Row>> {
         self.rows.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Signal every subscriber that a row became claimable. Fails (silently) when no receiver
+    /// exists — the common case — so this never errors a state transition.
+    fn hint(&self) {
+        let _ = self.wakes.send(());
     }
     fn observe(run: RunId, r: &Row) -> ScheduledRun {
         ScheduledRun {
@@ -155,7 +207,18 @@ impl SchedulerStore for InMemorySchedulerStore {
                 last_wake_error: None,
             },
         );
+        drop(m);
+        // AG-8 #164: a fresh Pending row is due at `now` — hint immediately so a
+        // hint-driven driver does not wait out its poll interval to drive it.
+        self.hint();
         Ok(())
+    }
+
+    /// AG-8 #164: the in-memory hint channel — every claimable transition hints (below).
+    fn subscribe(&self) -> Box<dyn WakeReceiver> {
+        Box::new(MemWakeReceiver {
+            rx: tokio::sync::Mutex::new(self.wakes.subscribe()),
+        })
     }
 
     async fn record_paused(
@@ -165,6 +228,7 @@ impl SchedulerStore for InMemorySchedulerStore {
         reason: &str,
     ) -> Result<(), OrchestratorError> {
         let mut m = self.lock();
+        let armed = next_wake.is_some();
         if let Some(r) = m.get_mut(&run)
             && r.status == RunStatus::Waking
         {
@@ -175,6 +239,16 @@ impl SchedulerStore for InMemorySchedulerStore {
             // A drive that recorded a pause SUCCEEDED: the consecutive-failure count restarts.
             r.attempts = 0;
             r.last_wake_error = None;
+        } else {
+            // Not a waking row — no transition, so no hint (a hint for a no-op would only
+            // wake every driver to re-check a state that did not change).
+            return Ok(());
+        }
+        drop(m);
+        // AG-8 #164: a deadline-armed pause is a scheduled wake. A null-deadline pause arms
+        // nothing — its wake is `force_wake` (which hints), so it signals nothing here.
+        if armed {
+            self.hint();
         }
         Ok(())
     }
@@ -257,7 +331,7 @@ impl SchedulerStore for InMemorySchedulerStore {
         error: &str,
     ) -> Result<(), OrchestratorError> {
         let mut m = self.lock();
-        if let Some(r) = m.get_mut(&run)
+        let transitioned = if let Some(r) = m.get_mut(&run)
             && r.status == RunStatus::Waking
         {
             r.status = RunStatus::Paused;
@@ -265,6 +339,14 @@ impl SchedulerStore for InMemorySchedulerStore {
             r.claimed_at = None;
             r.reason = Some(error.to_string());
             r.last_wake_error = Some(error.to_string());
+            true
+        } else {
+            false
+        };
+        drop(m);
+        // AG-8 #164: a backed-off retry is a scheduled wake (at `retry_at`).
+        if transitioned {
+            self.hint();
         }
         Ok(())
     }
@@ -295,10 +377,18 @@ impl SchedulerStore for InMemorySchedulerStore {
 
     async fn force_wake(&self, run: RunId, now: DateTime<Utc>) -> Result<(), OrchestratorError> {
         let mut m = self.lock();
-        if let Some(r) = m.get_mut(&run)
+        let transitioned = if let Some(r) = m.get_mut(&run)
             && r.status == RunStatus::Paused
         {
             r.next_wake = Some(now);
+            true
+        } else {
+            false
+        };
+        drop(m);
+        // AG-8 #164: an operator's "wake now" is the most urgent hint there is.
+        if transitioned {
+            self.hint();
         }
         Ok(())
     }
@@ -613,5 +703,82 @@ mod tests {
             RunStatus::Cancelled,
             "cancel wins; the row is not resurrected"
         );
+    }
+
+    /// AG-8 #164: every transition that makes a row claimable signals the
+    /// subscribers, so a hint-driven driver wakes promptly instead of polling
+    /// to the next deadline.
+    #[tokio::test]
+    async fn a_claimable_transition_signals_subscribers() {
+        let s = InMemorySchedulerStore::new();
+        let hint = s.subscribe();
+        let timeout = std::time::Duration::from_secs(5);
+
+        // enqueue_pending lands due-immediately.
+        s.enqueue_pending(run(), &g(), t(0)).await.unwrap();
+        tokio::time::timeout(timeout, hint.changed())
+            .await
+            .expect("a hint follows enqueue_pending")
+            .expect("the hint resolves");
+
+        // record_paused with a deadline arms a wake.
+        let a = run();
+        s.enqueue(a, &g(), t(0)).await.unwrap();
+        s.record_paused(a, Some(t(10)), "gated").await.unwrap();
+        tokio::time::timeout(timeout, hint.changed())
+            .await
+            .expect("a hint follows record_paused")
+            .expect("the hint resolves");
+
+        // record_wake_failed backs off to a deadline.
+        let b = run();
+        s.enqueue(b, &g(), t(0)).await.unwrap();
+        s.record_wake_failed(b, t(20), "boom").await.unwrap();
+        tokio::time::timeout(timeout, hint.changed())
+            .await
+            .expect("a hint follows record_wake_failed")
+            .expect("the hint resolves");
+
+        // force_wake makes a null-deadline pause claimable.
+        let c = run();
+        s.enqueue(c, &g(), t(0)).await.unwrap();
+        s.record_paused(c, None, "in-doubt").await.unwrap();
+        s.force_wake(c, t(30)).await.unwrap();
+        tokio::time::timeout(timeout, hint.changed())
+            .await
+            .expect("a hint follows force_wake")
+            .expect("the hint resolves");
+    }
+
+    /// A null-deadline pause arms no wake, so it signals nothing — the poll
+    /// fallback and `force_wake` own that class.
+    #[tokio::test]
+    async fn a_null_deadline_pause_signals_nothing() {
+        let s = InMemorySchedulerStore::new();
+        let hint = s.subscribe();
+        let a = run();
+        s.enqueue(a, &g(), t(0)).await.unwrap();
+        s.record_paused(a, None, "in-doubt").await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), hint.changed())
+                .await
+                .is_err(),
+            "no hint is signalled for a null-deadline pause"
+        );
+    }
+
+    /// A subscriber that lags far behind collapses the backlog into one
+    /// re-check instead of panicking or replaying every hint.
+    #[tokio::test]
+    async fn a_lagging_subscriber_gets_one_collapsed_hint() {
+        let s = InMemorySchedulerStore::new();
+        let hint = s.subscribe();
+        for _ in 0..1100 {
+            s.enqueue_pending(run(), &g(), t(0)).await.unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), hint.changed())
+            .await
+            .expect("a collapsed hint follows a hint flood")
+            .expect("the hint resolves");
     }
 }
