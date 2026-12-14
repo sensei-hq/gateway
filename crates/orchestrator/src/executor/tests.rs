@@ -18051,9 +18051,13 @@ async fn neither_clamp_signal_fires_when_its_condition_does_not_hold() {
 mod scheduler_driver {
     use super::*;
     use crate::Scheduler;
+    use crate::scheduler::SupervisorPolicy;
     use crate::test_support::{FakeClock, gated_gateway};
     use chrono::{DateTime, Duration, Utc};
-    use orchestrator_core::{RunId, RunStatus, SchedulerStore};
+    use orchestrator_core::{
+        OrchestratorError, RunId, RunStatus, ScheduledRun, SchedulerStore, WakeAttempt,
+        WakeReceiver,
+    };
     use orchestrator_store::InMemorySchedulerStore;
     use std::sync::Arc;
 
@@ -18065,6 +18069,358 @@ mod scheduler_driver {
                 deps: vec![],
             }],
         }
+    }
+
+    /// AG-8 #166: a store whose `claim_due` can be made to fail — the supervisor's
+    /// give-up policy is only observable through a store that fails (`tick`'s drive errors
+    /// are recorded, never propagated, so a failing drive cannot exercise it).
+    struct FlakyStore {
+        inner: InMemorySchedulerStore,
+        /// `claim_due` calls that still return a store error before delegating.
+        /// (A `Mutex`, not an atomic: `fetch_update`'s `try_update` rename has no stable
+        /// spelling on every toolchain in play — and a mutex counter needs none.)
+        fail_claims: std::sync::Mutex<usize>,
+        /// Total `claim_due` calls observed.
+        claims: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FlakyStore {
+        fn new(fail_claims: usize) -> Self {
+            Self {
+                inner: InMemorySchedulerStore::new(),
+                fail_claims: std::sync::Mutex::new(fail_claims),
+                claims: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+        fn claims(&self) -> usize {
+            self.claims.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SchedulerStore for FlakyStore {
+        async fn try_lock_run(
+            &self,
+            run: RunId,
+        ) -> Result<Option<Box<dyn orchestrator_core::RunLock>>, OrchestratorError> {
+            self.inner.try_lock_run(run).await
+        }
+        async fn enqueue(
+            &self,
+            run: RunId,
+            graph: &Graph,
+            now: DateTime<Utc>,
+        ) -> Result<(), OrchestratorError> {
+            self.inner.enqueue(run, graph, now).await
+        }
+        async fn enqueue_pending(
+            &self,
+            run: RunId,
+            graph: &Graph,
+            now: DateTime<Utc>,
+        ) -> Result<(), OrchestratorError> {
+            self.inner.enqueue_pending(run, graph, now).await
+        }
+        fn subscribe(&self) -> Box<dyn WakeReceiver> {
+            self.inner.subscribe()
+        }
+        async fn record_paused(
+            &self,
+            run: RunId,
+            next_wake: Option<DateTime<Utc>>,
+            reason: &str,
+        ) -> Result<(), OrchestratorError> {
+            self.inner.record_paused(run, next_wake, reason).await
+        }
+        async fn record_terminal(
+            &self,
+            run: RunId,
+            status: RunStatus,
+            reason: Option<&str>,
+        ) -> Result<(), OrchestratorError> {
+            self.inner.record_terminal(run, status, reason).await
+        }
+        async fn claim_due(
+            &self,
+            now: DateTime<Utc>,
+            lease: Duration,
+            limit: usize,
+        ) -> Result<Vec<(RunId, Graph)>, OrchestratorError> {
+            self.claims
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let fail = {
+                let mut n = self.fail_claims.lock().unwrap_or_else(|e| e.into_inner());
+                if *n > 0 {
+                    *n -= 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if fail {
+                return Err(OrchestratorError::Store("backend down".into()));
+            }
+            self.inner.claim_due(now, lease, limit).await
+        }
+        async fn begin_wake_attempt(
+            &self,
+            run: RunId,
+            retry_at: &(dyn Fn(u32) -> DateTime<Utc> + Send + Sync),
+        ) -> Result<Option<WakeAttempt>, OrchestratorError> {
+            self.inner.begin_wake_attempt(run, retry_at).await
+        }
+        async fn record_wake_failed(
+            &self,
+            run: RunId,
+            retry_at: DateTime<Utc>,
+            error: &str,
+        ) -> Result<(), OrchestratorError> {
+            self.inner.record_wake_failed(run, retry_at, error).await
+        }
+        async fn status(&self, run: RunId) -> Result<Option<ScheduledRun>, OrchestratorError> {
+            self.inner.status(run).await
+        }
+        async fn list_paused(&self) -> Result<Vec<ScheduledRun>, OrchestratorError> {
+            self.inner.list_paused().await
+        }
+        async fn cancel(&self, run: RunId) -> Result<(), OrchestratorError> {
+            self.inner.cancel(run).await
+        }
+        async fn force_wake(
+            &self,
+            run: RunId,
+            now: DateTime<Utc>,
+        ) -> Result<(), OrchestratorError> {
+            self.inner.force_wake(run, now).await
+        }
+        async fn count_terminal_before(
+            &self,
+            before: DateTime<Utc>,
+        ) -> Result<u64, OrchestratorError> {
+            self.inner.count_terminal_before(before).await
+        }
+        async fn prune_terminal(&self, before: DateTime<Utc>) -> Result<u64, OrchestratorError> {
+            self.inner.prune_terminal(before).await
+        }
+    }
+
+    /// AG-8 #166: the supervisor drives due work and stops promptly when shutdown is signaled.
+    #[tokio::test]
+    async fn run_forever_drives_due_work_until_shutdown() {
+        let journal = InMemoryJournal::new();
+        let store = Arc::new(InMemorySchedulerStore::new());
+        let clock = FakeClock::new(DateTime::<Utc>::from_timestamp(1_000_000, 0).unwrap());
+        let (gw, calls) = recording_gateway().await;
+        let exec =
+            Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1").with_clock(clock.clone());
+        let sched = Scheduler::new(
+            store.clone(),
+            exec,
+            Arc::new(journal.clone()),
+            clock.clone(),
+        );
+        let run = RunId(uuid::Uuid::new_v4());
+        sched
+            .submit_detached(run, one_node_graph())
+            .await
+            .expect("detach");
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let _ = tx.send(true);
+        });
+        let started = std::time::Instant::now();
+        sched
+            .run_forever(rx)
+            .await
+            .expect("supervisor exits cleanly");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "shutdown ends the loop promptly"
+        );
+        assert_eq!(
+            store.status(run).await.unwrap().unwrap().status,
+            RunStatus::Completed,
+            "the due run was driven before shutdown"
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1, "exactly one drive ran");
+    }
+
+    /// AG-8 #166: a shutdown already signaled exits without driving — the pre-signaled
+    /// fast path never ticks.
+    #[tokio::test]
+    async fn run_forever_exits_immediately_on_a_pre_signaled_shutdown() {
+        let journal = InMemoryJournal::new();
+        let store = Arc::new(InMemorySchedulerStore::new());
+        let clock = FakeClock::new(DateTime::<Utc>::from_timestamp(1_000_000, 0).unwrap());
+        let (gw, calls) = recording_gateway().await;
+        let exec =
+            Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1").with_clock(clock.clone());
+        let sched = Scheduler::new(
+            store.clone(),
+            exec,
+            Arc::new(journal.clone()),
+            clock.clone(),
+        );
+        let run = RunId(uuid::Uuid::new_v4());
+        sched
+            .submit_detached(run, one_node_graph())
+            .await
+            .expect("detach");
+        let (tx, rx) = tokio::sync::watch::channel(true);
+        drop(tx); // the value is already true; the receiver carries it
+        sched
+            .run_forever(rx)
+            .await
+            .expect("supervisor exits cleanly");
+        assert_eq!(
+            store.status(run).await.unwrap().unwrap().status,
+            RunStatus::Pending,
+            "a pre-signaled shutdown exits before the first tick — nothing was driven"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            0,
+            "no drive ran on the pre-signaled path"
+        );
+    }
+
+    /// AG-8 #166: the supervisor exits loud after `max_consecutive_failures` consecutive store
+    /// failures — the same give-up contract torii's `worker serve` has today. A store error
+    /// is the only thing that can trigger it (drive errors are recorded, not propagated).
+    #[tokio::test]
+    async fn run_forever_gives_up_after_max_consecutive_store_failures() {
+        let journal = InMemoryJournal::new();
+        let store = Arc::new(FlakyStore::new(usize::MAX)); // every claim fails
+        let clock = FakeClock::new(DateTime::<Utc>::from_timestamp(1_000_000, 0).unwrap());
+        let (gw, _calls) = recording_gateway().await;
+        let exec =
+            Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1").with_clock(clock.clone());
+        let sched = Scheduler::new(
+            store.clone(),
+            exec,
+            Arc::new(journal.clone()),
+            clock.clone(),
+        )
+        .with_supervisor(SupervisorPolicy {
+            poll_interval: Duration::milliseconds(10),
+            max_consecutive_failures: 3,
+        });
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let err = sched
+            .run_forever(rx)
+            .await
+            .expect_err("a store that never recovers exits loud");
+        assert!(
+            matches!(err, OrchestratorError::Store(_)),
+            "the exit carries the store error: {err}"
+        );
+        assert_eq!(
+            store.claims(),
+            3,
+            "exactly max_consecutive_failures ticks are attempted"
+        );
+    }
+
+    /// AG-8 #166: a successful tick resets the consecutive-failure count — transient store
+    /// faults do not accumulate toward the give-up threshold.
+    #[tokio::test]
+    async fn run_forever_resets_the_failure_count_on_success() {
+        let journal = InMemoryJournal::new();
+        let store = Arc::new(FlakyStore::new(2)); // two failures, then the store recovers
+        let clock = FakeClock::new(DateTime::<Utc>::from_timestamp(1_000_000, 0).unwrap());
+        let (gw, calls) = recording_gateway().await;
+        let exec =
+            Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1").with_clock(clock.clone());
+        let sched = Scheduler::new(
+            store.clone(),
+            exec,
+            Arc::new(journal.clone()),
+            clock.clone(),
+        )
+        .with_supervisor(SupervisorPolicy {
+            poll_interval: Duration::milliseconds(10),
+            max_consecutive_failures: 3,
+        });
+        let run = RunId(uuid::Uuid::new_v4());
+        sched
+            .submit_detached(run, one_node_graph())
+            .await
+            .expect("detach");
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let _ = tx.send(true);
+        });
+        sched
+            .run_forever(rx)
+            .await
+            .expect("transient failures do not exit");
+        assert_eq!(
+            store.status(run).await.unwrap().unwrap().status,
+            RunStatus::Completed,
+            "the run was driven once the store recovered"
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1, "exactly one drive ran");
+    }
+
+    /// AG-8 #166: with a long poll interval the supervisor still follows wake hints — a
+    /// detached submit during the wait is driven at once, not at the next poll.
+    #[tokio::test]
+    async fn run_forever_follows_a_hint_without_waiting_out_the_poll_interval() {
+        let journal = InMemoryJournal::new();
+        let store = Arc::new(InMemorySchedulerStore::new());
+        let fake_now = DateTime::<Utc>::from_timestamp(1_000_000, 0).unwrap();
+        let clock = FakeClock::new(fake_now);
+        let (gw, calls) = recording_gateway().await;
+        let exec =
+            Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1").with_clock(clock.clone());
+        let sched = Scheduler::new(
+            store.clone(),
+            exec,
+            Arc::new(journal.clone()),
+            clock.clone(),
+        )
+        .with_supervisor(SupervisorPolicy {
+            poll_interval: Duration::seconds(60),
+            max_consecutive_failures: 5,
+        });
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        // The detached submit lands AFTER `run_forever`'s first tick (which finds nothing),
+        // so it can only be driven via the hint. It stamps the fake clock's `now`, or the
+        // row would be due in real time and never claimed by the fake-clock scheduler.
+        let store2 = store.clone();
+        let hinted = RunId(uuid::Uuid::new_v4());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            store2
+                .enqueue_pending(hinted, &one_node_graph(), fake_now)
+                .await
+                .expect("detach");
+        });
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let _ = tx.send(true);
+        });
+        let started = std::time::Instant::now();
+        sched
+            .run_forever(rx)
+            .await
+            .expect("supervisor exits cleanly");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the loop exits on shutdown, not after 60 poll intervals"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "the hinted run was driven during the wait, not after the poll interval"
+        );
+        assert_eq!(
+            store.status(hinted).await.unwrap().unwrap().status,
+            RunStatus::Completed,
+            "the hinted run completed"
+        );
     }
 
     /// AG-8 #164: a subscription through the scheduler observes the store's hint
