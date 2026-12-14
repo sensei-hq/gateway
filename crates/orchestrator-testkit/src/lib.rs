@@ -812,6 +812,51 @@ pub async fn scheduler(s: &dyn SchedulerStore) {
         .await
         .expect("scheduler: a wake hint follows enqueue_pending")
         .expect("scheduler: the wake hint resolves");
+
+    // AG-8 #165: renewing a waking row pushes the stale-lease reclaim out to the renewed
+    // deadline — a live-but-slow drive is not reclaimed mid-drive. The default (no-op)
+    // fails this clause, exactly like the clauses above: the suite is what forces the
+    // override. (Membership asserts: the sweeps here are store-wide and earlier clauses'
+    // rows are legitimately claimable.)
+    let rl = fresh_run();
+    let tr = t2 + Duration::days(50);
+    s.enqueue(rl, &empty_graph(), tr).await.unwrap(); // waking, claimed_at = tr
+    s.renew_lease(rl, tr + lease - Duration::seconds(1))
+        .await
+        .expect("renew_lease");
+    assert!(
+        !claimed_runs(
+            s.claim_due(tr + lease + Duration::seconds(1), lease, 100)
+                .await
+                .unwrap()
+        )
+        .contains(&rl),
+        "scheduler: a renewed row is not reclaimed past its ORIGINAL deadline"
+    );
+    assert!(
+        claimed_runs(
+            s.claim_due(tr + lease + lease + Duration::seconds(1), lease, 100)
+                .await
+                .unwrap()
+        )
+        .contains(&rl),
+        "scheduler: a lapsed RENEWED lease is reclaimable again"
+    );
+    // Conditional on waking, like every other transition: unknown and paused rows are no-ops.
+    s.renew_lease(fresh_run(), tr)
+        .await
+        .expect("renew_lease on unknown");
+    let rp = fresh_run();
+    s.enqueue(rp, &empty_graph(), tr).await.unwrap();
+    s.record_paused(rp, Some(tr), "gated").await.unwrap();
+    s.renew_lease(rp, tr + Duration::seconds(1))
+        .await
+        .expect("renew_lease on paused");
+    assert_eq!(
+        status_of(s, rp).await,
+        Some(RunStatus::Paused),
+        "scheduler: renewing a paused row changes nothing"
+    );
 }
 
 fn claimed_runs(v: Vec<(RunId, Graph)>) -> Vec<RunId> {

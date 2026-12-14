@@ -175,6 +175,20 @@ impl Default for SupervisorPolicy {
     }
 }
 
+/// AG-8 #165: the renewal ticker's RAII handle. Dropping aborts the task, so EVERY exit
+/// path out of a drive — return, `?` propagation, panic — stops renewals. A renewal landing
+/// a hair after the abort is a conditional no-op in the store (the row is no longer `waking`
+/// or no longer ours), so an abort that races a renewal cannot extend a lease we handed off.
+struct RenewalGuard {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RenewalGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
 /// Drives paused runs to their durable wakes over a [`SchedulerStore`].
 pub struct Scheduler {
     store: Arc<dyn SchedulerStore>,
@@ -215,6 +229,8 @@ impl Scheduler {
         }
     }
 
+    /// AG-8 #165: set the stale-`waking` reclaim window — it is also the renewal timescale
+    /// (leases renew at third-lease cadence while a batch drives; see [`tick`](Self::tick)).
     pub fn with_lease(mut self, lease: chrono::Duration) -> Self {
         self.lease = lease;
         self
@@ -291,6 +307,9 @@ impl Scheduler {
                 run.0
             )));
         };
+        // AG-8 #165: renew the inline drive's lease at third-lease cadence while it runs —
+        // a submit whose drive outlives the lease is otherwise reclaimable as stale.
+        let _renewing = self.renewal_guard(&[run]);
         let outcome = self.executor.run_with_budget(run, &graph, budget).await;
         let recorded = self.record(run, since, &outcome).await;
         lock.release().await?;
@@ -323,6 +342,30 @@ impl Scheduler {
     /// lost; a hint generated before the subscription is covered by the tick that follows it.
     pub fn subscribe(&self) -> Box<dyn WakeReceiver> {
         self.store.subscribe()
+    }
+
+    /// AG-8 #165: spawn the renewal ticker for `runs` at third-lease cadence (floored at
+    /// 100ms so a degenerate lease cannot spin it). Delivery is best-effort: a renewal error
+    /// stops the ticker rather than churning a down store — the drive's own record will
+    /// surface the store fault, and the run's lock keeps excluding other drivers either way.
+    fn renewal_guard(&self, runs: &[RunId]) -> RenewalGuard {
+        let store = self.store.clone();
+        let clock = self.clock.clone();
+        let runs = runs.to_vec();
+        let interval =
+            std::time::Duration::from_millis((self.lease.num_milliseconds() / 3).max(100) as u64);
+        RenewalGuard {
+            handle: tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    for run in &runs {
+                        if store.renew_lease(*run, clock.now()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }),
+        }
     }
 
     /// AG-8 #164: the event-driven counterpart of the poll loop — one [`tick`](Self::tick),
@@ -417,6 +460,11 @@ impl Scheduler {
     /// Claim due wakes and re-drive each via `Executor::start`; record each outcome; return the count
     /// woken. A STORE failure aborts loudly; a drive's own failure is recorded, not propagated.
     ///
+    /// AG-8 #165: the claimed batch's leases are renewed at third-lease cadence until the tick
+    /// drains — covering both the queue wait (a batch tail whose drive has not started yet)
+    /// and every serial drive, so no live drive ages past its lease and is reclaimed as stale
+    /// mid-drive.
+    ///
     /// AG-3: every claimed wake is counted ([`SchedulerStore::begin_wake_attempt`]) before it is
     /// driven, arming a retry deadline so a drive whose worker dies is reclaimed only after its
     /// backoff. A RETRYABLE drive error (a journal/store backend fault) re-schedules the run at
@@ -429,6 +477,11 @@ impl Scheduler {
             .store
             .claim_due(self.clock.now(), self.lease, CLAIM_BATCH)
             .await?;
+        // AG-8 #165: one guard per tick renewing the whole claimed batch until the batch
+        // drains — not one per run, and not started per drive: a batch tail waiting behind
+        // slow head drives must not age past its lease before its drive starts either.
+        let runs: Vec<RunId> = due.iter().map(|(run, _)| *run).collect();
+        let _renewing = (!runs.is_empty()).then(|| self.renewal_guard(&runs));
         let mut driven = 0usize;
         for (run, graph) in due {
             // SP-OPS-1.4: the exclusive hold, taken BEFORE any drive work. `None` ⇒ another

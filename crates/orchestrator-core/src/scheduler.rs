@@ -90,10 +90,10 @@ pub struct WakeAttempt {
 
 /// An exclusive hold on one run's drive (SP-OPS-1.4).
 ///
-/// The lease alone could not provide this. `claimed_at` is stamped once at claim and never
-/// renewed, and `tick` claims a batch — stamping every row at ONE instant — then drives them
-/// serially, so the tail of a slow batch is past its 60s lease before it is even started and a
-/// second worker reclaims and drives it CONCURRENTLY. The scheduler's own header called a
+/// The lease alone could not provide this. `claimed_at` is stamped at claim and (AG-8 #165)
+/// renewed at third-lease cadence while the claimant drives, but `tick` claims a batch —
+/// stamping every row at ONE instant for a sweep whose tail starts minutes later — and a
+/// second worker reclaims and drives that tail CONCURRENTLY. The scheduler's own header called a
 /// double-drive harmless, which is true of a *sequential* re-drive (the first drive's effects are
 /// journaled, so the memo fences them) and false of a concurrent one: both drives load the journal
 /// before either writes, so the memo has nothing to fence with and a plain `ModelCall` is
@@ -215,6 +215,24 @@ pub trait SchedulerStore: Send + Sync {
     /// than a push.
     fn subscribe(&self) -> Box<dyn WakeReceiver> {
         Box::new(NeverWake)
+    }
+
+    /// AG-8 #165: renew the lease of a `waking` row — stamp `claimed_at = now`, so a live but
+    /// SLOW drive is not mistaken for a dead one and reclaimed mid-drive by another worker's
+    /// [`claim_due`](Self::claim_due). The driver renews at third-lease cadence for the whole
+    /// claimed batch; this method is a single conditional bump, conditional on `waking` — unknown or
+    /// non-`waking` rows are a no-op (`Ok`, never an error), like every other conditional
+    /// transition. A row whose drive finished (paused/terminal) is never touched.
+    ///
+    /// Defaulted to a no-op, so a third-party backend keeps compiling. Without an override a
+    /// drive longer than the lease risks exactly the hazard this closes: the row ages past the
+    /// lease, another worker claims it as stale, and if that worker takes the run's
+    /// [`RunLock`] before the original driver does (a slow batch tail), both
+    /// drive it — a concurrent double-spend past every cap. The in-memory store overrides it;
+    /// torii's `PgSchedulerStore` must (`UPDATE ... SET claimed_at = $now WHERE run = $run
+    /// AND status = 'waking'`).
+    async fn renew_lease(&self, _run: RunId, _now: DateTime<Utc>) -> Result<(), OrchestratorError> {
+        Ok(())
     }
 
     /// A drive PAUSED: `waking` → `paused` with `next_wake` (`None` ⇒ NULL, no timer). Conditional on
