@@ -9,8 +9,15 @@ use crate::ids::RunId;
 use chrono::{DateTime, Duration, Utc};
 
 /// A scheduled run's lifecycle status.
+///
+/// `#[non_exhaustive]` (gateway#200): statuses are added as the engine grows (`Rejected`,
+/// then `Pending`), and each one needs a matching value in an external store's schema. A
+/// store derives its lists from [`RunStatus::ALL`] and [`RunStatus::is_terminal`] rather than
+/// naming the variants, and the conformance suite (`orchestrator_testkit::scheduler`) fails a
+/// store that cannot hold one of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum RunStatus {
     /// AG-8 #162: queued by a detached submit — never driven yet, due to be
     /// claimed (and flipped to `Waking`) once its `next_wake` arrives. A
@@ -33,6 +40,18 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    /// Every status, in lifecycle order. The source for a store's status list (a database
+    /// enum, a CHECK constraint, a terminal-status allowlist via [`Self::is_terminal`]).
+    pub const ALL: &'static [RunStatus] = &[
+        RunStatus::Pending,
+        RunStatus::Waking,
+        RunStatus::Paused,
+        RunStatus::Completed,
+        RunStatus::Failed,
+        RunStatus::Cancelled,
+        RunStatus::Rejected,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             RunStatus::Pending => "pending",
@@ -192,6 +211,9 @@ pub trait SchedulerStore: Send + Sync {
     /// still never inline-driven by `submit_detached` — and is claimed as a stale `waking`
     /// once its lease ages; the status reads `waking` rather than `pending` until the
     /// backend learns the state).
+    ///
+    /// The fallback keeps a backend compiling, not conforming: `orchestrator_testkit::scheduler`
+    /// requires a detached enqueue to read back `pending` (gateway#200).
     async fn enqueue_pending(
         &self,
         run: RunId,
@@ -364,5 +386,39 @@ mod tests {
         );
         assert!(RunStatus::Rejected.is_terminal());
         assert_eq!(RunStatus::from_db_str("bogus"), None);
+    }
+
+    /// gateway#200: `ALL` is what an external store derives its status list from, so it
+    /// must name every variant exactly once. The exhaustive match is the tripwire: adding a
+    /// variant stops this test compiling until the variant is listed here, and the
+    /// assertion below then fails until it is in `ALL` too.
+    #[test]
+    fn all_names_every_status_once_and_each_roundtrips() {
+        fn every() -> Vec<RunStatus> {
+            fn _listed(s: RunStatus) {
+                match s {
+                    RunStatus::Pending
+                    | RunStatus::Waking
+                    | RunStatus::Paused
+                    | RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Cancelled
+                    | RunStatus::Rejected => {}
+                }
+            }
+            vec![
+                RunStatus::Pending,
+                RunStatus::Waking,
+                RunStatus::Paused,
+                RunStatus::Completed,
+                RunStatus::Failed,
+                RunStatus::Cancelled,
+                RunStatus::Rejected,
+            ]
+        }
+        assert_eq!(RunStatus::ALL.to_vec(), every());
+        for s in RunStatus::ALL {
+            assert_eq!(RunStatus::from_db_str(s.as_str()), Some(*s));
+        }
     }
 }

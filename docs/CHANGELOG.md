@@ -4,6 +4,20 @@ One entry per workspace release (v0.1.0 … v0.15.0). The workspace version is
 tracked in `Cargo.toml`; every crate inherits it, and `site/package.json`
 carries its own copy, so bump both together.
 
+## Unreleased
+
+### Breaking for store implementors
+
+- `RunStatus` is `#[non_exhaustive]` and gains `RunStatus::ALL` (#200). A `match` on it
+  outside this workspace needs a wildcard arm; derive status lists from `ALL` and
+  `is_terminal()` instead of naming variants. Two statuses were added since 0.15.0 and each
+  needs a value in an external store's schema: `rejected` (#137) and `pending` (#162).
+- The store conformance suite is stricter (#199, #200). `orchestrator_testkit::journal` now
+  fails a journal that does not call `JournalEvent::check_caps` before a write (an over-cap
+  signal payload must be refused with `PayloadTooLarge` and write nothing) or that drops
+  `Snapshot.state` / `Snapshot.version`. `orchestrator_testkit::scheduler` now fails a store
+  that cannot read back every status, including `pending` from `enqueue_pending`.
+
 ## 0.15.0 (2026-12-09) — Issues #23, #39, #96, #97, #99–#113
 
 - gh#99: provider timeouts surface as `GatewayError::Timeout` with a 120s

@@ -62,7 +62,8 @@ fn node_started(node: &str) -> JournalEvent {
 // ---------------------------------------------------------------------------------------------
 
 /// [`ExecutionJournal`]: append-only, per-run, folded in `Seq` order; tail loads; latest-wins
-/// snapshots; compaction removes exactly the named seqs and appends the manifest.
+/// snapshots that round-trip the tail-fold state and version; the signal payload cap enforced
+/// at append; compaction removes exactly the named seqs and appends the manifest.
 pub async fn journal(j: &dyn ExecutionJournal) {
     let a = fresh_run();
     let b = fresh_run();
@@ -167,6 +168,68 @@ pub async fn journal(j: &dyn ExecutionJournal) {
             .expect("latest_snapshot")
             .is_none(),
         "journal: snapshots are per run"
+    );
+
+    // AG-8 #148 (gateway#199): a tail-only resume reads the executor's folded state and the
+    // version that wrote it back from the snapshot. A backend that keeps only the columns it
+    // knew drops both, and every resume silently falls back to the full fold.
+    let t = fresh_run();
+    let t_seq = j.append(t, started("v1")).await.expect("append");
+    let state = serde_json::json!({"fold": {"completed": ["n1"], "memo": [1, 2, 3]}});
+    j.snapshot(
+        t,
+        Snapshot {
+            seq: t_seq,
+            version: "exec-v1".into(),
+            state: Some(state.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("snapshot with state");
+    let snap = j
+        .latest_snapshot(t)
+        .await
+        .expect("latest_snapshot")
+        .expect("journal: a written snapshot must be returned");
+    assert_eq!(
+        (snap.version.as_str(), snap.state.as_ref()),
+        ("exec-v1", Some(&state)),
+        "journal: a snapshot round-trips its tail-fold state and version (AG-8 #148)"
+    );
+
+    // AG-8 #138 (gateway#199): the signal payload cap is enforced AT APPEND, by the journal
+    // calling `JournalEvent::check_caps`. An over-cap payload is refused and nothing is
+    // written — never truncated, never stored.
+    let c = fresh_run();
+    j.append(c, started("v1")).await.expect("append");
+    let before = j.load(c).await.expect("load");
+    let oversized =
+        serde_json::Value::String("x".repeat(orchestrator_core::MAX_SIGNAL_PAYLOAD_BYTES + 1));
+    for event in [
+        JournalEvent::SignalReceived {
+            node: NodeId("n1".into()),
+            payload: oversized.clone(),
+        },
+        JournalEvent::SignalReceivedKey {
+            key: "k1".into(),
+            payload: oversized.clone(),
+        },
+    ] {
+        let refused = j.append(c, event).await;
+        assert!(
+            matches!(
+                refused,
+                Err(orchestrator_core::JournalError::PayloadTooLarge { .. })
+            ),
+            "journal: an over-cap signal payload must be refused with PayloadTooLarge \
+             (call JournalEvent::check_caps before any write), got {refused:?}"
+        );
+    }
+    assert_eq!(
+        enc(&j.load(c).await.expect("load")),
+        enc(&before),
+        "journal: a refused over-cap append writes nothing"
     );
 
     // AG-12: the money cap, a call's priced cost and a money raise round-trip EXACTLY — a
@@ -498,7 +561,8 @@ async fn status_of(s: &dyn SchedulerStore, run: RunId) -> Option<RunStatus> {
 }
 
 /// [`SchedulerStore`] + [`RunLock`](orchestrator_core::RunLock), including AG-3's wake-attempt
-/// counting and backoff (`begin_wake_attempt` / `record_wake_failed`). **Needs a fresh store with
+/// counting and backoff (`begin_wake_attempt` / `record_wake_failed`), and every
+/// [`RunStatus`] in [`RunStatus::ALL`] reading back as written. **Needs a fresh store with
 /// no rows** — `claim_due`, `list_paused` and pruning are store-wide.
 pub async fn scheduler(s: &dyn SchedulerStore) {
     let t0 = base_time();
@@ -1054,6 +1118,47 @@ async fn wake_attempts(s: &dyn SchedulerStore, ta: DateTime<Utc>, lease: Duratio
         attempt(2, None),
         "scheduler: enqueue starts the count at 1 — submit's drive was the first attempt"
     );
+
+    // gateway#200: every status the engine can write reads back as itself. A backend whose
+    // schema predates a status either folds it onto an older one or never lands it.
+    let far = tx + Duration::days(365);
+    for status in RunStatus::ALL {
+        let run = fresh_run();
+        reach(s, run, *status, far).await;
+        assert_eq!(
+            status_of(s, run).await.map(|st| st.as_str()),
+            Some(status.as_str()),
+            "scheduler: every RunStatus reads back as written: {}",
+            status.as_str()
+        );
+    }
+}
+
+/// Drive a fresh `run` to `status` through the store's own transitions.
+async fn reach(s: &dyn SchedulerStore, run: RunId, status: RunStatus, now: DateTime<Utc>) {
+    if status == RunStatus::Pending {
+        s.enqueue_pending(run, &empty_graph(), now)
+            .await
+            .expect("enqueue_pending");
+        return;
+    }
+    s.enqueue(run, &empty_graph(), now).await.expect("enqueue");
+    match status {
+        RunStatus::Waking => {}
+        RunStatus::Paused => s
+            .record_paused(run, None, "conformance")
+            .await
+            .expect("record_paused"),
+        RunStatus::Cancelled => s.cancel(run).await.expect("cancel"),
+        RunStatus::Completed | RunStatus::Failed | RunStatus::Rejected => s
+            .record_terminal(run, status, None)
+            .await
+            .expect("record_terminal"),
+        other => panic!(
+            "scheduler: the conformance suite does not know how to reach status {}; teach `reach`",
+            other.as_str()
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
