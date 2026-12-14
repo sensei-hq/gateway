@@ -18077,7 +18077,9 @@ mod scheduler_driver {
     struct FlakyStore {
         inner: InMemorySchedulerStore,
         /// `claim_due` calls that still return a store error before delegating.
-        fail_claims: std::sync::atomic::AtomicUsize,
+        /// (A `Mutex`, not an atomic: `fetch_update`'s `try_update` rename has no stable
+        /// spelling on every toolchain in play — and a mutex counter needs none.)
+        fail_claims: std::sync::Mutex<usize>,
         /// Total `claim_due` calls observed.
         claims: std::sync::atomic::AtomicUsize,
     }
@@ -18086,7 +18088,7 @@ mod scheduler_driver {
         fn new(fail_claims: usize) -> Self {
             Self {
                 inner: InMemorySchedulerStore::new(),
-                fail_claims: std::sync::atomic::AtomicUsize::new(fail_claims),
+                fail_claims: std::sync::Mutex::new(fail_claims),
                 claims: std::sync::atomic::AtomicUsize::new(0),
             }
         }
@@ -18146,17 +18148,16 @@ mod scheduler_driver {
         ) -> Result<Vec<(RunId, Graph)>, OrchestratorError> {
             self.claims
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self
-                .fail_claims
-                .try_update(
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                    |n| {
-                        if n > 0 { Some(n - 1) } else { None }
-                    },
-                )
-                .is_ok()
-            {
+            let fail = {
+                let mut n = self.fail_claims.lock().unwrap_or_else(|e| e.into_inner());
+                if *n > 0 {
+                    *n -= 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if fail {
                 return Err(OrchestratorError::Store("backend down".into()));
             }
             self.inner.claim_due(now, lease, limit).await
