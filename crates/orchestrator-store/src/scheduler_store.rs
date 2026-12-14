@@ -126,6 +126,38 @@ impl SchedulerStore for InMemorySchedulerStore {
         Ok(())
     }
 
+    /// AG-8 #162: the detached mirror — same loudness, but `Pending` (a queued
+    /// row, never in-flight), due at the enqueue `now`, and zero attempts (no
+    /// drive has happened yet — the first claim's `begin_wake_attempt` is the
+    /// run's first attempt).
+    async fn enqueue_pending(
+        &self,
+        run: RunId,
+        graph: &Graph,
+        now: DateTime<Utc>,
+    ) -> Result<(), OrchestratorError> {
+        let mut m = self.lock();
+        if m.contains_key(&run) {
+            return Err(OrchestratorError::Store(format!(
+                "duplicate submit for run {run:?}"
+            )));
+        }
+        m.insert(
+            run,
+            Row {
+                graph: graph.clone(),
+                status: RunStatus::Pending,
+                next_wake: Some(now),
+                claimed_at: None,
+                reason: None,
+                updated_at: now,
+                attempts: 0,
+                last_wake_error: None,
+            },
+        );
+        Ok(())
+    }
+
     async fn record_paused(
         &self,
         run: RunId,
@@ -179,12 +211,16 @@ impl SchedulerStore for InMemorySchedulerStore {
             }
             let due_paused =
                 r.status == RunStatus::Paused && r.next_wake.map(|w| w <= now).unwrap_or(false);
+            // AG-8 #162: a queued detached row is due when its `next_wake` arrives
+            // (enqueue stamps it `now`, so it is claimable from birth).
+            let due_pending =
+                r.status == RunStatus::Pending && r.next_wake.map(|w| w <= now).unwrap_or(true);
             // AG-3: on a `waking` row `next_wake` is the retry deadline `begin_wake_attempt`
             // armed — a lost drive is reclaimed only past BOTH its lease and its backoff.
             let stale_waking = r.status == RunStatus::Waking
                 && r.claimed_at.map(|c| now - c > lease).unwrap_or(false)
                 && r.next_wake.map(|w| w <= now).unwrap_or(true);
-            if due_paused || stale_waking {
+            if due_paused || due_pending || stale_waking {
                 r.status = RunStatus::Waking;
                 r.claimed_at = Some(now);
                 r.updated_at = now;
@@ -333,6 +369,42 @@ mod tests {
             s.status(a).await.unwrap().unwrap().status,
             RunStatus::Waking,
             "claim flips to waking"
+        );
+    }
+
+    /// AG-8 #162: `enqueue_pending` lands a real Pending row (never a drive),
+    /// and `claim_due` picks it up once its `next_wake` has arrived.
+    #[tokio::test]
+    async fn enqueue_pending_lands_pending_and_claims_when_due() {
+        let s = InMemorySchedulerStore::new();
+        let (a, b) = (run(), run());
+        s.enqueue_pending(a, &g(), t(0)).await.unwrap();
+        s.enqueue_pending(b, &g(), t(0)).await.unwrap();
+        assert_eq!(
+            s.status(a).await.unwrap().unwrap().status,
+            RunStatus::Pending,
+            "a detached enqueue lands Pending, not Waking"
+        );
+        // Enqueue stamped next_wake = now, so both rows are due immediately — but a
+        // LATER enqueue isn't claimed before its own wake time.
+        let due = s.claim_due(t(0), lease(), 10).await.unwrap();
+        assert_eq!(due.len(), 2, "both pending rows are claimed when due");
+        assert_eq!(
+            s.status(a).await.unwrap().unwrap().status,
+            RunStatus::Waking,
+            "the claim flips a pending row to waking"
+        );
+        let _ = b;
+    }
+
+    #[tokio::test]
+    async fn enqueue_pending_is_a_loud_duplicate_like_enqueue() {
+        let s = InMemorySchedulerStore::new();
+        let a = run();
+        s.enqueue_pending(a, &g(), t(0)).await.unwrap();
+        assert!(
+            s.enqueue_pending(a, &g(), t(0)).await.is_err(),
+            "a second enqueue of the same run is loud"
         );
     }
 

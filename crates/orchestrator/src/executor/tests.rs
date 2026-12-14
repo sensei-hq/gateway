@@ -18052,6 +18052,46 @@ mod scheduler_driver {
         }
     }
 
+    /// AG-8 #162: a detached submit lands `Pending` without any drive, and the
+    /// next tick drives it to completion as a fresh run.
+    #[tokio::test]
+    async fn a_detached_submit_lands_pending_and_a_tick_drives_it() {
+        let journal = InMemoryJournal::new();
+        let store = Arc::new(InMemorySchedulerStore::new());
+        let run = RunId(uuid::Uuid::new_v4());
+        let clock = FakeClock::new(DateTime::<Utc>::from_timestamp(1_000_000, 0).unwrap());
+        let (gw, calls) = recording_gateway().await;
+        let exec =
+            Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1").with_clock(clock.clone());
+        let sched = Scheduler::new(
+            store.clone(),
+            exec,
+            Arc::new(journal.clone()),
+            clock.clone(),
+        );
+        let st = sched
+            .submit_detached(run, one_node_graph())
+            .await
+            .expect("detach");
+        assert_eq!(st.status, RunStatus::Pending, "lands Pending");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            0,
+            "no drive on the detached path"
+        );
+        // The journal is untouched at the detach point (RunStarted lands with the first drive).
+        assert!(
+            journal.load(run).await.unwrap().is_empty(),
+            "no journal writes at detach"
+        );
+        assert_eq!(sched.tick().await.unwrap(), 1, "the tick drives it");
+        assert_eq!(
+            store.status(run).await.unwrap().unwrap().status,
+            RunStatus::Completed
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1, "exactly one drive ran");
+    }
+
     #[tokio::test]
     async fn a_paused_run_is_recorded_then_woken_by_a_tick_after_its_deadline() {
         let journal = InMemoryJournal::new();

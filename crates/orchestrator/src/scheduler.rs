@@ -253,6 +253,26 @@ impl Scheduler {
         outcome
     }
 
+    /// AG-8 #162: enqueue WITHOUT driving — land the row `Pending` and return
+    /// it (the caller then observes via [`status`](Self::status); a later
+    /// [`tick`](Self::tick) drives it as a fresh run). The mirror of
+    /// [`submit`](Self::submit): same once-per-run loudness, but no journal is
+    /// touched and no gateway is called here.
+    pub async fn submit_detached(
+        &self,
+        run: RunId,
+        graph: Graph,
+    ) -> Result<orchestrator_core::ScheduledRun, OrchestratorError> {
+        self.store
+            .enqueue_pending(run, &graph, self.clock.now())
+            .await?;
+        Ok(self
+            .store
+            .status(run)
+            .await?
+            .expect("just enqueued — the row exists"))
+    }
+
     /// Claim due wakes and re-drive each via `Executor::start`; record each outcome; return the count
     /// woken. A STORE failure aborts loudly; a drive's own failure is recorded, not propagated.
     ///
