@@ -2849,6 +2849,10 @@ fn label(event: &JournalEvent) -> String {
         }
         JournalEvent::ContextWrite { key, .. } => format!("ContextWrite({})", key.0),
         JournalEvent::RunCompleted => "RunCompleted".to_string(),
+        JournalEvent::RunRePinned {
+            old_version,
+            new_version,
+        } => format!("RunRePinned({old_version}->{new_version})"),
         JournalEvent::RunPaused { .. } => "RunPaused".to_string(),
         // SP-DATA-5 Task 2 gives this a real label once BudgetRaised is exercised.
         JournalEvent::BudgetRaised { .. } => "BudgetRaised".to_string(),
@@ -7417,7 +7421,7 @@ async fn activation_shapes_the_assembled_prompt_end_to_end() {
 }
 
 #[tokio::test]
-async fn reload_bumps_the_run_version_and_fences_in_flight_resume() {
+async fn reload_bridges_a_resume_across_the_moved_generation() {
     use orchestrator_core::{RegistryConfig, RegistryHandle};
     use orchestrator_store::InMemoryConfigSource;
     let handle = RegistryHandle::new(Registry::default().with_agent(agent_def("c")));
@@ -7449,7 +7453,9 @@ async fn reload_bumps_the_run_version_and_fences_in_flight_resume() {
         .unwrap();
     assert_eq!(recorded, "v1#cfg0");
 
-    // Reload → gen 1. Resuming the gen-0 run on the (now gen-1) executor is fenced.
+    // Reload → gen 1. Resuming the gen-0 run now RE-PINS to gen 1 (AG-8 #163)
+    // instead of refusing: the folded outcome returns, and the bridge is
+    // journal-visible so nobody has to guess which generation resumed it.
     handle
         .reload(&InMemoryConfigSource(RegistryConfig {
             agents: vec![agent_def("c")],
@@ -7459,18 +7465,27 @@ async fn reload_bumps_the_run_version_and_fences_in_flight_resume() {
         }))
         .await
         .unwrap();
-    let err = exec
-        .start(run, &graph)
-        .await
-        .expect_err("reload fences the in-flight resume");
+    let outcome = exec.start(run, &graph).await.expect("resumes across");
     assert!(
-        matches!(
-            &err,
-            OrchestratorError::VersionFenceMismatch { recorded, current }
-                if recorded == "v1#cfg0" && current == "v1#cfg1"
-        ),
-        "got {err:?}"
+        outcome.completed.contains(&NodeId("n1".into())),
+        "no fence refusal — the run's folded outcome returns: {outcome:?}"
     );
+    let repinned = journal
+        .load(run)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|(_, e)| match e {
+            JournalEvent::RunRePinned {
+                old_version,
+                new_version,
+                ..
+            } => Some((old_version, new_version)),
+            _ => None,
+        });
+    // A terminal resume needs no re-pin (nothing will execute), so no marker —
+    // the folded outcome above is the whole result.
+    assert_eq!(repinned, None, "a terminal resume leaves no marker");
 }
 
 #[tokio::test]
@@ -31098,6 +31113,162 @@ mod tool_tokenization {
                 "neither is plaintext"
             );
         }
+    }
+}
+
+/// AG-8 #163 — resuming across a moved generation: when only the pinned
+/// config generation (`#cfg`) moved, the resume re-pins to the current
+/// generation (journaled as `RunRePinned`) instead of fence-refusing.
+/// Journaled effects still replay via the memo; NEW dispatches use the new
+/// generation's definitions. Any other version mismatch still refuses.
+mod moved_generation {
+    use super::*;
+    use orchestrator_core::{RegistryConfig, RegistryHandle};
+    use orchestrator_store::InMemoryConfigSource;
+
+    fn test_config() -> RegistryConfig {
+        RegistryConfig {
+            agents: vec![],
+            skills: vec![],
+            tools: vec![],
+            chain_bindings: vec![],
+        }
+    }
+
+    async fn reload(handle: &RegistryHandle) {
+        handle
+            .reload(&InMemoryConfigSource(test_config()))
+            .await
+            .unwrap();
+    }
+
+    fn two_calls_graph() -> Graph {
+        Graph {
+            nodes: vec![
+                Node {
+                    id: NodeId("n1".into()),
+                    kind: NodeKind::ModelCall {
+                        chain: "c".into(),
+                        payload: serde_json::json!({ "prompt": "one" }),
+                    },
+                    deps: vec![],
+                },
+                Node {
+                    id: NodeId("n2".into()),
+                    kind: NodeKind::ModelCall {
+                        chain: "c".into(),
+                        payload: serde_json::json!({ "prompt": "two" }),
+                    },
+                    deps: vec![Dep::hard("n1")],
+                },
+            ],
+        }
+    }
+
+    /// A mid-run crash (n1 journaled, n2 failed), a reload between drives, and
+    /// the resume bridges: n2 re-runs under the new generation with no re-spend
+    /// of n1, and the bridge is journaled.
+    #[tokio::test]
+    async fn a_mid_run_resume_across_a_reload_replays_and_marks_the_repin() {
+        let handle = RegistryHandle::new(Registry::default());
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let graph = two_calls_graph();
+        // Drive 1 @ gen 0: n1 succeeds, n2 fails (no RunCompleted).
+        let (gw1, _c1) = failing_after_gateway(1).await;
+        let exec1 = Executor::new(Arc::new(gw1), Arc::new(journal.clone()), "v1")
+            .with_registry_handle(handle.clone());
+        let o1 = exec1.run(run, &graph).await.expect("drive 1");
+        assert!(o1.failed.is_some(), "n2 fails: {o1:?}");
+
+        // The registry generation moves; resume.
+        reload(&handle).await;
+        let (gw2, calls2) = recording_gateway().await;
+        let exec2 = Executor::new(Arc::new(gw2), Arc::new(journal.clone()), "v1")
+            .with_registry_handle(handle.clone());
+        let o2 = exec2.start(run, &graph).await.expect("resumes across");
+        assert!(
+            o2.failed.is_none(),
+            "the bridge drives to completion: {o2:?}"
+        );
+        assert_eq!(
+            calls2.lock().unwrap().len(),
+            1,
+            "only n2 re-spent; n1 replayed from its memo"
+        );
+        let events = journal.load(run).await.unwrap();
+        let repinned = events.iter().find_map(|(_, e)| match e {
+            JournalEvent::RunRePinned {
+                old_version,
+                new_version,
+            } => Some((old_version.clone(), new_version.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            repinned,
+            Some(("v1#cfg0".to_string(), "v1#cfg1".to_string())),
+            "the mid-run resume carries a visible re-pin marker"
+        );
+    }
+
+    /// A mismatch beyond the `#cfg` suffix (or with no `#cfg` on the current
+    /// side) is still a hard fence — the bridge fuses only config moves.
+    #[tokio::test]
+    async fn a_mismatch_beyond_the_generation_suffix_still_refuses() {
+        let handle = RegistryHandle::new(Registry::default());
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        // A journal authored by another base version.
+        journal
+            .append(
+                run,
+                JournalEvent::RunStarted {
+                    version: "v2#cfg0".into(),
+                    budget: None,
+                    money_budget: None,
+                },
+            )
+            .await
+            .expect("the foreign run lands");
+        let (gw, _c) = recording_gateway().await;
+        let exec = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+            .with_registry_handle(handle.clone());
+        let err = exec
+            .start(run, &two_calls_graph())
+            .await
+            .expect_err("a base-version difference is not a generation move");
+        assert!(
+            matches!(err, OrchestratorError::VersionFenceMismatch { .. }),
+            "still the hard fence: {err:?}"
+        );
+    }
+
+    /// An unpinned resume never bridges a recorded `#cfg` run: the current
+    /// side must carry a generation of its own.
+    #[tokio::test]
+    async fn an_unpinned_resume_does_not_bridge_a_cfg_record() {
+        let handle = RegistryHandle::new(Registry::default());
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let graph = two_calls_graph();
+        let (gw1, _c1) = recording_gateway().await;
+        let exec1 = Executor::new(Arc::new(gw1), Arc::new(journal.clone()), "v1")
+            .with_registry_handle(handle.clone());
+        exec1.run(run, &graph).await.expect("drives");
+
+        let (gw2, _c2) = recording_gateway().await;
+        let exec2 = Executor::new(Arc::new(gw2), Arc::new(journal.clone()), "v1");
+        let err = exec2
+            .start(run, &graph)
+            .await
+            .expect_err("an unpinned executor cannot repin a cfg run");
+        assert!(
+            matches!(&err,
+                OrchestratorError::VersionFenceMismatch { recorded, current }
+                    if recorded == "v1#cfg0" && current == "v1"
+            ),
+            "still the hard fence: {err:?}"
+        );
     }
 }
 

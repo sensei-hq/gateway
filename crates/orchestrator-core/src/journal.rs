@@ -273,6 +273,17 @@ pub enum JournalEvent {
         reason: String,
         resume_after: Option<chrono::DateTime<chrono::Utc>>,
     },
+    /// A resume crossed a moved registry generation (AG-8 #163): the pinned
+    /// config generation (`#cfg` suffix of the version) differed between the
+    /// recorded `RunStarted.version` and the resuming executor's, with the
+    /// base version identical — so the resume re-pinned to the current
+    /// generation instead of fence-refusing. Journaled (not just logged) so the
+    /// generation a run is executing under, and why it changed, stay visible
+    /// after the fact. A terminal run never gets one: nothing re-executes.
+    RunRePinned {
+        old_version: String,
+        new_version: String,
+    },
     /// SP-DATA-5: an operator raised (or lowered) the run's cap. Required, not
     /// cosmetic: the budget is journaled on `RunStarted`, so without this a woken run
     /// folds the ORIGINAL cap and immediately re-pauses — permanently stuck. Latest

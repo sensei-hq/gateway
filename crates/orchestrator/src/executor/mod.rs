@@ -1510,28 +1510,66 @@ impl Executor {
         // forces a compile error here — a conscious decision, not silent absorption.
         // The fence compares the executor version string only; `budget` is
         // deliberately not fenced (a config-only change, not a code-version change).
-        if let Some(recorded) = events.iter().find_map(|(_, e)| match e {
+        let recorded = events.iter().find_map(|(_, e)| match e {
             JournalEvent::RunStarted {
                 version,
                 budget: _,
                 money_budget: _,
             } => Some(version.clone()),
             _ => None,
-        }) && recorded != self.version
-        {
-            return Err(OrchestratorError::VersionFenceMismatch {
-                recorded,
-                current: self.version.clone(),
-            });
-        }
+        });
 
         // Fold the journal into resume state (memo + started/completed sets +
         // each node's last output as a ref, no blob loaded).
         let terminal = events
             .iter()
             .any(|(_, e)| matches!(e, JournalEvent::RunCompleted));
+        // AG-8 #163: a mismatch that is ONLY a moved registry generation re-pins
+        // (and journals the re-pin) instead of refusing — but only when the run
+        // will actually re-execute; a terminal run needs no marker.
+        match recorded {
+            Some(ref r) if r != &self.version => match Self::repin_bridge(r, &self.version) {
+                Some((old_version, new_version)) => {
+                    if !terminal {
+                        self.journal
+                            .append(
+                                run,
+                                JournalEvent::RunRePinned {
+                                    old_version,
+                                    new_version,
+                                },
+                            )
+                            .await
+                            .map_err(OrchestratorError::Journal)?;
+                    }
+                }
+                None => {
+                    return Err(OrchestratorError::VersionFenceMismatch {
+                        recorded: r.clone(),
+                        current: self.version.clone(),
+                    });
+                }
+            },
+            _ => {}
+        }
         let fold = fold_journal(&events);
         self.resume_with_fold(run, graph, fold, terminal).await
+    }
+
+    /// AG-8 #163: classify a fence mismatch as a pure generation move. Both sides
+    /// must carry the `#cfg` pin and share the same non-empty base version with
+    /// DIFFERENT numeric generations — exactly the shape a registry reload
+    /// between crash and resume leaves behind. Anything else (a base difference,
+    /// or a side without a pin) is not a generation move and never bridges.
+    pub(crate) fn repin_bridge(recorded: &str, current: &str) -> Option<(String, String)> {
+        let (rbase, rgen) = recorded.split_once("#cfg")?;
+        let (cbase, cgen) = current.split_once("#cfg")?;
+        let pure_move = !rbase.is_empty()
+            && rbase == cbase
+            && rgen != cgen
+            && rgen.parse::<u64>().is_ok()
+            && cgen.parse::<u64>().is_ok();
+        pure_move.then(|| (recorded.to_string(), current.to_string()))
     }
 
     /// AG-8 #148: the tail-only resume fold. Parse the latest snapshot's stored
@@ -1559,12 +1597,22 @@ impl Executor {
         let Some(state) = snap.state else {
             return Ok(None);
         };
-        if snap.version != self.version {
-            return Err(OrchestratorError::VersionFenceMismatch {
-                recorded: snap.version,
-                current: self.version.clone(),
-            });
-        }
+        // AG-8 #163: the snapshot-fence twins the RunStarted fence — a mismatch
+        // that is only a moved registry generation re-pins (marked below, once
+        // the tail proves the run will actually re-execute) instead of refusing.
+        let repin = if snap.version != self.version {
+            match Self::repin_bridge(&snap.version, &self.version) {
+                Some(pair) => Some(pair),
+                None => {
+                    return Err(OrchestratorError::VersionFenceMismatch {
+                        recorded: snap.version,
+                        current: self.version.clone(),
+                    });
+                }
+            }
+        } else {
+            None
+        };
         let mut fold: Fold = serde_json::from_value(state).map_err(|e| {
             OrchestratorError::Journal(orchestrator_core::JournalError::Backend(format!(
                 "snapshot state for {run:?} does not parse: {e}"
@@ -1586,6 +1634,20 @@ impl Executor {
         let terminal = tail
             .iter()
             .any(|(_, e)| matches!(e, JournalEvent::RunCompleted));
+        if let Some((old_version, new_version)) = repin
+            && !terminal
+        {
+            self.journal
+                .append(
+                    run,
+                    JournalEvent::RunRePinned {
+                        old_version,
+                        new_version,
+                    },
+                )
+                .await
+                .map_err(OrchestratorError::Journal)?;
+        }
         support::fold_into(&mut fold, &tail);
         Ok(Some((fold, terminal)))
     }
