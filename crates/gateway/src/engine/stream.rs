@@ -69,6 +69,9 @@ impl super::Gateway {
             });
         }
 
+        // A malformed decision payload is refused here as it is in `execute`,
+        // before a stream exists (`engine::util::validate_decision_payload`).
+        super::util::validate_decision_payload(&request.payload)?;
         // The same one-ordering-per-call rule `execute` enforces — a caller's
         // preferences must not be judged differently depending on the entry point
         // (`engine::util::validate_routing`).

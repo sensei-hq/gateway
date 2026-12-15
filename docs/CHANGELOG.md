@@ -28,6 +28,17 @@ carries its own copy, so bump both together.
   signals. Old journals without the field load as `None`; `FORMAT_VERSION`
   stays 1.
 
+### Request checks (foundation for #239, #240 and #241)
+
+- **Behaviour change: `execute_stream` refuses a malformed decision payload up front.** A
+  `Payload::Decision` that fails `validate_decision` is `GatewayError::InvalidRequest` from
+  `execute_stream`, before selection and before a stream exists, as it always was from
+  `execute`. It used to open a stream that walked the candidates and ended in
+  `Error { code: "provider_error" }` ("expected chat payload for this capability"). Only a
+  decision payload sent under a chat capability reaches the check: `Capability::Decision` is
+  still `Unsupported` on a stream, and a well-formed decision payload under a chat capability
+  still ends in that stream error.
+
 ### Structured output (#239)
 
 ### BYOK caller credentials (#240)

@@ -6,6 +6,27 @@ use crate::types::decision::{DecisionContent, DecisionQuestion, DecisionQuestion
 use crate::types::error::GatewayError;
 use crate::types::request::{InferenceRequest, MediaAttachment, Payload, RoutingPreferences};
 
+/// Refuse a structurally malformed decision payload.
+///
+/// A decision call whose `state` or `questions` break
+/// [`validate_decision`](crate::types::decision::validate_decision) fails
+/// identically on every candidate, so it is rejected once, before selection,
+/// rather than walked down the chain (gh#72 D2). Every other payload passes.
+///
+/// Checked at BOTH entry points for the same reason as [`validate_routing`]:
+/// `execute_stream` cannot serve a decision at all, and a stream that opens
+/// only to end in an error says nothing about what the caller got wrong.
+pub(super) fn validate_decision_payload(payload: &Payload) -> Result<(), GatewayError> {
+    if let Payload::Decision {
+        state, questions, ..
+    } = payload
+    {
+        crate::types::decision::validate_decision(state, questions)
+            .map_err(|message| GatewayError::InvalidRequest { message })?;
+    }
+    Ok(())
+}
+
 /// Refuse a request that carries TWO orderings.
 ///
 /// `order` is the operator's authored sequence and `ranking` is a caller's

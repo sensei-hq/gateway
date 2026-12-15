@@ -65,14 +65,9 @@ impl super::Gateway {
         }
 
         // A structurally malformed decision call fails identically on every
-        // candidate — reject it once, here, rather than walk the chain (gh#72 D2).
-        if let crate::types::request::Payload::Decision {
-            state, questions, ..
-        } = &request.payload
-        {
-            crate::types::decision::validate_decision(state, questions)
-                .map_err(|message| GatewayError::InvalidRequest { message })?;
-        }
+        // candidate — reject it once, here, rather than walk the chain
+        // (`engine::util::validate_decision_payload`).
+        super::util::validate_decision_payload(&request.payload)?;
 
         // One ordering per call. Refused here, before any candidate is gated or
         // tried, so the caller hears about its own contradiction instead of
