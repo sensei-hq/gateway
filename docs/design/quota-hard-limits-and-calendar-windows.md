@@ -2,28 +2,39 @@
 title: Hard/Atomic Quota & Calendar Windows
 doctype: design
 module: governance
-status: sketch
+status: partially-implemented
 feature:
   - ../features/governance/subscription-quota.md
   - ../features/routing/model-lockout.md
-source: crates/gateway/src/engine.rs
+source: crates/gateway/src/engine/mod.rs, crates/gateway/src/store.rs
 ---
 
 # Sketch: hard/atomic quota + calendar windows (AUTH follow-ups)
 
-- **Status:** Sketch — future work, not scheduled
+- **Status:** Part A **shipped** (gh#198); Part B still sketch, not scheduled
 - **Crate:** `gateway`
 - **Builds on:** the shipped AUTH stream (`docs/design/subscription-quota-auth.md`,
   `src/engine.rs::check_quota`, `src/store.rs`). v1 chose **rolling windows (D2)**
-  and **soft limits (D3)**; this sketches the two deferred hardenings. Both are
-  **additive** — v1 behaviour is the default.
+  and **soft limits (D3)**; this covers the two deferred hardenings. Both are
+  **additive** — v1 behaviour is the default (and remains the default for store
+  impls that don't override, see Part A).
 
-## Part A — Hard/atomic limits (close the TOCTOU overshoot)
+## Part A — Hard/atomic limits (close the TOCTOU overshoot) — SHIPPED (gh#198)
 
-**Problem.** `check_quota` reads usage, then the call runs, then it's recorded.
-Between read and record, concurrent calls for the same subject can each pass the
-check and overshoot the limit by ~the in-flight count. Fine for a gross guard;
-wrong for a strict billing cap.
+**Problem (closed).** `check_quota` read usage, then the call ran, then it was
+recorded. Between read and record, concurrent calls for the same subject could each
+pass the check and overshoot the limit by ~the in-flight count. Fine for a gross
+guard; wrong for a strict billing cap.
+
+**Shipped as:** the reservation API below, with defaulted trait methods (existing
+impls keep compiling and keep the soft behavior), an atomic override in
+`InMemoryStore`, and the engine ending every reservation (`commit` after the
+terminal record, `release` when nothing is recorded). Pinned by
+`tests::concurrent_reserved_calls_cannot_exceed_a_hard_limit` (20 concurrent calls
+against a 5/day limit: exactly 5 pass, recorded usage equals the limit — no
+overshoot). With gh#198, quota limits without a store additionally fail closed:
+construction refuses the pairing (`Gateway::try_new_with_store`), and the
+unchecked path refuses the first authed request (`reserve_quota`).
 
 **Approach — a reservation API on `GatewayStore`, defaulted to the soft path** so
 existing store impls don't break:
@@ -47,21 +58,32 @@ pub trait GatewayStore {
 }
 ```
 
-**Engine flow** (replaces the current check → run → record when a store opts in):
+**Engine flow** (replaces the old check → run → record when a store opts in):
 `reserve(estimate)` → dispatch → on success `commit(actual)`, on error `release`.
 Reserve holds the pre-call estimate (requests=1, input tokens); commit reconciles
-to actual (output tokens + `cost_usd_millis`).
+to actual (output tokens + `cost_usd_millis`). The engine ends the reservation
+after the terminal record on every path (`commit` when a row was recorded,
+`release` when none was) — see `reserve_quota` / `commit_quota` / `release_quota`
+in `crates/gateway/src/engine/mod.rs`.
 
-**Atomicity options for a real impl:**
+**Atomicity options for a real impl (as shipped for InMemoryStore):**
 - **Postgres (multi-node):** a per-`(subject, unit, window_bucket)` counter row
   incremented with `UPDATE … SET used = used + $d WHERE used + $d <= $limit`
   (0 rows updated ⇒ QuotaExceeded), or a `SELECT … FOR UPDATE` / advisory lock.
 - **Single-node gateway:** an in-process `Mutex`/semaphore keyed by
-  `(subject, window)` around the read-modify-write — no DB round-trip.
+  `(subject, window)` around the read-modify-write — no DB round-trip. This is
+  what `InMemoryStore::reserve` does: one critical section over recorded calls
+  + live holds, so the check and the hold are atomic. `get_usage_since` stays
+  recorded-only (reporting must not show held-but-uncalled usage).
 
 **Orphaned reservations.** A crash between `reserve` and `commit`/`release` leaks a
 hold. Needs a **TTL + sweep** (reservations expire after N minutes) or a
-commit-with-idempotency-key so a retry reconciles. Design this in, don't bolt on.
+commit-with-idempotency-key so a retry reconciles. The engine ends every
+reservation on its terminal paths, so an orphan means a process crash — in-process
+holds die with the process, and a cross-process counter impl still needs expiry.
+The `// seam: TTL + sweep` pointer on the trait marks where a future impl wires
+that in. `commit`/`release` are idempotent (unknown ids are `Ok`), so a
+double-end after a crash-retry is safe.
 
 **Cost:** one extra store round-trip per call (reserve), plus commit. Only for
 subjects with a strict limit; the soft default stays free.
