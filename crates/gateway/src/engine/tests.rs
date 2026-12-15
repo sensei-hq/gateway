@@ -5303,6 +5303,362 @@ async fn refresh_router_keys_clears_terminal_lock_but_keeps_timed() {
     );
 }
 
+// --- gh#197: breaker / cooldown / lockout state shared across instances ---
+//
+// The three health stores used to be per-process only: a donor `Gateway`'s
+// tripped breaker, cooling router, or locked model was invisible to a fresh
+// `Gateway`. The export/apply pairs (snapshot-out per store, apply-in on
+// `Gateway`) mirror the existing lockout announce/observer shape, so a
+// snapshot exported from one instance gates candidates on another.
+
+/// A tripped breaker exported from a donor gates the candidate on a fresh
+/// recipient: the recipient never attempts `failing:fail-model`.
+#[tokio::test]
+async fn exported_breaker_snapshot_blocks_candidate_on_fresh_gateway() {
+    use crate::circuit_breaker::BreakerState;
+
+    let donor = test_gateway_with_chain();
+    // Trip the donor's breaker for the primary endpoint (threshold 5 with the
+    // default config, so record 5 consecutive failures).
+    donor.circuit_breaker.can_execute("failing:fail-model");
+    for _ in 0..5 {
+        donor.circuit_breaker.record_failure("failing:fail-model");
+    }
+    assert_eq!(
+        donor.circuit_breaker.get_state("failing:fail-model").name(),
+        "open",
+        "donor breaker must be open before export"
+    );
+
+    let snapshot = donor.export_breaker_snapshot();
+
+    let recipient = test_gateway_with_chain();
+    register_failing(
+        &recipient,
+        GatewayError::ProviderError {
+            adapter: "failing".into(),
+            message: "boom".into(),
+            status: Some(500),
+        },
+    )
+    .await;
+    register_noop(&recipient).await;
+
+    // Sanity: without the snapshot the fresh gateway would try failing first.
+    let baseline = test_gateway_with_chain();
+    register_failing(
+        &baseline,
+        GatewayError::ProviderError {
+            adapter: "failing".into(),
+            message: "boom".into(),
+            status: Some(500),
+        },
+    )
+    .await;
+    register_noop(&baseline).await;
+    let baseline_response = baseline.execute(&chat_request()).await.unwrap();
+    assert_eq!(
+        baseline_response.attempts.len(),
+        2,
+        "baseline must attempt failing first, then fall back to noop"
+    );
+
+    recipient.apply_breaker_snapshot(snapshot);
+    let response = recipient.execute(&chat_request()).await.unwrap();
+    assert_eq!(
+        response.model,
+        Some("noop".to_string()),
+        "donor's open breaker must skip failing on the recipient"
+    );
+    assert_eq!(
+        response.attempts.len(),
+        1,
+        "exported breaker state must skip failing:fail-model without an attempt"
+    );
+    assert_eq!(response.attempts[0].adapter, "noop");
+    // The snapshot's Open state is exactly what gates (not a same-process
+    // coincidence): the recipient's breaker now reports open for that endpoint.
+    assert_eq!(
+        recipient
+            .circuit_breaker
+            .get_state("failing:fail-model")
+            .name(),
+        "open"
+    );
+    // BreakerState import used only for type visibility in this test scope.
+    let _ = BreakerState::Closed { failure_count: 0 };
+}
+
+/// An active cooldown exported from a donor blocks the whole router on a fresh
+/// recipient: `failing` is skipped without an attempt, `noop` serves.
+#[tokio::test]
+async fn exported_cooldown_snapshot_blocks_router_on_fresh_gateway() {
+    let donor = test_gateway_with_chain();
+    donor.cooldown.start(
+        "failing",
+        Instant::now() + std::time::Duration::from_secs(3600),
+    );
+    assert!(
+        donor.cooldown.cooling_until("failing").is_some(),
+        "donor router must be cooling before export"
+    );
+
+    let snapshot = donor.export_cooldown_snapshot();
+
+    let recipient = test_gateway_with_chain();
+    register_failing(
+        &recipient,
+        GatewayError::ProviderError {
+            adapter: "failing".into(),
+            message: "boom".into(),
+            status: Some(500),
+        },
+    )
+    .await;
+    register_noop(&recipient).await;
+    recipient.apply_cooldown_snapshot(snapshot);
+
+    let response = recipient.execute(&chat_request()).await.unwrap();
+    assert_eq!(
+        response.model,
+        Some("noop".to_string()),
+        "donor's cooldown must skip the failing router on the recipient"
+    );
+    assert_eq!(
+        response.attempts.len(),
+        1,
+        "exported cooldown state must skip failing without an attempt"
+    );
+    assert_eq!(response.attempts[0].adapter, "noop");
+    assert!(
+        recipient.cooldown.cooling_until("failing").is_some(),
+        "recipient must now report the cooling router"
+    );
+}
+
+/// An active lockout exported from a donor gates its endpoint on a fresh
+/// recipient (export/apply for lockout, alongside its per-event observer).
+#[tokio::test]
+async fn exported_lockout_snapshot_blocks_endpoint_on_fresh_gateway() {
+    use crate::gates::lockout::LockReason;
+
+    let donor = test_gateway_with_chain();
+    donor.apply_lockout(
+        "failing:fail-model",
+        LockReason::QuotaExhausted,
+        Some(Instant::now() + std::time::Duration::from_secs(3600)),
+    );
+    assert!(
+        donor.model_lockout.get("failing:fail-model").is_some(),
+        "donor endpoint must be locked before export"
+    );
+
+    let snapshot = donor.export_lockout_snapshot();
+
+    let recipient = test_gateway_with_chain();
+    register_failing(
+        &recipient,
+        GatewayError::ProviderError {
+            adapter: "failing".into(),
+            message: "quota exceeded".into(),
+            status: Some(403),
+        },
+    )
+    .await;
+    register_noop(&recipient).await;
+    recipient.apply_lockout_snapshot(snapshot);
+
+    let response = recipient.execute(&chat_request()).await.unwrap();
+    assert_eq!(
+        response.model,
+        Some("noop".to_string()),
+        "donor's lockout must skip failing on the recipient"
+    );
+    assert_eq!(
+        response.attempts.len(),
+        1,
+        "exported lockout state must skip failing without an attempt"
+    );
+    assert_eq!(response.attempts[0].adapter, "noop");
+}
+
+/// The combined health snapshot shares all three stores in one round trip.
+#[tokio::test]
+async fn exported_health_snapshot_gates_all_three_on_fresh_gateway() {
+    use crate::gates::lockout::LockReason;
+
+    let donor = test_gateway_with_chain();
+    donor.circuit_breaker.can_execute("failing:fail-model");
+    for _ in 0..5 {
+        donor.circuit_breaker.record_failure("failing:fail-model");
+    }
+    donor.cooldown.start(
+        "failing",
+        Instant::now() + std::time::Duration::from_secs(3600),
+    );
+    donor.apply_lockout(
+        "failing:fail-model",
+        LockReason::QuotaExhausted,
+        Some(Instant::now() + std::time::Duration::from_secs(3600)),
+    );
+    let snapshot = donor.export_health_snapshot();
+
+    let recipient = test_gateway_with_chain();
+    register_failing(
+        &recipient,
+        GatewayError::ProviderError {
+            adapter: "failing".into(),
+            message: "boom".into(),
+            status: Some(500),
+        },
+    )
+    .await;
+    register_noop(&recipient).await;
+    recipient.apply_health_snapshot(snapshot);
+
+    let response = recipient.execute(&chat_request()).await.unwrap();
+    assert_eq!(response.model, Some("noop".to_string()));
+    assert_eq!(response.attempts.len(), 1);
+    assert_eq!(response.attempts[0].adapter, "noop");
+    assert_eq!(
+        recipient
+            .circuit_breaker
+            .get_state("failing:fail-model")
+            .name(),
+        "open"
+    );
+    assert!(
+        recipient.cooldown.cooling_until("failing").is_some(),
+        "combined snapshot must carry the cooldown"
+    );
+    assert!(
+        recipient.model_lockout.get("failing:fail-model").is_some(),
+        "combined snapshot must carry the lockout"
+    );
+}
+
+/// Single-entry apply (the breaker/cooldown analogue of `apply_lockout`)
+/// re-seeds a fresh instance without a prior failure.
+#[tokio::test]
+async fn single_apply_breaker_and_cooldown_reseed_fresh_gateway() {
+    use crate::circuit_breaker::BreakerState;
+
+    let gw = test_gateway_with_chain();
+    register_failing(
+        &gw,
+        GatewayError::ProviderError {
+            adapter: "failing".into(),
+            message: "boom".into(),
+            status: Some(500),
+        },
+    )
+    .await;
+    register_noop(&gw).await;
+
+    gw.apply_breaker_state(
+        "failing:fail-model",
+        BreakerState::Open {
+            next_retry: Instant::now() + std::time::Duration::from_secs(3600),
+        },
+    );
+    let response = gw.execute(&chat_request()).await.unwrap();
+    assert_eq!(response.model, Some("noop".to_string()));
+    assert_eq!(
+        response.attempts.len(),
+        1,
+        "apply_breaker_state must skip failing without an attempt"
+    );
+
+    let gw2 = test_gateway_with_chain();
+    register_failing(
+        &gw2,
+        GatewayError::ProviderError {
+            adapter: "failing".into(),
+            message: "boom".into(),
+            status: Some(500),
+        },
+    )
+    .await;
+    register_noop(&gw2).await;
+    gw2.apply_cooldown(
+        "failing",
+        Instant::now() + std::time::Duration::from_secs(3600),
+    );
+    let response2 = gw2.execute(&chat_request()).await.unwrap();
+    assert_eq!(response2.model, Some("noop".to_string()));
+    assert_eq!(
+        response2.attempts.len(),
+        1,
+        "apply_cooldown must skip the failing router without an attempt"
+    );
+}
+
+/// The breaker and cooldown announce state best-effort (mirroring
+/// `SelectionObserver`), so a caller can persist what the gateway announces
+/// and re-seed another instance via the apply-in methods.
+#[tokio::test]
+async fn breaker_and_cooldown_observers_fire_mirroring_lockout() {
+    use crate::circuit_breaker::BreakerState;
+
+    struct RecordingBreakerObserver(Arc<std::sync::Mutex<Vec<(String, String)>>>);
+    impl crate::circuit_breaker::BreakerObserver for RecordingBreakerObserver {
+        fn on_breaker_change(&self, endpoint: &str, state: BreakerState) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((endpoint.to_string(), state.name().to_string()));
+        }
+    }
+
+    struct RecordingCooldownObserver(Arc<std::sync::Mutex<Vec<String>>>);
+    impl crate::gates::cooldown::CooldownObserver for RecordingCooldownObserver {
+        fn on_cooldown(&self, router: &str, _until: Instant) {
+            self.0.lock().unwrap().push(router.to_string());
+        }
+    }
+
+    let breaker_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cooldown_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let gw = test_gateway_with_chain()
+        .with_breaker_observer(Arc::new(RecordingBreakerObserver(breaker_seen.clone())))
+        .with_cooldown_observer(Arc::new(RecordingCooldownObserver(cooldown_seen.clone())));
+    register_failing(
+        &gw,
+        GatewayError::Timeout {
+            adapter: "failing".into(),
+            model: "fail-model".into(),
+            duration_ms: 1,
+        },
+    )
+    .await;
+    register_noop(&gw).await;
+
+    // One attempt: transport fault cools the router AND votes the breaker
+    // (one failure toward its threshold, not yet open).
+    gw.execute(&chat_request()).await.unwrap();
+
+    assert!(
+        cooldown_seen.lock().unwrap().iter().any(|r| r == "failing"),
+        "cooldown observer must announce the cooling router, got {:?}",
+        cooldown_seen.lock().unwrap()
+    );
+    assert!(
+        breaker_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(ep, _)| ep == "failing:fail-model"),
+        "breaker observer must announce the endpoint, got {:?}",
+        breaker_seen.lock().unwrap()
+    );
+
+    // An observer-less gateway behaves exactly as before (no panic, same
+    // routing): the announce is best-effort and empty by default.
+    let plain = test_gateway_with_chain();
+    register_noop(&plain).await;
+    assert!(plain.execute(&chat_request()).await.is_ok());
+}
+
 // --- Task 4: AllGated{resume_after} at execute exhaustion (design §3.3) ---
 //
 // AllGated fires iff EVERY candidate was gated (skipped by a health gate at
