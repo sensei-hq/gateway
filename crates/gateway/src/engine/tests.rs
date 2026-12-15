@@ -8449,10 +8449,41 @@ async fn the_same_generation_rate_reports_the_same_throughput_streaming_or_not()
 ///
 /// The reads are `unimplemented!()` rather than empty so a future test that
 /// leans on one fails loudly instead of silently asserting over nothing.
+///
+/// It also keeps every `reserve`, `commit` and `release` it is handed, in
+/// arrival order with their arguments (see [`QuotaCall`]), so a test can assert
+/// how the engine ended a reservation and with what. Every reservation is
+/// GRANTED: this store counts nothing, so it can show what the engine asked for
+/// and never that a limit refused it — a test of a refusal wants
+/// `InMemoryStore`.
 #[derive(Default)]
 pub(super) struct RecordingStore {
     calls: std::sync::Mutex<Vec<crate::store::InferenceCall>>,
     traces: std::sync::Mutex<Vec<crate::store::StoredTrace>>,
+    quota: std::sync::Mutex<Vec<QuotaCall>>,
+}
+
+/// One call the engine made on a [`RecordingStore`]'s reservation surface, with
+/// the arguments it passed.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum QuotaCall {
+    /// `reserve(subject, deltas, limits)`, and the reservation the store
+    /// granted for it — the value a later `Commit` or `Release` must name.
+    Reserve {
+        subject: Uuid,
+        deltas: Vec<(MeterUnit, Window, u64)>,
+        limits: Vec<QuotaLimit>,
+        reservation: crate::store::Reservation,
+    },
+    /// `commit(reservation, actual)`.
+    Commit {
+        reservation: crate::store::Reservation,
+        actual: crate::store::UsageTotals,
+    },
+    /// `release(reservation)`.
+    Release {
+        reservation: crate::store::Reservation,
+    },
 }
 
 impl RecordingStore {
@@ -8473,6 +8504,11 @@ impl RecordingStore {
     /// attaches this store.
     pub(super) fn traces(&self) -> Vec<crate::store::StoredTrace> {
         self.traces.lock().unwrap().clone()
+    }
+
+    /// Every `reserve`, `commit` and `release` received, in arrival order.
+    pub(super) fn quota_calls(&self) -> Vec<QuotaCall> {
+        self.quota.lock().unwrap().clone()
     }
 }
 
@@ -8510,6 +8546,30 @@ impl crate::store::GatewayStore for RecordingStore {
         _since: chrono::DateTime<Utc>,
     ) -> Result<crate::store::UsageTotals, GatewayError> {
         unimplemented!("RecordingStore records writes; read the rows with `calls_for`")
+    }
+
+    async fn reserve(
+        &self,
+        subject: Uuid,
+        _deltas: &[(MeterUnit, Window, u64)],
+        _limits: &[QuotaLimit],
+    ) -> Result<crate::store::Reservation, GatewayError> {
+        Ok(crate::store::Reservation {
+            id: Uuid::new_v4(),
+            subject_id: subject,
+        })
+    }
+
+    async fn commit(
+        &self,
+        _reservation: &crate::store::Reservation,
+        _actual: &crate::store::UsageTotals,
+    ) -> Result<(), GatewayError> {
+        Ok(())
+    }
+
+    async fn release(&self, _reservation: &crate::store::Reservation) -> Result<(), GatewayError> {
+        Ok(())
     }
 
     async fn insert_execution_trace(

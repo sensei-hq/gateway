@@ -1404,6 +1404,9 @@ mod tests;
 mod decision_tests;
 
 #[cfg(test)]
+mod reservation_tests;
+
+#[cfg(test)]
 mod min_window_tests {
     use super::*;
     use crate::adapters::AdapterRegistry;
