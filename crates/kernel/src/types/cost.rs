@@ -44,6 +44,9 @@ pub struct TokenUsage {
 /// representation noise, not money.
 const NANOS_PER_USD: f64 = 1e9;
 
+/// Micro-dollars in a dollar: the unit dollar caps are charged in.
+const MICROS_PER_USD: f64 = 1e6;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cost {
     pub input_tokens: u32,
@@ -163,6 +166,82 @@ impl Cost {
             pricing.per_request.unwrap_or(0.0),
         )
     }
+}
+
+/// How far a call's reported cost can be trusted, and what a cap was charged
+/// for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CostBasis {
+    /// Computed from operator pricing and the usage the provider reported, or
+    /// a flat fee. As exact as the reported usage. `cost` is `Some`.
+    Priced,
+    /// The model has no pricing configured. Cost is unknown and is never
+    /// reported as zero.
+    Unpriced,
+    /// Token-priced model, call served, adapter reported no usage. Cost is
+    /// unknown; caps are charged the serving candidate's presumption.
+    Unmetered,
+    /// The attempt failed after dispatch and whether the provider billed is
+    /// unknowable (a timeout, a fault after a stream started, an abandoned
+    /// call). Caps are charged the candidate's presumption. `cost`, when
+    /// present, prices the usage that was reported before the failure and is
+    /// a lower bound.
+    Presumed,
+    /// The attempt failed before any generation could be billed, and reported
+    /// no usage. Nothing is charged and no cost is reported.
+    Unbilled,
+}
+
+/// One call's itemized attribution: the response-side projection of its
+/// ledger row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Attribution {
+    /// The id of the ledger row recorded for this call. Generated once per
+    /// call, whether or not a store is attached. Use it as the idempotency
+    /// key for a debit.
+    pub call_id: uuid::Uuid,
+    /// The router that served the call: the configured endpoint that was
+    /// called and that bills. It is the chain entry's router when the entry
+    /// overrides the model's default, the same value an attempt and the
+    /// ledger row record as their adapter.
+    pub router: String,
+    /// Config model id.
+    pub model: String,
+    /// The model id that was dispatched to the provider.
+    pub api_model_id: String,
+    /// `None` means the adapter reported none. It is never fabricated.
+    pub usage: Option<TokenUsage>,
+    /// `None` when the cost is unknown or nothing was billed; see
+    /// [`CostBasis`].
+    pub cost: Option<Cost>,
+    pub cost_basis: CostBasis,
+    /// The selection-time estimate in USD ([`CostEstimate::estimated`]).
+    /// `None` for an unpriced model.
+    pub cost_estimated: Option<f64>,
+    /// What this call charged against dollar caps, in micro-USD, rounded up.
+    /// Includes earlier attempts of the same call that were charged.
+    /// Computed once by the engine, which writes the same figure on the
+    /// call's ledger row.
+    pub charged_usd_micros: u64,
+}
+
+/// Round a micro-dollar figure up to an integer, ignoring float noise below
+/// a nano-dollar: `((micro * 1000.0).round() / 1000.0).ceil()`.
+///
+/// A plain `ceil` charges one phantom micro-dollar on a call priced at
+/// exactly 21 000, because its `f64` total comes back as
+/// `21000.000000000004`. Rounding to the nano-dollar first removes that
+/// noise and still charges any real fraction as a whole micro-dollar.
+///
+/// NaN, infinity and negative input return `u64::MAX`: a figure that cannot
+/// be trusted never reads as free. Sum charged micros with `saturating_add`.
+pub fn ceil_micros(micro_usd: f64) -> u64 {
+    micro_usd as u64
+}
+
+/// [`ceil_micros`] of a figure in dollars: `ceil_micros(usd * 1e6)`.
+pub fn usd_to_micros_ceil(usd: f64) -> u64 {
+    ceil_micros(usd * MICROS_PER_USD)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -398,6 +477,103 @@ mod tests {
             per_request: None,
             cached_input_per_1k: None,
         });
+    }
+
+    #[test]
+    fn cost_basis_serialises_snake_case() {
+        for (basis, wire) in [
+            (CostBasis::Priced, "priced"),
+            (CostBasis::Unpriced, "unpriced"),
+            (CostBasis::Unmetered, "unmetered"),
+            (CostBasis::Presumed, "presumed"),
+            (CostBasis::Unbilled, "unbilled"),
+        ] {
+            assert_eq!(serde_json::to_value(basis).unwrap(), wire);
+            let back: CostBasis = serde_json::from_value(wire.into()).unwrap();
+            assert_eq!(back, basis);
+        }
+    }
+
+    #[test]
+    fn an_attribution_round_trips_and_omits_absent_parts() {
+        let usage = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 500,
+            total_tokens: 1500,
+            cached_read_tokens: 800,
+            cache_write_tokens: 200,
+            reasoning_tokens: 150,
+        };
+        let full = Attribution {
+            call_id: uuid::Uuid::new_v4(),
+            router: "anthropic-direct".into(),
+            model: "sonnet".into(),
+            api_model_id: "claude-sonnet-4-5".into(),
+            cost: Some(Cost::from_usage_with_fee(&usage, 0.003, 0.015, 0.04)),
+            usage: Some(usage),
+            cost_basis: CostBasis::Priced,
+            cost_estimated: Some(0.05),
+            charged_usd_micros: 50_500,
+        };
+        let json = serde_json::to_value(&full).unwrap();
+        let back: Attribution = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.call_id, full.call_id);
+        assert_eq!(serde_json::to_value(&back).unwrap(), json);
+
+        let bare = Attribution {
+            usage: None,
+            cost: None,
+            cost_basis: CostBasis::Unbilled,
+            cost_estimated: None,
+            charged_usd_micros: 0,
+            ..full
+        };
+        let json = serde_json::to_value(&bare).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "call_id": bare.call_id,
+                "router": "anthropic-direct",
+                "model": "sonnet",
+                "api_model_id": "claude-sonnet-4-5",
+                "cost_basis": "unbilled",
+                "charged_usd_micros": 0,
+            }),
+            "an absent part is left out, not written as null"
+        );
+        let back: Attribution = serde_json::from_value(json).unwrap();
+        assert!(back.usage.is_none());
+        assert!(back.cost.is_none());
+        assert!(back.cost_estimated.is_none());
+        assert_eq!(back.cost_basis, CostBasis::Unbilled);
+    }
+
+    #[test]
+    fn micro_rounding_charges_any_real_fraction_and_ignores_float_noise() {
+        assert_eq!(ceil_micros(21000.000000000004), 21_000);
+        assert_eq!(ceil_micros(0.4), 1);
+        assert_eq!(ceil_micros(2.4), 3);
+        assert_eq!(ceil_micros(0.0), 0);
+        assert_eq!(ceil_micros(-0.0), 0);
+
+        assert_eq!(usd_to_micros_ceil(0.021), 21_000);
+        assert_eq!(usd_to_micros_ceil(0.000_000_4), 1);
+        assert_eq!(usd_to_micros_ceil(0.0), 0);
+    }
+
+    #[test]
+    fn an_untrustworthy_figure_saturates_instead_of_reading_as_free() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5, -1e-12] {
+            assert_eq!(ceil_micros(bad), u64::MAX, "ceil_micros({bad})");
+            assert_eq!(
+                usd_to_micros_ceil(bad),
+                u64::MAX,
+                "usd_to_micros_ceil({bad})"
+            );
+        }
+        // A finite figure past the integer range pins at the ceiling too.
+        assert_eq!(ceil_micros(1e300), u64::MAX);
+        assert_eq!(usd_to_micros_ceil(f64::MAX), u64::MAX);
     }
 
     #[test]

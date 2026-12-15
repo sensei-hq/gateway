@@ -430,4 +430,12 @@ mod cost_tests {
         assert_eq!(cost_micro_usd(&cost(f64::INFINITY, "USD")), None);
         assert_eq!(cost_micro_usd(&cost(-0.5, "USD")), None);
     }
+
+    /// gh#241: a rate the ledger cannot trust never rounds to a free call. A NaN or a
+    /// negative figure used to cast to 0, so an estimate built on one reserved nothing.
+    #[test]
+    fn ceil_micro_saturates_on_nan_and_negative() {
+        assert_eq!(ceil_micro(f64::NAN), u64::MAX);
+        assert_eq!(ceil_micro(-0.5), u64::MAX);
+    }
 }

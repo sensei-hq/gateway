@@ -689,10 +689,14 @@ async fn a_money_cap_raised_into_an_uncapped_run_mid_drive_is_never_reported_ove
 
 /// MEDIUM (AG-12 review): the post-call `Uncosted` refusal is the only thing between a
 /// money-capped run and spend its ledger cannot see. Reached in memory through the
-/// unchecked `update_config`: a NEGATIVE input price prices the chain (so the pre-call
+/// unchecked `update_config`: a NEGATIVE output price prices the chain (so the pre-call
 /// `Unpriced` check passes) but makes the gateway's `actual_cost` total negative, which
 /// `content::cost_micro_usd` refuses to trust. The node fails closed and nothing reaches
 /// the money ledger.
+///
+/// The output side is the one that still reaches the provider: the clamp reads an output
+/// price at or below zero as "output is free", so nothing is refused before dispatch. A
+/// negative INPUT price never gets this far (gh#241, the test below).
 #[tokio::test]
 async fn an_uncosted_response_fails_the_node_under_a_money_cap() {
     let (gateway, calls) = metered_gateway(Some(kernel::types::cost::TokenUsage {
@@ -704,7 +708,7 @@ async fn an_uncosted_response_fails_the_node_under_a_money_cap() {
         reasoning_tokens: 0,
     }))
     .await;
-    price_single_chain(&gateway, -10.0, OUT_PER_1K).await;
+    price_single_chain(&gateway, IN_PER_1K, -10.0).await;
     let journal = InMemoryJournal::new();
     let run = RunId(uuid::Uuid::new_v4());
     let out = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
@@ -731,6 +735,34 @@ async fn an_uncosted_response_fails_the_node_under_a_money_cap() {
         journaled_costs(&events, |_| true).is_empty(),
         "nothing uncosted is journaled as an effect"
     );
+    assert_eq!(crate::money_spend_of(&events), (0, Some(1_000_000)));
+}
+
+/// gh#241: an input price the ledger cannot trust is refused BEFORE the provider is
+/// called. A negative rate (reached in memory through the unchecked `update_config`) makes
+/// the call's reservation a negative micro-dollar figure. Rounded to 0 it reserved nothing
+/// and the call went out, to be refused as `Uncosted` only after the provider had served
+/// it. Rounded to `u64::MAX` the reservation exceeds any cap, so the run pauses on the
+/// floor with nothing dispatched and nothing spent.
+#[tokio::test]
+async fn an_untrustworthy_input_price_is_refused_before_dispatch_under_a_money_cap() {
+    let (gateway, calls) = metered_gateway(Some(priced_usage())).await;
+    price_single_chain(&gateway, -10.0, OUT_PER_1K).await;
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let out = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+        .run_with_budget(run, &chain_of(2), money(1_000_000))
+        .await
+        .expect("drives");
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "nothing may be dispatched at a price that is not a price"
+    );
+    let pause = out.paused.as_ref().expect("the reservation pauses the run");
+    assert_eq!(pause.node.0, "n1");
+    assert!(pause.reason.starts_with("budget: "), "{}", pause.reason);
+    assert!(out.failed.is_none(), "{out:?}");
+    let events = journal.load(run).await.unwrap();
     assert_eq!(crate::money_spend_of(&events), (0, Some(1_000_000)));
 }
 
