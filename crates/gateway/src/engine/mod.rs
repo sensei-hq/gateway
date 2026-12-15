@@ -42,6 +42,20 @@ use util::{
     window_start,
 };
 
+/// A shareable snapshot of all three health stores (breaker, cooldown,
+/// lockout), exported from one `Gateway` and applied to another (gh#197).
+///
+/// Applying REPLACES each store's contents with the snapshot's per-store
+/// contents. With no sharing wired (`export_health_snapshot` /
+/// `apply_health_snapshot` never called) behavior is exactly today's
+/// per-process state.
+#[derive(Debug, Clone)]
+pub struct GatewayHealthSnapshot {
+    pub breaker: crate::circuit_breaker::BreakerSnapshot,
+    pub cooldown: crate::gates::cooldown::CooldownSnapshot,
+    pub lockout: crate::gates::lockout::LockoutSnapshot,
+}
+
 /// Core gateway orchestrator.
 ///
 /// Resolves model candidates via [`ModelSelectionService`], walks fallback
@@ -76,6 +90,18 @@ pub struct Gateway {
     /// [`crate::gates::lockout::ModelLockoutSink`] in `recorders` (see
     /// [`Gateway::new`]) so a registered observer sees every lock the sink writes.
     lockout_observers: crate::gates::lockout::LockoutBroadcaster,
+    /// Best-effort breaker observers the sink fires into (gh#197, mirroring
+    /// the lockout observers above). Registered via
+    /// [`Gateway::with_breaker_observer`] and shared — one Arc-backed
+    /// registry — with the breaker sink in `recorders` so a registered
+    /// observer sees every breaker state change the sink writes.
+    breaker_observers: crate::circuit_breaker::BreakerBroadcaster,
+    /// Best-effort cooldown observers the sink fires into (gh#197, mirroring
+    /// the lockout observers). Registered via
+    /// [`Gateway::with_cooldown_observer`] and shared — one Arc-backed
+    /// registry — with the cooldown sink in `recorders` so a registered
+    /// observer sees every cooldown the sink writes.
+    cooldown_observers: crate::gates::cooldown::CooldownBroadcaster,
     /// Rolling per-endpoint performance window: read side wired into selection
     /// from Task 7, write side is the `PerformanceRecorder` in `recorders` —
     /// both share this one store, exactly as `cooldown` and `model_lockout` do.
@@ -125,6 +151,12 @@ impl Gateway {
         // the SAME registry — so a registered observer sees every lock the
         // sink writes (§5c: the gateway announces, the caller persists).
         let lockout_observers = crate::gates::lockout::LockoutBroadcaster::new();
+        // Empty breaker/cooldown registries (gh#197, mirroring the lockout
+        // registry above): no-ops until `with_*_observer` registers one, and
+        // shared with the matching sinks so a registered observer sees every
+        // state change the sink writes.
+        let breaker_observers = crate::circuit_breaker::BreakerBroadcaster::new();
+        let cooldown_observers = crate::gates::cooldown::CooldownBroadcaster::new();
         let resilience = crate::resilience::ResilienceConfig::default();
         // Built here so the sink's write handle (in `recorders`) and this
         // read-side field share the SAME Arc-backed store, mirroring
@@ -141,14 +173,16 @@ impl Gateway {
         // the sink locked). The default config reproduces today's constants
         // (30s cooldown, 60s/1h/6h lockout) — `with_resilience` rebuilds this
         // from a tuned config while preserving the same shared handles.
-        let recorders = build_recorders(
-            &circuit_breaker,
-            &cooldown,
-            &model_lockout,
-            &lockout_observers,
-            &performance,
-            &resilience,
-        );
+        let recorders = build_recorders(RecorderDeps {
+            breaker: &circuit_breaker,
+            cooldown: &cooldown,
+            model_lockout: &model_lockout,
+            lockout_observers: &lockout_observers,
+            breaker_observers: &breaker_observers,
+            cooldown_observers: &cooldown_observers,
+            performance: &performance,
+            resilience: &resilience,
+        });
         Self {
             config: Arc::new(RwLock::new(config)),
             adapters,
@@ -159,6 +193,8 @@ impl Gateway {
             cooldown,
             model_lockout,
             lockout_observers,
+            breaker_observers,
+            cooldown_observers,
             performance,
             rng: Arc::new(crate::random::SplitMix64::from_entropy()),
             resilience_min_samples: resilience.min_samples,
@@ -287,6 +323,31 @@ impl Gateway {
         self
     }
 
+    /// Register a best-effort breaker observer (gh#197, mirroring
+    /// [`Self::with_observer`]). Builder-style; the core never persists. The
+    /// observer is fired on every breaker state change the breaker sink
+    /// writes, since both share one Arc-backed registry (see
+    /// [`Gateway::new`]).
+    pub fn with_breaker_observer(
+        self,
+        observer: Arc<dyn crate::circuit_breaker::BreakerObserver>,
+    ) -> Self {
+        self.breaker_observers.register(observer);
+        self
+    }
+
+    /// Register a best-effort cooldown observer (gh#197, mirroring
+    /// [`Self::with_observer`]). Builder-style; the core never persists. The
+    /// observer is fired on every cooldown the cooldown sink writes, since
+    /// both share one Arc-backed registry (see [`Gateway::new`]).
+    pub fn with_cooldown_observer(
+        self,
+        observer: Arc<dyn crate::gates::cooldown::CooldownObserver>,
+    ) -> Self {
+        self.cooldown_observers.register(observer);
+        self
+    }
+
     /// Tune the health gates (cooldown/lockout durations, eviction cap,
     /// deterministic per-endpoint jitter, and the performance window).
     /// Builder-style; rebuilds the recorder pipeline from `resilience` while
@@ -308,14 +369,16 @@ impl Gateway {
             resilience.perf_samples,
             resilience.perf_window,
         );
-        self.recorders = build_recorders(
-            &self.circuit_breaker,
-            &self.cooldown,
-            &self.model_lockout,
-            &self.lockout_observers,
-            &self.performance,
-            &resilience,
-        );
+        self.recorders = build_recorders(RecorderDeps {
+            breaker: &self.circuit_breaker,
+            cooldown: &self.cooldown,
+            model_lockout: &self.model_lockout,
+            lockout_observers: &self.lockout_observers,
+            breaker_observers: &self.breaker_observers,
+            cooldown_observers: &self.cooldown_observers,
+            performance: &self.performance,
+            resilience: &resilience,
+        });
         // Read per request rather than baked into a sink, so unlike the store
         // above this is a plain replacement with no rebuild.
         self.resilience_min_samples = resilience.min_samples;
@@ -337,6 +400,97 @@ impl Gateway {
     /// Clear a lockout (caller-driven suspend release / manual override).
     pub fn clear_lockout(&self, endpoint: &str) {
         self.model_lockout.clear(endpoint);
+    }
+
+    /// Re-seed a persisted breaker state on this instance (caller → gateway,
+    /// gh#197, the breaker analogue of [`Self::apply_lockout`]).
+    /// Tenant scoping is the caller's — this touches only this instance's
+    /// in-memory store; the gateway itself persists nothing.
+    pub fn apply_breaker_state(&self, endpoint: &str, state: crate::circuit_breaker::BreakerState) {
+        self.circuit_breaker.set_breaker_state(endpoint, state);
+    }
+
+    /// Remove a single endpoint's breaker state, resetting it to the default
+    /// `Closed` (gh#197, the breaker analogue of [`Self::clear_lockout`]).
+    pub fn clear_breaker_state(&self, endpoint: &str) {
+        self.circuit_breaker.reset(endpoint);
+    }
+
+    /// Re-seed a persisted connection cooldown on this instance (caller →
+    /// gateway, gh#197, the cooldown analogue of [`Self::apply_lockout`]).
+    /// Tenant scoping is the caller's — this touches only this instance's
+    /// in-memory store; the gateway itself persists nothing.
+    pub fn apply_cooldown(&self, router: &str, until: Instant) {
+        self.cooldown.start(router, until);
+    }
+
+    /// Clear a cooldown (caller-driven release / manual override, the
+    /// cooldown analogue of [`Self::clear_lockout`]).
+    pub fn clear_cooldown(&self, router: &str) {
+        self.cooldown.clear(router);
+    }
+
+    /// Export a snapshot of the breaker state (gh#197). Apply it to a fresh
+    /// instance via [`Self::apply_breaker_snapshot`] to share health state
+    /// across `Gateway` instances.
+    pub fn export_breaker_snapshot(&self) -> crate::circuit_breaker::BreakerSnapshot {
+        self.circuit_breaker.export_snapshot()
+    }
+
+    /// Replace this instance's breaker state with `snapshot`'s contents
+    /// (gh#197). Pure write of the existing map; the circuit logic is
+    /// untouched.
+    pub fn apply_breaker_snapshot(&self, snapshot: crate::circuit_breaker::BreakerSnapshot) {
+        self.circuit_breaker.apply_snapshot(snapshot);
+    }
+
+    /// Export a snapshot of the cooldown state (gh#197). Apply it to a fresh
+    /// instance via [`Self::apply_cooldown_snapshot`] to share health state
+    /// across `Gateway` instances.
+    pub fn export_cooldown_snapshot(&self) -> crate::gates::cooldown::CooldownSnapshot {
+        self.cooldown.export_snapshot()
+    }
+
+    /// Replace this instance's cooldown state with `snapshot`'s contents
+    /// (gh#197). Pure write of the existing map; cooldown behavior is
+    /// untouched.
+    pub fn apply_cooldown_snapshot(&self, snapshot: crate::gates::cooldown::CooldownSnapshot) {
+        self.cooldown.apply_snapshot(snapshot);
+    }
+
+    /// Export a snapshot of the lockout state (gh#197). Apply it to a fresh
+    /// instance via [`Self::apply_lockout_snapshot`] to share health state
+    /// across `Gateway` instances.
+    pub fn export_lockout_snapshot(&self) -> crate::gates::lockout::LockoutSnapshot {
+        self.model_lockout.export_snapshot()
+    }
+
+    /// Replace this instance's lockout state with `snapshot`'s contents
+    /// (gh#197). Pure write of the existing map; lockout thresholds, policy,
+    /// and escalation logic are untouched.
+    pub fn apply_lockout_snapshot(&self, snapshot: crate::gates::lockout::LockoutSnapshot) {
+        self.model_lockout.apply_snapshot(snapshot);
+    }
+
+    /// Export a snapshot of all three health stores (breaker, cooldown,
+    /// lockout) in one call (gh#197). Apply it to a fresh instance via
+    /// [`Self::apply_health_snapshot`] to share health state across `Gateway`
+    /// instances in a single round trip.
+    pub fn export_health_snapshot(&self) -> GatewayHealthSnapshot {
+        GatewayHealthSnapshot {
+            breaker: self.export_breaker_snapshot(),
+            cooldown: self.export_cooldown_snapshot(),
+            lockout: self.export_lockout_snapshot(),
+        }
+    }
+
+    /// Replace this instance's breaker, cooldown, and lockout state with
+    /// `snapshot`'s contents (gh#197). Pure writes of the existing maps; no
+    /// gate logic is changed.
+    pub fn apply_health_snapshot(&self, snapshot: GatewayHealthSnapshot) {
+        self.apply_breaker_snapshot(snapshot.breaker);
+        self.apply_cooldown_snapshot(snapshot.cooldown);
+        self.apply_lockout_snapshot(snapshot.lockout);
     }
 
     /// The smallest `context_window` among a chain's models (read-only; folds the
@@ -971,28 +1125,49 @@ impl Gateway {
 ///
 /// [`ResilienceConfig`]: crate::resilience::ResilienceConfig
 /// [`ResilienceConfig::default`]: crate::resilience::ResilienceConfig::default
-fn build_recorders(
-    breaker: &CircuitBreakerManager,
-    cooldown: &crate::gates::cooldown::ConnectionCooldownStore,
-    model_lockout: &crate::gates::lockout::ModelLockoutStore,
-    observers: &crate::gates::lockout::LockoutBroadcaster,
-    performance: &crate::gates::performance::PerformanceStore,
-    resilience: &crate::resilience::ResilienceConfig,
-) -> Vec<Arc<dyn crate::gates::HealthRecorder>> {
+///
+/// The shared Arc-backed handles the sinks are handed (cloned, never rebuilt)
+/// so a rebuilt recorder pipeline writes to the SAME stores the read-side
+/// gates read. Bundled into one struct so the call stays within the lint's
+/// argument limit after the gh#197 observer handles joined the list.
+struct RecorderDeps<'a> {
+    breaker: &'a CircuitBreakerManager,
+    cooldown: &'a crate::gates::cooldown::ConnectionCooldownStore,
+    model_lockout: &'a crate::gates::lockout::ModelLockoutStore,
+    lockout_observers: &'a crate::gates::lockout::LockoutBroadcaster,
+    breaker_observers: &'a crate::circuit_breaker::BreakerBroadcaster,
+    cooldown_observers: &'a crate::gates::cooldown::CooldownBroadcaster,
+    performance: &'a crate::gates::performance::PerformanceStore,
+    resilience: &'a crate::resilience::ResilienceConfig,
+}
+
+fn build_recorders(deps: RecorderDeps<'_>) -> Vec<Arc<dyn crate::gates::HealthRecorder>> {
+    let RecorderDeps {
+        breaker,
+        cooldown,
+        model_lockout,
+        lockout_observers,
+        breaker_observers,
+        cooldown_observers,
+        performance,
+        resilience,
+    } = deps;
     vec![
         Arc::new(crate::gates::circuit_breaker_gate::CircuitBreakerSink::new(
             breaker.clone(),
+            breaker_observers.clone(),
         )),
         Arc::new(crate::gates::cooldown::ConnectionCooldownSink::new(
             cooldown.clone(),
             resilience.cooldown_base,
             resilience.eviction_cap,
             resilience.jitter_fraction,
+            cooldown_observers.clone(),
         )),
         Arc::new(crate::gates::lockout::ModelLockoutSink::new(
             model_lockout.clone(),
             resilience.lockout.clone(),
-            observers.clone(),
+            lockout_observers.clone(),
             resilience.eviction_cap,
             resilience.jitter_fraction,
         )),

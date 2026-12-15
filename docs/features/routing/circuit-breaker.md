@@ -25,8 +25,8 @@ configurable number of consecutive failures it "opens" that endpoint, and model
 selection skips it entirely — routing traffic to healthy fallback candidates
 instead — until a timeout elapses and a limited probe is allowed through.
 
-State is held per endpoint in an in-memory `HashMap` and is **ephemeral**: it is
-not persisted and does not survive a process restart (see the doc comment on
+State is held per endpoint in an in-memory `HashMap` and is **ephemeral per process**: it is
+not persisted by the gateway itself and does not survive a process restart, but it can be shared between `Gateway` instances (gh#197) via `export_breaker_snapshot` / `apply_breaker_snapshot` (or all three health stores via `export_health_snapshot` / `apply_health_snapshot`), single-entry `apply_breaker_state` / `clear_breaker_state`, and best-effort `on_breaker_change` announcements via `with_breaker_observer` so the caller can persist and replay (see the doc comment on
 `CircuitBreakerManager`). The manager is `Clone` and internally
 `Arc<Mutex<…>>`, so a single instance is shared by the `Gateway` and borrowed by
 the `ModelSelectionService`.

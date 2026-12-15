@@ -54,7 +54,11 @@ impl Default for CircuitBreakerConfig {
 }
 
 /// The three states of a circuit breaker.
-#[derive(Debug)]
+///
+/// `Clone`/`Copy` so the state can be exported in a [`BreakerSnapshot`] for
+/// sharing between `Gateway` instances (gh#197) without changing the circuit
+/// logic itself.
+#[derive(Debug, Clone, Copy)]
 pub enum BreakerState {
     Closed {
         failure_count: usize,
@@ -77,6 +81,67 @@ impl BreakerState {
             BreakerState::Closed { .. } => "closed",
             BreakerState::Open { .. } => "open",
             BreakerState::HalfOpen { .. } => "half_open",
+        }
+    }
+}
+
+/// A shareable snapshot of every endpoint's breaker state, exported from one
+/// instance and applied to another (gh#197).
+///
+/// The snapshot is a pure copy of the live map: applying it REPLACES the
+/// recipient's states with the snapshot's contents, so a fresh `Gateway`
+/// exporting empty and applying a donor's snapshot ends up with exactly the
+/// donor's breaker state. The circuit logic itself is unchanged — this only
+/// reads and writes the existing state.
+#[derive(Debug, Clone, Default)]
+pub struct BreakerSnapshot {
+    /// Per-endpoint (`"router:model"`) breaker state.
+    pub states: HashMap<String, BreakerState>,
+}
+
+/// Best-effort, isolated observer of breaker state changes, mirroring the
+/// lockout [`crate::gates::lockout::SelectionObserver`] shape (gh#197): the
+/// gateway **announces** a state change, the caller **persists** it (the
+/// tenant-agnostic core never persists). Registered via
+/// [`crate::engine::Gateway::with_breaker_observer`] and fired by
+/// [`crate::gates::circuit_breaker_gate::CircuitBreakerSink`] on every
+/// outcome that mutates the breaker.
+pub trait BreakerObserver: Send + Sync {
+    /// Fired after the sink's write, with the endpoint's NEW state, so an
+    /// observer re-seeds peers via
+    /// [`crate::engine::Gateway::apply_breaker_state`].
+    fn on_breaker_change(&self, endpoint: &str, state: BreakerState);
+}
+
+/// Arc-backed, Clone registry shared between `Gateway` (registers via
+/// `with_breaker_observer`) and the breaker sink (fires). Empty until an
+/// observer is registered. Same shared-handle pattern as
+/// [`crate::gates::lockout::LockoutBroadcaster`].
+#[derive(Clone, Default)]
+pub struct BreakerBroadcaster {
+    observers: Arc<Mutex<Vec<Arc<dyn BreakerObserver>>>>,
+}
+
+impl BreakerBroadcaster {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn register(&self, obs: Arc<dyn BreakerObserver>) {
+        self.observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(obs);
+    }
+    /// Fire best-effort. Clone the handles out before calling so an observer
+    /// can't deadlock by re-entering the registry.
+    pub fn fire(&self, endpoint: &str, state: BreakerState) {
+        let observers = self
+            .observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for o in observers {
+            o.on_breaker_change(endpoint, state);
         }
     }
 }
@@ -249,6 +314,37 @@ impl CircuitBreakerManager {
     pub fn reset_all(&self) {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.clear();
+    }
+
+    /// Export a snapshot of every tracked endpoint's breaker state (gh#197).
+    ///
+    /// Pure read of the existing map — no circuit logic is consulted or
+    /// mutated. The result can be applied to another manager via
+    /// [`Self::apply_snapshot`] so two `Gateway` instances share health state.
+    pub fn export_snapshot(&self) -> BreakerSnapshot {
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        BreakerSnapshot {
+            states: states.clone(),
+        }
+    }
+
+    /// Replace every tracked endpoint's breaker state with `snapshot`'s
+    /// contents (gh#197).
+    ///
+    /// Pure write of the existing map — the circuit logic ([`Self::can_execute`],
+    /// [`Self::record_success`], [`Self::record_failure`]) is untouched. An
+    /// empty snapshot clears the map, matching [`Self::reset_all`].
+    pub fn apply_snapshot(&self, snapshot: BreakerSnapshot) {
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        *states = snapshot.states;
+    }
+
+    /// Set a single endpoint's breaker state (gh#197, the breaker analogue of
+    /// `Gateway::apply_lockout`). Used by an observer to re-seed a persisted
+    /// state on a fresh instance without going through a full snapshot.
+    pub fn set_breaker_state(&self, endpoint: &str, state: BreakerState) {
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        states.insert(endpoint.to_string(), state);
     }
 }
 

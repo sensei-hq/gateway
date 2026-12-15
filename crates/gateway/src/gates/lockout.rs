@@ -102,6 +102,31 @@ pub trait ModelLockoutRead: Send + Sync {
     fn locked(&self, endpoint: &str) -> Option<LockView>;
 }
 
+/// One endpoint's lockout, in snapshot form: the reason, the deadline
+/// (`None` is terminal), and the escalation generation the sink reads to grow
+/// the backoff window. Mirrors the live lock entry so a snapshot round-trips
+/// the full state.
+#[derive(Debug, Clone, Copy)]
+pub struct LockoutEntrySnapshot {
+    pub reason: LockReason,
+    pub until: Option<Instant>,
+    pub escalation: u32,
+}
+
+/// A shareable snapshot of every endpoint's lockout state, exported from one
+/// instance and applied to another (gh#197).
+///
+/// The snapshot is a pure copy of the live map: applying it REPLACES the
+/// recipient's locks with the snapshot's contents, so a fresh `Gateway`
+/// applying a donor's snapshot ends up with exactly the donor's lockout state.
+/// Thresholds, policy, and escalation logic are unchanged — this only reads
+/// and writes the existing state.
+#[derive(Debug, Clone, Default)]
+pub struct LockoutSnapshot {
+    /// Endpoint (`"router:model"`) → lock.
+    pub locks: HashMap<String, LockoutEntrySnapshot>,
+}
+
 /// In-memory per-endpoint (`"router:model"`) lockout state, Arc-backed + Clone so
 /// the gate's read reference, the sink's owned copy, and `Gateway`'s apply/clear
 /// share one map. Same pattern as `ConnectionCooldownStore`.
@@ -173,6 +198,52 @@ impl ModelLockoutStore {
             Some(u) => u > now, // active timed → keep; expired timed → drop
             None => true,       // terminal → always keep
         });
+    }
+    /// Export a snapshot of every tracked endpoint's lockout (gh#197).
+    ///
+    /// Pure read of the existing map — no lockout logic is consulted or
+    /// mutated. The result can be applied to another store via
+    /// [`Self::apply_snapshot`] so two `Gateway` instances share health state.
+    pub fn export_snapshot(&self) -> LockoutSnapshot {
+        let locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot_locks = locks
+            .iter()
+            .map(|(endpoint, entry)| {
+                (
+                    endpoint.clone(),
+                    LockoutEntrySnapshot {
+                        reason: entry.reason,
+                        until: entry.until,
+                        escalation: entry.escalation,
+                    },
+                )
+            })
+            .collect();
+        LockoutSnapshot {
+            locks: snapshot_locks,
+        }
+    }
+    /// Replace every tracked endpoint's lockout with `snapshot`'s contents
+    /// (gh#197).
+    ///
+    /// Pure write of the existing map — thresholds, policy, and escalation
+    /// logic are untouched. An empty snapshot clears the map.
+    pub fn apply_snapshot(&self, snapshot: LockoutSnapshot) {
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        *locks = snapshot
+            .locks
+            .into_iter()
+            .map(|(endpoint, entry)| {
+                (
+                    endpoint,
+                    LockEntry {
+                        reason: entry.reason,
+                        until: entry.until,
+                        escalation: entry.escalation,
+                    },
+                )
+            })
+            .collect();
     }
 }
 

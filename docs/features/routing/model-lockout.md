@@ -140,7 +140,7 @@ Feature: Model lockout
 
 ## Notes
 
-- In-memory / per-process today (like the circuit breaker). A future seam can persist lockout state for multi-instance sharing.
+- In-memory per process (like the circuit breaker), and shareable between `Gateway` instances (gh#197): `export_lockout_snapshot` / `apply_lockout_snapshot` (or all three via `export_health_snapshot` / `apply_health_snapshot`), single-entry `apply_lockout` / `clear_lockout`, and best-effort `on_lockout` announcements via `with_observer` so the caller can persist and replay.
 - Complemented by proactive [expiration tracking](../governance/expiration-tracking.md), which skips a credential *before* it fails.
 - **Provider-side, not subscription quota.** Lockout reacts to *upstream* limit signals (a model's 429/403/credits). The caller's own subscription `GatewayError::QuotaExceeded` (subject/tier — [governance/subscription-quota](../governance/subscription-quota.md)) is a separate **hard stop**, not a lockout, and must not fall over. Keep the two as distinct reason/error types.
 
