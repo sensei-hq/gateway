@@ -10,10 +10,12 @@
 //! [`io`](kernel::types::io) request/response structs and encapsulate the
 //! HTTP.
 //!
-//! Adapters keep their own `struct`, `Model::id`, base-url / default-model
-//! consts, and any non-OpenAI-compat capabilities (image / audio); their
+//! Adapters keep their own `struct`, `Model::id`, base-url consts, and any
+//! non-OpenAI-compat capabilities (image / audio); their
 //! `ChatModel`/`EmbedModel` methods become thin delegations to the entry
-//! points here. See `docs/design/hf-inference-adapter.md` §3.
+//! points here. There is no default model: the request must pin one
+//! (the gateway injects it from config/chain), else the entry points
+//! return `missing_model_error`. See `docs/design/hf-inference-adapter.md` §3.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
@@ -53,14 +55,15 @@ const ADAPTER: &str = "openai_compat";
 
 /// Non-streaming chat completion against `{base_url}/v1/chat/completions`.
 ///
-/// Model = `req.model` else `default_model`. Auth = bearer from
-/// [`resolve_api_key`] (omitted when absent, e.g. local Ollama) plus any
-/// `cfg.headers`. Forwards tools + multimodal attachments and parses
-/// content + tool_calls + usage back out.
+/// Model = `req.model` (required: no baked-in fallback, gh#207).
+/// `adapter` names the caller in the missing-model error. Auth = bearer
+/// from [`resolve_api_key`] (omitted when absent, e.g. local Ollama)
+/// plus any `cfg.headers`. Forwards tools + multimodal attachments and
+/// parses content + tool_calls + usage back out.
 pub(crate) async fn chat(
     client: &Client,
     base_url: &str,
-    default_model: &str,
+    adapter: &str,
     cfg: &RouterConfig,
     req: &ChatRequest,
 ) -> Result<ChatResponse, GatewayError> {
@@ -68,7 +71,7 @@ pub(crate) async fn chat(
     let model = req
         .model
         .clone()
-        .unwrap_or_else(|| default_model.to_string());
+        .ok_or_else(|| crate::base::missing_model_error(adapter, "chat"))?;
 
     let body = build_chat_completion_request(req, model.clone(), false);
 
@@ -124,7 +127,7 @@ pub(crate) async fn chat(
 /// unary [`chat`]/[`embed`] entry points stays for those paths.
 pub(crate) async fn chat_stream(
     base_url: &str,
-    default_model: &str,
+    adapter: &str,
     cfg: &RouterConfig,
     req: &ChatRequest,
 ) -> Result<ChunkStream, GatewayError> {
@@ -132,7 +135,7 @@ pub(crate) async fn chat_stream(
     let model = req
         .model
         .clone()
-        .unwrap_or_else(|| default_model.to_string());
+        .ok_or_else(|| crate::base::missing_model_error(adapter, "chat"))?;
 
     // NOTE (gh#203): streamed chunks carry no capability-loss channel,
     // so a requested budget-thinking mode is unhonoured here without a
@@ -200,12 +203,13 @@ pub(crate) async fn chat_stream(
 
 /// Batch embeddings against `{base_url}/v1/embeddings`.
 ///
-/// Model = `req.model` else `default_model`. Auth = bearer from
-/// [`resolve_api_key`] (omitted when absent) plus any `cfg.headers`.
+/// Model = `req.model` (required: no baked-in fallback, gh#207).
+/// `adapter` names the caller in the missing-model error. Auth = bearer
+/// from [`resolve_api_key`] (omitted when absent) plus any `cfg.headers`.
 pub(crate) async fn embed(
     client: &Client,
     base_url: &str,
-    default_model: &str,
+    adapter: &str,
     cfg: &RouterConfig,
     req: &kernel::types::io::EmbedRequest,
 ) -> Result<kernel::types::io::EmbedResponse, GatewayError> {
@@ -213,7 +217,7 @@ pub(crate) async fn embed(
     let model = req
         .model
         .clone()
-        .unwrap_or_else(|| default_model.to_string());
+        .ok_or_else(|| crate::base::missing_model_error(adapter, "embed"))?;
 
     let body = EmbedRequest {
         model,
@@ -244,19 +248,20 @@ pub(crate) async fn embed(
 
 /// Generate the standard OpenAI-compatible [`ChatModel`](kernel::adapters::capability::ChatModel)
 /// impl for an adapter whose `chat`/`chat_stream` just require an API key then delegate to
-/// `chat`/`chat_stream` with a default model — the "thin delegation" contract described in
+/// `chat`/`chat_stream` — the "thin delegation" contract described in
 /// this module's header. The adapter must have a `client: reqwest::Client` field.
+/// The request must pin a model (gh#207: no baked-in fallback); `$name`
+/// names the adapter in the missing-model and missing-key errors.
 ///
 /// - `$adapter` — the adapter type.
-/// - `model = $model` — default model id used when the request doesn't pin one.
 /// - `name = $name` — adapter name for the `Authentication` error when the key is missing.
 ///
 /// ```ignore
-/// crate::impl_openai_compat_chat!(OpenAIAdapter, model = DEFAULT_MODEL, name = "openai");
+/// crate::impl_openai_compat_chat!(OpenAIAdapter, name = "openai");
 /// ```
 #[macro_export]
 macro_rules! impl_openai_compat_chat {
-    ($adapter:ty, model = $model:expr, name = $name:literal) => {
+    ($adapter:ty, name = $name:literal) => {
         #[async_trait::async_trait]
         impl kernel::adapters::capability::ChatModel for $adapter {
             async fn chat(
@@ -270,7 +275,7 @@ macro_rules! impl_openai_compat_chat {
                 // Require a key up front (the shared core treats it as optional, since local
                 // providers need none); a missing one short-circuits to Authentication.
                 $crate::base::require_api_key(config, $name)?;
-                $crate::openai_compat::chat(&self.client, &config.url, $model, config, req).await
+                $crate::openai_compat::chat(&self.client, &config.url, $name, config, req).await
             }
 
             async fn chat_stream(
@@ -291,7 +296,7 @@ macro_rules! impl_openai_compat_chat {
                 kernel::types::error::GatewayError,
             > {
                 $crate::base::require_api_key(config, $name)?;
-                $crate::openai_compat::chat_stream(&config.url, $model, config, req).await
+                $crate::openai_compat::chat_stream(&config.url, $name, config, req).await
             }
         }
     };

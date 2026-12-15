@@ -66,7 +66,6 @@ struct LumaAssets {
 // ---------------------------------------------------------------------------
 
 const BASE_URL: &str = "https://api.lumalabs.ai/dream-machine/v1";
-const DEFAULT_MODEL: &str = "ray-2";
 
 fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
     crate::base::require_api_key(config, "luma")
@@ -121,7 +120,7 @@ impl kernel::adapters::capability::VideoModel for LumaAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error("luma", "video"))?;
         let url_base = base_url(config);
 
         // 1. Submit generation

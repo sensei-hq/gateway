@@ -1,7 +1,7 @@
 //! Integration tests for the Runway ML video-generation adapter using wiremock.
 //!
 //! Runway is an async job adapter: `generate_video()` first POSTs a submit
-//! request to `{base}/tasks` (default model `gen-4`) authenticated with a bearer
+//! request to `{base}/tasks` (explicit model `gen-4`, gh#207) authenticated with a bearer
 //! token, then polls `GET {base}/tasks/{id}` until the returned `status` is
 //! `"SUCCEEDED"`. Because `JobConfig::default()` uses a 3-second poll interval
 //! and `poll_until_complete` only sleeps when a poll returns "still processing"
@@ -36,7 +36,7 @@ const TASK_ID: &str = "task-abc-123";
 
 fn video_request() -> VideoRequest {
     VideoRequest {
-        model: None,
+        model: Some("gen-4".into()),
         prompt: "A timelapse of a blooming flower".to_string(),
         duration_secs: Some(5),
         resolution: Some("1080p".to_string()),

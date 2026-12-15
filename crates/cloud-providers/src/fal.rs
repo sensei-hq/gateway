@@ -64,7 +64,6 @@ struct FalImage {
 // ---------------------------------------------------------------------------
 
 const BASE_URL: &str = "https://queue.fal.run";
-const DEFAULT_MODEL: &str = "fal-ai/veo3";
 
 fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
     crate::base::require_api_key(config, "fal")
@@ -121,7 +120,7 @@ impl kernel::adapters::capability::ImageModel for FalAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| "fal-ai/flux-pro/v1.1".to_string());
+            .ok_or_else(|| crate::base::missing_model_error("fal", "image"))?;
         let url_base = base_url(config);
         let auth_header = format!("Key {api_key}");
 
@@ -249,7 +248,7 @@ impl kernel::adapters::capability::VideoModel for FalAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error("fal", "video"))?;
         let url_base = base_url(config);
         let auth_header = format!("Key {api_key}");
         let duration_secs = req.duration_secs;

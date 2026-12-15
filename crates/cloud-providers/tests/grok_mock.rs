@@ -37,7 +37,7 @@ const DEFAULT_CHAT_MODEL: &str = "grok-4-fast";
 
 fn chat_request() -> ChatRequest {
     ChatRequest {
-        model: None,
+        model: Some("grok-4-fast".into()),
         messages: vec![Message::text(MessageRole::User, "Hello, world!")],
         system: Some("You are a helpful assistant.".to_string()),
         max_tokens: Some(128),
@@ -55,7 +55,7 @@ fn chat_request() -> ChatRequest {
 
 fn stt_request(format: &str) -> SttRequest {
     SttRequest {
-        model: None,
+        model: Some("grok-2-audio".into()),
         audio: vec![0xFF, 0xFB, 0x90, 0x00],
         language: Some("en".to_string()),
         format: format.to_string(),
@@ -64,7 +64,7 @@ fn stt_request(format: &str) -> SttRequest {
 
 fn tts_request() -> TtsRequest {
     TtsRequest {
-        model: None,
+        model: Some("grok-2-audio".into()),
         text: "Hello world".to_string(),
         voice: Some("Ara".to_string()),
         speed: None,

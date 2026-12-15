@@ -55,7 +55,6 @@ impl JobStatus for RunwayTaskStatus {
 // ---------------------------------------------------------------------------
 
 const BASE_URL: &str = "https://api.runwayml.com/v1";
-const DEFAULT_MODEL: &str = "gen-4";
 
 fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
     crate::base::require_api_key(config, "runway")
@@ -111,7 +110,7 @@ impl kernel::adapters::capability::VideoModel for RunwayAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error("runway", "video"))?;
         let url_base = base_url(cfg);
 
         // 1. Submit task

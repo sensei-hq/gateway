@@ -20,8 +20,6 @@ use kernel::types::request::StreamChunk;
 // `ChatModel` / `EmbedModel` methods delegate straight to that core.
 // ---------------------------------------------------------------------------
 
-const DEFAULT_MODEL: &str = "gemma3:27b";
-
 // ---------------------------------------------------------------------------
 // OllamaAdapter
 // ---------------------------------------------------------------------------
@@ -82,7 +80,7 @@ impl kernel::adapters::capability::ChatModel for OllamaAdapter {
         // Ollama is keyless/local: delegate directly. The shared core's auth
         // is optional and sends no bearer when `resolve_api_key` yields none,
         // matching the previous behaviour.
-        openai_compat::chat(&self.client, &config.url, DEFAULT_MODEL, config, req).await
+        openai_compat::chat(&self.client, &config.url, "ollama", config, req).await
     }
 
     async fn chat_stream(
@@ -91,7 +89,7 @@ impl kernel::adapters::capability::ChatModel for OllamaAdapter {
         req: &ChatRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, GatewayError>> + Send>>, GatewayError>
     {
-        openai_compat::chat_stream(&config.url, DEFAULT_MODEL, config, req).await
+        openai_compat::chat_stream(&config.url, "ollama", config, req).await
     }
 }
 
@@ -102,13 +100,9 @@ impl kernel::adapters::capability::EmbedModel for OllamaAdapter {
         config: &RouterConfig,
         req: &kernel::types::io::EmbedRequest,
     ) -> Result<kernel::types::io::EmbedResponse, GatewayError> {
-        openai_compat::embed(&self.client, &config.url, DEFAULT_MODEL, config, req).await
+        openai_compat::embed(&self.client, &config.url, "ollama", config, req).await
     }
 }
-
-/// Default decision model when the request pins none (the engine always pins
-/// the candidate's `api_model_id`, so this only serves direct adapter callers).
-const DEFAULT_DECISION_MODEL: &str = "nimble";
 
 /// Oldest Ollama with `/v1/systemone`.
 const MIN_DECISION_VERSION: (u64, u64) = (0, 35);
@@ -122,7 +116,10 @@ impl kernel::adapters::capability::DecisionModel for OllamaAdapter {
         config: &RouterConfig,
         req: &kernel::types::io::DecisionRequest,
     ) -> Result<kernel::types::io::DecisionResponse, GatewayError> {
-        let model = req.model.as_deref().unwrap_or(DEFAULT_DECISION_MODEL);
+        let model = req
+            .model
+            .as_deref()
+            .ok_or_else(|| crate::base::missing_model_error("ollama", "decision"))?;
         let host = crate::systemone::Host {
             adapter: "ollama",
             dialect: crate::systemone::Dialect::SystemOne,

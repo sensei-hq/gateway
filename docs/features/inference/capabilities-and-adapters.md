@@ -407,8 +407,8 @@ Read the numbers for what they are:
 
 Routers:
 
-- **`ollama`** — local, keyless; default decision model `nimble` (used only by direct
-  adapter callers — through the engine the candidate's `api_model_id` is sent). Local
+- **`ollama`** — local, keyless; no default model: a call with no model is `InvalidRequest`
+  (through the engine the candidate's `api_model_id` is always sent). Local
   models only: Ollama rejects cloud models on this endpoint with a 400 (a
   `ProviderError`, so it falls back when the chain lists that trigger). Its two
   404s are reworded: a JSON not-found means the model is not pulled

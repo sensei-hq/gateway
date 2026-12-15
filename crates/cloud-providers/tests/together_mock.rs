@@ -64,7 +64,7 @@ fn chat_request() -> ChatRequest {
 
 fn image_request() -> ImageRequest {
     ImageRequest {
-        model: None,
+        model: Some("black-forest-labs/FLUX.1-schnell-Free".into()),
         prompt: "a red fox in a snowy forest".to_string(),
         size: Some("512x512".to_string()),
         quality: None,
@@ -121,10 +121,10 @@ async fn together_chat_happy_path() {
     assert_eq!(usage.total_tokens, 18);
 }
 
-// A chat request with no explicit model falls back to the default chat
-// model, and `usage` is optional (absent in this response body).
+// A chat response with no `usage` block parses as `None` (the model is
+// pinned explicitly — adapters carry no fallback, gh#207).
 #[tokio::test]
-async fn together_chat_default_model_and_no_usage() {
+async fn together_chat_pinned_model_and_no_usage() {
     let server = MockServer::start().await;
 
     let canned = serde_json::json!({
@@ -143,8 +143,7 @@ async fn together_chat_default_model_and_no_usage() {
     let adapter = TogetherAdapter::new().unwrap();
     let config = router_config(&server.uri());
 
-    let mut request = chat_request();
-    request.model = None; // exercise the DEFAULT_CHAT_MODEL branch
+    let request = chat_request();
 
     let response = adapter.chat(&config, &request).await.unwrap();
 

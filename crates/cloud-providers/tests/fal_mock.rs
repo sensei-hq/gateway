@@ -56,7 +56,7 @@ fn image_request(model: Option<&str>) -> ImageRequest {
 }
 
 // ---------------------------------------------------------------------------
-// Video happy path — default model (fal-ai/veo3)
+// Video happy path — explicit model (fal-ai/veo3, gh#207)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -96,7 +96,7 @@ async fn fal_video_generate_happy_path() {
 
     let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
     let config = router_config(&server.uri());
-    let request = video_request(None);
+    let request = video_request(Some("fal-ai/veo3"));
 
     let response = adapter.generate_video(&config, &request).await.unwrap();
     let videos = response.videos;
@@ -109,7 +109,7 @@ async fn fal_video_generate_happy_path() {
 }
 
 // ---------------------------------------------------------------------------
-// Image happy path — default model (fal-ai/flux-pro/v1.1)
+// Image happy path — explicit model (fal-ai/flux-pro/v1.1, gh#207)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -144,7 +144,7 @@ async fn fal_image_generate_happy_path() {
 
     let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
     let config = router_config(&server.uri());
-    let request = image_request(None);
+    let request = image_request(Some("fal-ai/flux-pro/v1.1"));
 
     let response = adapter.generate_image(&config, &request).await.unwrap();
     let images = response.images;
@@ -209,7 +209,7 @@ async fn fal_missing_api_key_authentication_error() {
 
     let config = router_config_missing_key(&server.uri());
     let adapter = FalAdapter::from_config(&config).unwrap();
-    let request = video_request(None);
+    let request = video_request(Some("fal-ai/veo3"));
 
     let err = adapter.generate_video(&config, &request).await.unwrap_err();
     assert!(
@@ -226,7 +226,7 @@ async fn fal_missing_api_key_authentication_error() {
 
 http_error_tests! {
     call: |config| async move {
-        FalAdapter::from_config(&config).unwrap().generate_video(&config, &video_request(None)).await
+        FalAdapter::from_config(&config).unwrap().generate_video(&config, &video_request(Some("fal-ai/veo3"))).await
     },
     method: "POST",
     path: "/fal-ai/veo3",
@@ -245,7 +245,7 @@ async fn fal_image_submit_500_maps_to_provider_error() {
 
     let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
     let config = router_config(&server.uri());
-    let request = image_request(None);
+    let request = image_request(Some("fal-ai/flux-pro/v1.1"));
 
     let err = adapter.generate_image(&config, &request).await.unwrap_err();
     assert_provider_error_status(&err, Some(500));
@@ -270,7 +270,7 @@ async fn fal_submit_bad_queue_body_maps_to_provider_error() {
 
     let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
     let config = router_config(&server.uri());
-    let request = video_request(None);
+    let request = video_request(Some("fal-ai/veo3"));
 
     let err = adapter.generate_video(&config, &request).await.unwrap_err();
     match err {
@@ -312,7 +312,7 @@ async fn fal_poll_failed_status_maps_to_provider_error() {
 
     let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
     let config = router_config(&server.uri());
-    let request = video_request(None);
+    let request = video_request(Some("fal-ai/veo3"));
 
     let err = adapter.generate_video(&config, &request).await.unwrap_err();
     match err {
@@ -350,7 +350,7 @@ async fn fal_poll_http_error_maps_to_provider_error() {
 
     let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
     let config = router_config(&server.uri());
-    let request = video_request(None);
+    let request = video_request(Some("fal-ai/veo3"));
 
     let err = adapter.generate_video(&config, &request).await.unwrap_err();
     assert_provider_error_status(&err, None);
@@ -391,7 +391,7 @@ async fn fal_result_http_error_maps_to_provider_error() {
 
     let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
     let config = router_config(&server.uri());
-    let request = video_request(None);
+    let request = video_request(Some("fal-ai/veo3"));
 
     let err = adapter.generate_video(&config, &request).await.unwrap_err();
     assert_provider_error_status(&err, Some(500));
@@ -431,7 +431,7 @@ async fn fal_video_result_missing_video_yields_none_url() {
 
     let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
     let config = router_config(&server.uri());
-    let request = video_request(None);
+    let request = video_request(Some("fal-ai/veo3"));
 
     let response = adapter.generate_video(&config, &request).await.unwrap();
     let videos = response.videos;

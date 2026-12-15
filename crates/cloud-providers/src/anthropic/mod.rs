@@ -26,7 +26,6 @@ use convert::{
 // Helpers
 // ---------------------------------------------------------------------------
 
-const DEFAULT_MODEL: &str = "claude-haiku-4-5-20250414";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 1024;
 
@@ -150,7 +149,7 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error("anthropic", "chat"))?;
         // Anthropic has no native JSON-schema response mode (gh#97) — reject
         // explicitly so the caller falls back instead of getting a silently
         // unstructured reply.
@@ -236,7 +235,7 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error("anthropic", "chat"))?;
         if req.response_format.is_some() {
             return Err(GatewayError::Unsupported {
                 adapter: "anthropic".into(),

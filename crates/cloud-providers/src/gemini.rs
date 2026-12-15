@@ -41,8 +41,6 @@ use kernel::types::request::{
 };
 
 const ADAPTER_ID: &str = "gemini";
-const DEFAULT_MODEL: &str = "gemini-2.0-flash";
-const DEFAULT_EMBED_MODEL: &str = "text-embedding-004";
 const DEFAULT_MAX_TOKENS: u32 = 1024;
 
 // ---------------------------------------------------------------------------
@@ -748,7 +746,12 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
         req: &ChatRequest,
     ) -> Result<ChatResponse, GatewayError> {
         let api_key = resolve_api_key(config).ok_or_else(Self::missing_key_err)?;
-        let model = normalize_model_id(req.model.as_deref().unwrap_or(DEFAULT_MODEL)).to_string();
+        let model = normalize_model_id(
+            req.model
+                .as_deref()
+                .ok_or_else(|| crate::base::missing_model_error(ADAPTER_ID, "chat"))?,
+        )
+        .to_string();
         let url = format!(
             "{}/models/{}:generateContent",
             config.url.trim_end_matches('/'),
@@ -808,7 +811,12 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, GatewayError>> + Send>>, GatewayError>
     {
         let api_key = resolve_api_key(config).ok_or_else(Self::missing_key_err)?;
-        let model = normalize_model_id(req.model.as_deref().unwrap_or(DEFAULT_MODEL)).to_string();
+        let model = normalize_model_id(
+            req.model
+                .as_deref()
+                .ok_or_else(|| crate::base::missing_model_error(ADAPTER_ID, "chat"))?,
+        )
+        .to_string();
         let url = format!(
             "{}/models/{}:streamGenerateContent?alt=sse",
             config.url.trim_end_matches('/'),
@@ -894,8 +902,12 @@ impl kernel::adapters::capability::EmbedModel for GeminiAdapter {
                 degraded: false,
             });
         }
-        let model =
-            normalize_model_id(req.model.as_deref().unwrap_or(DEFAULT_EMBED_MODEL)).to_string();
+        let model = normalize_model_id(
+            req.model
+                .as_deref()
+                .ok_or_else(|| crate::base::missing_model_error(ADAPTER_ID, "embed"))?,
+        )
+        .to_string();
         let url = format!(
             "{}/models/{}:batchEmbedContents",
             config.url.trim_end_matches('/'),

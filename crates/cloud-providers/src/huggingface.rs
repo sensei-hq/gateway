@@ -16,13 +16,6 @@ use kernel::types::request::StreamChunk;
 /// to target a dedicated HF **Inference Endpoint** (same wire format).
 const BASE_URL: &str = "https://router.huggingface.co/v1";
 
-/// Fallback model only. The gateway injects the resolved model per request
-/// (from config/chain or a caller pin), so this is essentially never used —
-/// HF hosts thousands of models and has no meaningful universal default. Kept
-/// so a bare, model-less direct call still resolves to something rather than
-/// panicking; operators drive the real model through config.
-const DEFAULT_MODEL: &str = "meta-llama/Llama-3.3-70B-Instruct";
-
 /// Adapter for the Hugging Face Inference router (`router.huggingface.co/v1`) —
 /// an OpenAI-compatible endpoint authenticated with a bearer HF token and
 /// metered pay-as-you-go. Chat, streaming, tool-calling, and embeddings all
@@ -73,7 +66,7 @@ impl kernel::adapters::capability::ChatModel for HuggingFaceAdapter {
         req: &ChatRequest,
     ) -> Result<ChatResponse, GatewayError> {
         require_api_key(config)?;
-        openai_compat::chat(&self.client, base_url(config), DEFAULT_MODEL, config, req).await
+        openai_compat::chat(&self.client, base_url(config), "huggingface", config, req).await
     }
 
     async fn chat_stream(
@@ -83,7 +76,7 @@ impl kernel::adapters::capability::ChatModel for HuggingFaceAdapter {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, GatewayError>> + Send>>, GatewayError>
     {
         require_api_key(config)?;
-        openai_compat::chat_stream(base_url(config), DEFAULT_MODEL, config, req).await
+        openai_compat::chat_stream(base_url(config), "huggingface", config, req).await
     }
 }
 
@@ -95,7 +88,7 @@ impl kernel::adapters::capability::EmbedModel for HuggingFaceAdapter {
         req: &EmbedRequest,
     ) -> Result<EmbedResponse, GatewayError> {
         require_api_key(config)?;
-        openai_compat::embed(&self.client, base_url(config), DEFAULT_MODEL, config, req).await
+        openai_compat::embed(&self.client, base_url(config), "huggingface", config, req).await
     }
 }
 

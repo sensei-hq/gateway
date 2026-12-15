@@ -51,14 +51,6 @@ use convert::{
 };
 
 const ADAPTER_ID: &str = "bedrock";
-/// Sensible default model id when callers don't specify one. Anthropic's
-/// Claude Sonnet 3.5 v2 is the most broadly available Bedrock chat
-/// model at the time of writing.
-const DEFAULT_MODEL: &str = "anthropic.claude-3-5-sonnet-20241022-v2:0";
-/// Default embedding model when callers don't specify one. Titan v2
-/// is the highest-quality first-party embedding model on Bedrock and
-/// has the broadest regional availability.
-const DEFAULT_EMBED_MODEL: &str = "amazon.titan-embed-text-v2:0";
 const DEFAULT_MAX_TOKENS: i32 = 1024;
 
 pub struct BedrockAdapter {
@@ -212,7 +204,7 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
         let model_id = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error(ADAPTER_ID, "chat"))?;
         let bedrock_messages = build_messages(&req.messages)?;
         let system_blocks = build_system(&req.messages, &req.system);
 
@@ -306,7 +298,7 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
         let model_id = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error(ADAPTER_ID, "chat"))?;
         let bedrock_messages = build_messages(&req.messages)?;
         let system_blocks = build_system(&req.messages, &req.system);
 
@@ -373,7 +365,7 @@ impl kernel::adapters::capability::EmbedModel for BedrockAdapter {
         let model_id = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_EMBED_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error(ADAPTER_ID, "embed"))?;
         let family = embed_family(&model_id).ok_or_else(|| {
             Self::err(
                 format!("model id '{model_id}' is not a recognised Bedrock embedding model"),

@@ -32,7 +32,6 @@ struct ReplicatePredictionResponse {
 // ---------------------------------------------------------------------------
 
 const BASE_URL: &str = "https://api.replicate.com/v1";
-const DEFAULT_MODEL: &str = "tencent/hunyuan-video";
 
 fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
     crate::base::require_api_key(config, "replicate")
@@ -102,7 +101,7 @@ impl kernel::adapters::capability::ImageModel for ReplicateAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| "black-forest-labs/flux-schnell".to_string());
+            .ok_or_else(|| crate::base::missing_model_error("replicate", "image"))?;
 
         let input = serde_json::json!({ "prompt": req.prompt });
         let body = ReplicatePredictionRequest {
@@ -216,7 +215,7 @@ impl kernel::adapters::capability::VideoModel for ReplicateAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error("replicate", "video"))?;
 
         // 1. Create prediction
         let mut input = serde_json::json!({ "prompt": req.prompt });

@@ -60,7 +60,6 @@ struct KlingVideo {
 // ---------------------------------------------------------------------------
 
 const BASE_URL: &str = "https://api.klingai.com/v1";
-const DEFAULT_MODEL: &str = "kling-v2";
 
 fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
     crate::base::require_api_key(config, "kling")
@@ -115,7 +114,7 @@ impl kernel::adapters::capability::VideoModel for KlingAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error("kling", "video"))?;
         let url_base = base_url(config);
 
         // Map resolution to aspect ratio if provided

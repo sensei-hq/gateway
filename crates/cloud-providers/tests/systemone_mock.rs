@@ -172,7 +172,7 @@ async fn ollama_also_treats_a_truncated_answer_as_an_input_rejection() {
 }
 
 #[tokio::test]
-async fn ollama_omits_absent_optionals_and_sends_no_auth_and_defaults_to_nimble() {
+async fn ollama_omits_absent_optionals_and_sends_no_auth_with_a_pinned_model() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/systemone"))
@@ -193,9 +193,14 @@ async fn ollama_omits_absent_optionals_and_sends_no_auth_and_defaults_to_nimble(
         .mount(&server)
         .await;
 
+    // The model is pinned explicitly (gh#207: the adapter no longer
+    // defaults decision calls to `nimble`).
     OllamaAdapter::new()
         .unwrap()
-        .decide(&keyless(&server.uri()), &request(None, vec![], None))
+        .decide(
+            &keyless(&server.uri()),
+            &request(Some("nimble"), vec![], None),
+        )
         .await
         .expect("bare body accepted");
 }

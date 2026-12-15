@@ -28,7 +28,6 @@ struct StabilityJsonResponse {
 // ---------------------------------------------------------------------------
 
 const BASE_URL: &str = "https://api.stability.ai/v2beta";
-const DEFAULT_MODEL: &str = "sd3.5-large";
 
 fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
     crate::base::require_api_key(config, "stability")
@@ -94,7 +93,7 @@ impl ImageModel for StabilityAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error("stability", "image"))?;
         let url_base = base_url(config);
         let aspect_ratio = size_to_aspect_ratio(&req.size);
 

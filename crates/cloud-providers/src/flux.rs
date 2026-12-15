@@ -41,7 +41,6 @@ struct FluxResult {
 // ---------------------------------------------------------------------------
 
 const BASE_URL: &str = "https://api.bfl.ai/v1";
-const DEFAULT_MODEL: &str = "flux-pro-1.1";
 
 fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
     crate::base::require_api_key(config, "flux")
@@ -115,7 +114,7 @@ impl kernel::adapters::capability::ImageModel for FluxAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error("flux", "image"))?;
         let url_base = base_url(config);
         let (width, height) = parse_size(&req.size);
 
