@@ -429,6 +429,29 @@ impl crate::adapters::capability::ChatModel for RecordingAdapter {
             degraded: false,
         })
     }
+
+    async fn chat_stream(
+        &self,
+        _cfg: &RouterConfig,
+        req: &crate::types::io::ChatRequest,
+    ) -> Result<
+        std::pin::Pin<
+            Box<
+                dyn futures::Stream<Item = Result<crate::types::request::StreamChunk, GatewayError>>
+                    + Send,
+            >,
+        >,
+        GatewayError,
+    > {
+        *self.seen_model.lock().unwrap() = req.model.clone();
+        let done = crate::types::request::StreamChunk {
+            content: String::new(),
+            finish_reason: Some("stop".to_string()),
+            usage: None,
+            tool_calls: Vec::new(),
+        };
+        Ok(Box::pin(futures::stream::iter(vec![Ok(done)])))
+    }
 }
 
 #[tokio::test]
@@ -539,6 +562,149 @@ async fn chain_selection_injects_resolved_api_model_id() {
         seen_model.lock().unwrap().clone(),
         Some("noop-v2".to_string()),
         "adapter should receive the chain-resolved api_model_id, not None or a default"
+    );
+}
+
+/// The `noop` config with the model's provider-facing id ("noop-v2") set apart
+/// from its registry id ("noop"), so a test can tell which of the two reached
+/// the adapter.
+fn aliased_noop_config() -> GatewayConfig {
+    let mut config = test_config_with_noop();
+    config
+        .models
+        .get_mut("noop")
+        .expect("the noop model is configured")
+        .api_model_id = Some("noop-v2".to_string());
+    config
+}
+
+/// A direct request for the aliased `noop` model on the `noop` router.
+fn direct_aliased_noop_request() -> InferenceRequest {
+    let mut request = chat_request();
+    request.router = Some("noop".to_string());
+    request.model = Some("noop".to_string());
+    request
+}
+
+/// gh#241 I0: the model that is priced, held and attributed is the model that
+/// is sent. A chain names its own candidates, so a request that names a chain
+/// AND a model asks the provider for a model the walk neither selected nor
+/// priced. Refused at both entry points, with or without a router, before any
+/// provider call.
+#[tokio::test]
+async fn a_chain_request_cannot_pin_a_different_model() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut config = test_config_with_noop();
+    config.chains.insert(
+        "cheap".to_string(),
+        one_model_chain("cheap", "noop", "noop"),
+    );
+    let gw = gw_from(config);
+    let hits = Arc::new(AtomicUsize::new(0));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "noop".to_string(),
+            hits: hits.clone(),
+        }))
+        .await;
+
+    let names_both = |err: &GatewayError| {
+        matches!(
+            err,
+            GatewayError::InvalidRequest { message }
+                if message.contains("`chain`") && message.contains("`model`")
+        )
+    };
+
+    for router in [None, Some("noop".to_string())] {
+        let mut request = chat_request();
+        request.chain = Some("cheap".to_string());
+        request.model = Some("dear-id".to_string());
+        request.router = router.clone();
+
+        let err = match gw.execute(&request).await {
+            Ok(response) => panic!(
+                "execute served a chain request that pins a model (router {router:?}): \
+                 {response:?}"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            names_both(&err),
+            "execute must refuse chain + model as InvalidRequest (router {router:?}): {err:?}"
+        );
+
+        let stream_err = match gw.execute_stream(&request).await {
+            Ok(_) => panic!(
+                "execute_stream opened a stream for a chain request that pins a model \
+                 (router {router:?})"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            names_both(&stream_err),
+            "execute_stream must refuse chain + model as InvalidRequest (router {router:?}): \
+             {stream_err:?}"
+        );
+    }
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "a refused request must never reach a provider"
+    );
+}
+
+/// gh#241 I0, direct tier: selection resolves the candidate's `api_model_id`
+/// and prices that model, so that id — not the registry key the caller named —
+/// is what the provider must be asked for.
+#[tokio::test]
+async fn a_direct_request_sends_the_resolved_api_model_id() {
+    let gw = gw_from(aliased_noop_config());
+    let seen_model = Arc::new(std::sync::Mutex::new(None));
+    gw.adapters
+        .register_chat(Arc::new(RecordingAdapter {
+            seen_model: seen_model.clone(),
+        }))
+        .await;
+
+    let response = gw.execute(&direct_aliased_noop_request()).await.unwrap();
+
+    assert_eq!(
+        seen_model.lock().unwrap().clone(),
+        Some("noop-v2".to_string()),
+        "the adapter must receive the candidate's api_model_id, not the registry id"
+    );
+    assert_eq!(
+        response.model.as_deref(),
+        Some("noop"),
+        "the response still names the model by its registry id"
+    );
+}
+
+/// The streaming half of [`a_direct_request_sends_the_resolved_api_model_id`]:
+/// `execute_stream` resolves the outbound model on its own code path.
+#[tokio::test]
+async fn a_direct_stream_sends_the_resolved_api_model_id() {
+    let gw = gw_from(aliased_noop_config());
+    let seen_model = Arc::new(std::sync::Mutex::new(None));
+    gw.adapters
+        .register_chat(Arc::new(RecordingAdapter {
+            seen_model: seen_model.clone(),
+        }))
+        .await;
+
+    let events = collect_stream(&gw, &direct_aliased_noop_request()).await;
+
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Done { .. })),
+        "the stream should finish: {events:?}"
+    );
+    assert_eq!(
+        seen_model.lock().unwrap().clone(),
+        Some("noop-v2".to_string()),
+        "the adapter must receive the candidate's api_model_id, not the registry id"
     );
 }
 
