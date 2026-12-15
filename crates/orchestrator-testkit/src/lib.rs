@@ -228,10 +228,12 @@ pub async fn journal(j: &dyn ExecutionJournal) {
         JournalEvent::SignalReceived {
             node: NodeId("n1".into()),
             payload: oversized.clone(),
+            actor: None,
         },
         JournalEvent::SignalReceivedKey {
             key: "k1".into(),
             payload: oversized.clone(),
+            actor: None,
         },
     ] {
         let refused = j.append(c, event).await;

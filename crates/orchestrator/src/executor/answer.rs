@@ -64,9 +64,8 @@ impl Executor {
     }
 
     /// Answer an [`NodeKind::AwaitSignal`] node by node id: journal a
-    /// `SignalReceived`, authorized. `SignalReceived` carries no `actor` field,
-    /// so the authorization happens here and the journal records only the
-    /// payload — exactly today's shape.
+    /// `SignalReceived`, authorized. `actor` is the authenticated decider
+    /// (`by.id`); machine signals journalled directly keep `None`.
     pub async fn answer_signal(
         &self,
         run: RunId,
@@ -75,10 +74,11 @@ impl Executor {
         payload: serde_json::Value,
         by: Principal,
     ) -> Result<Seq, OrchestratorError> {
-        self.checked_append(run, graph, node, node, &by, AnswerKind::Signal, |_| {
+        self.checked_append(run, graph, node, node, &by, AnswerKind::Signal, |actor| {
             JournalEvent::SignalReceived {
                 node: node.clone(),
                 payload,
+                actor: Some(actor),
             }
         })
         .await
@@ -108,12 +108,19 @@ impl Executor {
             .ok_or_else(|| {
                 OrchestratorError::InvalidGraph(format!("no AwaitSignal node declares key {key:?}"))
             })?;
-        self.checked_append(run, graph, &node, &node, &by, AnswerKind::SignalKey, |_| {
-            JournalEvent::SignalReceivedKey {
+        self.checked_append(
+            run,
+            graph,
+            &node,
+            &node,
+            &by,
+            AnswerKind::SignalKey,
+            |actor| JournalEvent::SignalReceivedKey {
                 key: key.to_string(),
                 payload,
-            }
-        })
+                actor: Some(actor),
+            },
+        )
         .await
     }
 

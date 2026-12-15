@@ -527,6 +527,71 @@ async fn a_listed_approver_answers_a_signal() {
     );
 }
 
+/// #193-followup: the engine-owned `answer_signal` records the decider.
+/// The journal row carries `actor: Some(by.id)`; a machine append keeps `None`.
+#[tokio::test]
+async fn answer_signal_records_the_authenticated_decider() {
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let (ex, _clock, _calls) = exec_at(&journal, human_registry(None), at(1_000)).await;
+    let graph = signal_graph(Some(vec![r("alice", "ops")]));
+
+    ex.start(run, &graph).await.expect("asks");
+    ex.answer_signal(
+        run,
+        &graph,
+        &release(),
+        serde_json::json!({"ok": true}),
+        r("alice", "ops"),
+    )
+    .await
+    .expect("the listed approver answers");
+
+    let events = journal.load(run).await.unwrap();
+    let signal = events
+        .iter()
+        .find_map(|(_, e)| match e {
+            JournalEvent::SignalReceived { actor, .. } => Some(actor.clone()),
+            _ => None,
+        })
+        .expect("a SignalReceived was journaled");
+    assert_eq!(signal.as_deref(), Some("alice"), "the decider is journaled");
+}
+
+/// #193-followup: the keyed answer records its decider the same way.
+#[tokio::test]
+async fn answer_signal_key_records_the_authenticated_decider() {
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let (ex, _clock, _calls) = exec_at(&journal, human_registry(None), at(1_000)).await;
+    let graph = keyed_signal_graph(Some(vec![r("alice", "ops")]));
+
+    ex.start(run, &graph).await.expect("asks");
+    ex.answer_signal_key(
+        run,
+        &graph,
+        "order-42",
+        serde_json::json!("x"),
+        r("alice", "ops"),
+    )
+    .await
+    .expect("the listed approver answers by key");
+
+    let events = journal.load(run).await.unwrap();
+    let signal = events
+        .iter()
+        .find_map(|(_, e)| match e {
+            JournalEvent::SignalReceivedKey { actor, .. } => Some(actor.clone()),
+            _ => None,
+        })
+        .expect("a SignalReceivedKey was journaled");
+    assert_eq!(
+        signal.as_deref(),
+        Some("alice"),
+        "the keyed decider is journaled"
+    );
+}
+
 /// A stranger answering a signal is refused and the journal is unchanged.
 #[tokio::test]
 async fn a_stranger_answering_a_signal_is_refused() {

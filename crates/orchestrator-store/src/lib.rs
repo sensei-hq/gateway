@@ -143,10 +143,12 @@ mod tests {
             JournalEvent::SignalReceived {
                 node: NodeId("n".into()),
                 payload: serde_json::json!({ "decision": oversized }),
+                actor: None,
             },
             JournalEvent::SignalReceivedKey {
                 key: "order-42".into(),
                 payload: serde_json::json!({ "decision": oversized }),
+                actor: None,
             },
         ] {
             let err = journal
@@ -186,6 +188,7 @@ mod tests {
                 JournalEvent::SignalReceived {
                     node: NodeId("n".into()),
                     payload,
+                    actor: None,
                 },
             )
             .await

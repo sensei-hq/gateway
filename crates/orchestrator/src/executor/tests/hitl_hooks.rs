@@ -186,6 +186,7 @@ async fn signal_hooks_fire_once_per_occurrence_and_never_on_a_resumed_replay() {
     h.append(JournalEvent::SignalReceived {
         node: NodeId("gate".into()),
         payload: serde_json::json!({ "decision": "approved" }),
+        actor: None,
     })
     .await;
     assert_eq!(
@@ -218,6 +219,7 @@ async fn a_keyed_signal_reports_received_once_per_occurrence_and_never_on_replay
     h.append(JournalEvent::SignalReceivedKey {
         key: "order-42".into(),
         payload: serde_json::json!({ "decision": "approved" }),
+        actor: None,
     })
     .await;
     assert_eq!(
@@ -245,6 +247,7 @@ async fn a_corrected_keyed_signal_honoured_after_the_first_is_reported_once() {
     h.append(JournalEvent::SignalReceivedKey {
         key: "order-42".into(),
         payload: serde_json::json!("first"),
+        actor: None,
     })
     .await;
     assert_eq!(
@@ -254,6 +257,7 @@ async fn a_corrected_keyed_signal_honoured_after_the_first_is_reported_once() {
     h.append(JournalEvent::SignalReceivedKey {
         key: "order-42".into(),
         payload: serde_json::json!("second"),
+        actor: None,
     })
     .await;
     assert_eq!(
@@ -280,6 +284,7 @@ async fn an_early_signal_reports_received_without_an_ask_and_never_again() {
     h.append(JournalEvent::SignalReceived {
         node: NodeId("gate".into()),
         payload: serde_json::json!("early"),
+        actor: None,
     })
     .await;
 
@@ -648,6 +653,7 @@ async fn a_corrected_signal_honoured_after_the_first_is_reported_once() {
     h.append(JournalEvent::SignalReceived {
         node: NodeId("gate".into()),
         payload: serde_json::json!("first"),
+        actor: None,
     })
     .await;
     assert_eq!(
@@ -657,6 +663,7 @@ async fn a_corrected_signal_honoured_after_the_first_is_reported_once() {
     h.append(JournalEvent::SignalReceived {
         node: NodeId("gate".into()),
         payload: serde_json::json!("second"),
+        actor: None,
     })
     .await;
     assert_eq!(
@@ -672,6 +679,7 @@ fn signal(payload: &str) -> JournalEvent {
     JournalEvent::SignalReceived {
         node: NodeId("gate".into()),
         payload: serde_json::json!(payload),
+        actor: None,
     }
 }
 
@@ -913,6 +921,7 @@ async fn the_signal_received_hook_receives_the_redacted_payload() {
     h.append(JournalEvent::SignalReceived {
         node: NodeId("gate".into()),
         payload: serde_json::json!({ "k": format!("key {SECRET}") }),
+        actor: None,
     })
     .await;
     assert_fired_scrubbed(&h.drive_hitl(&graph).await, "signal_received(gate,");
