@@ -1082,6 +1082,7 @@ impl Executor {
         self.dispatch_model_turn(
             ar.run,
             ar.node_id,
+            turn,
             eid,
             ih,
             request,
@@ -1824,14 +1825,56 @@ impl Executor {
         &self,
         run: RunId,
         node_id: &NodeId,
+        turn: usize,
         eid: EffectId,
         ih: String,
         request: InferenceRequest,
         meter: &super::dispatch::Meter<'_>,
         attempts_so_far: u32,
     ) -> Result<ToolOutcome<serde_json::Value>, OrchestratorError> {
-        match self.dispatch_metered(&request, meter).await {
+        // #205: streaming is opted in per executor (`with_agent_streaming`,
+        // default off). The streamed turn assembles the SAME
+        // `InferenceResponse` and journals the SAME `EffectRecorded` — only
+        // HOW the content arrives differs, and the chunks/attempts fire their
+        // hooks inside the streamed dispatch.
+        let dispatched = if self.streaming {
+            self.dispatch_metered_stream(run, node_id, turn, &request, meter)
+                .await
+        } else {
+            self.dispatch_metered(&request, meter).await
+        };
+        match dispatched {
             Ok(Ok(response)) => {
+                // #205: the unary fallover trail is already the response's own
+                // `attempts` — bubble each step to `on_agent_model_attempt`
+                // before journaling. (The streamed path fires the same hook
+                // live per `ProviderSwitch`/`Done` inside its dispatch; a
+                // streamed `Done` carries no `attempts` vec to read.) Changes
+                // nothing journaled: hooks are observation only.
+                if !self.streaming
+                    && let Some(hooks) = &self.hooks
+                {
+                    for attempt in &response.attempts {
+                        hooks
+                            .on_agent_model_attempt(
+                                run,
+                                node_id,
+                                turn,
+                                &orchestrator_core::ModelAttempt {
+                                    sequence: attempt.sequence,
+                                    adapter: attempt.adapter.clone(),
+                                    model: attempt.model.clone(),
+                                    succeeded: matches!(
+                                        attempt.status,
+                                        kernel::types::trace::AttemptStatus::Success
+                                    ),
+                                    error: attempt.error.clone(),
+                                    fallback_triggered: attempt.fallback_triggered,
+                                },
+                            )
+                            .await;
+                    }
+                }
                 // SP-4 s2: `model_output` builds `{model, text}` with `text` scrubbed
                 // (the single redaction chokepoint) before journal + feed-back; the
                 // ReAct path then appends `tool_calls` (the structured call args the

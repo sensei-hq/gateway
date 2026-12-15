@@ -6,6 +6,7 @@
 //! doubles (torii's cross-process e2e).
 
 use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -16,13 +17,15 @@ use gateway::adapters::capability::{ChatModel, DecisionModel, Model};
 use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
 use kernel::types::capability::Capability;
 use kernel::types::config::{
-    ChainEntry, FallbackChainConfig, GatewayConfig, ModelConfig, RouterConfig,
+    ChainEntry, FallbackChainConfig, FallbackTrigger, GatewayConfig, ModelConfig, RouterConfig,
 };
 use kernel::types::cost::TokenUsage;
 use kernel::types::decision::{DecisionAnswer, DecisionAnswers};
 use kernel::types::error::GatewayError;
 use kernel::types::io::{ChatRequest, ChatResponse, DecisionRequest, DecisionResponse};
-use kernel::types::request::{InferenceRequest, Message, MessageRole, Payload, ToolCall};
+use kernel::types::request::{
+    InferenceRequest, Message, MessageRole, Payload, StreamChunk, ToolCall,
+};
 use orchestrator_core::Clock;
 
 /// One recorded gateway call: the resolved model id the adapter was dispatched
@@ -1360,6 +1363,104 @@ impl ChatModel for ScriptedAdapter {
             status: Some(500),
         })
     }
+
+    /// Streaming twin of [`chat`](Self::chat): pops the SAME script queue, so a
+    /// streamed run and a unary run over one script dispatch identical content.
+    /// Text is split at a char-boundary midpoint into two chunks (proving several
+    /// chunks concatenate to the unary body); a tool-call turn arrives as one
+    /// terminal chunk carrying the calls and the finish reason, as adapters do.
+    async fn chat_stream(
+        &self,
+        _cfg: &RouterConfig,
+        req: &ChatRequest,
+    ) -> Result<
+        Pin<Box<dyn futures::Stream<Item = Result<StreamChunk, GatewayError>> + Send>>,
+        GatewayError,
+    > {
+        let prompt = req
+            .messages
+            .first()
+            .map(|m| m.as_text().to_string())
+            .unwrap_or_default();
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((req.model.clone(), prompt));
+        self.ests.lock().unwrap_or_else(|e| e.into_inner()).push(
+            gateway::estimate_input_tokens_pessimistic(&kernel::types::request::Payload::Chat {
+                messages: req.messages.clone(),
+                system: req.system.clone(),
+                max_tokens: req.max_tokens,
+                temperature: req.temperature,
+                tools: req.tools.clone(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
+                cacheable: req.cacheable,
+                thinking: req.thinking.clone(),
+            }),
+        );
+        self.tool_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(req.tools.iter().map(|t| t.name.clone()).collect());
+        self.systems
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(req.system.clone());
+        let resp = self
+            .script
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .ok_or_else(|| GatewayError::ProviderError {
+                adapter: "r".into(),
+                message: "script exhausted".into(),
+                status: Some(500),
+            })?;
+        let text = resp.content.unwrap_or_default();
+        let finish = resp.finish_reason.map(|f| f.as_str().to_string());
+        let mut chunks: Vec<Result<StreamChunk, GatewayError>> = Vec::new();
+        if resp.tool_calls.is_empty() && text.is_empty() {
+            chunks.push(Ok(StreamChunk {
+                content: String::new(),
+                finish_reason: finish,
+                usage: None,
+                tool_calls: Vec::new(),
+            }));
+        } else if text.is_empty() {
+            chunks.push(Ok(StreamChunk {
+                content: String::new(),
+                finish_reason: finish,
+                usage: None,
+                tool_calls: resp.tool_calls,
+            }));
+        } else {
+            let mid = text.len() / 2;
+            let split = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(text.len()))
+                .find(|&i| i >= mid)
+                .unwrap_or(text.len());
+            let (head, tail) = text.split_at(split);
+            chunks.push(Ok(StreamChunk {
+                content: head.to_string(),
+                finish_reason: None,
+                usage: None,
+                tool_calls: Vec::new(),
+            }));
+            chunks.push(Ok(StreamChunk {
+                content: tail.to_string(),
+                finish_reason: finish,
+                usage: None,
+                tool_calls: resp.tool_calls,
+            }));
+        }
+        Ok(Box::pin(futures::stream::iter(chunks)))
+    }
 }
 
 /// Chat adapter that succeeds unless the first user message contains the marker
@@ -1409,6 +1510,181 @@ impl ChatModel for ContentGatedAdapter {
             degraded: false,
         })
     }
+}
+
+/// Chat adapter that fails its FIRST dispatch with a recoverable rate limit and
+/// succeeds after — a two-candidate fallover seen from inside one router. The
+/// chain orders `fable` at priority 1 and `opus` at priority 2; the walk is
+/// sequential, so call order IS candidate order and no model-keying is needed.
+/// The success body is `"from opus"` on both dispatch shapes.
+pub struct FalloverAdapter {
+    calls: CallLog,
+}
+
+impl Model for FalloverAdapter {
+    fn id(&self) -> &str {
+        "r"
+    }
+}
+
+/// Whether this dispatch is the first of the walk (the `fable` attempt).
+fn is_first(calls: &CallLog, prompt: &str) -> bool {
+    let mut guard = calls.lock().unwrap_or_else(|e| e.into_inner());
+    guard.push((None, prompt.to_string()));
+    guard.len() == 1
+}
+
+fn rate_limited() -> GatewayError {
+    GatewayError::RateLimit {
+        adapter: "r".into(),
+        retry_after_ms: None,
+    }
+}
+
+#[async_trait]
+impl ChatModel for FalloverAdapter {
+    async fn chat(
+        &self,
+        _cfg: &RouterConfig,
+        req: &ChatRequest,
+    ) -> Result<ChatResponse, GatewayError> {
+        let prompt = req
+            .messages
+            .first()
+            .map(|m| m.as_text().to_string())
+            .unwrap_or_default();
+        if is_first(&self.calls, &prompt) {
+            return Err(rate_limited());
+        }
+        Ok(ChatResponse {
+            content: Some("from opus".into()),
+            tool_calls: Vec::new(),
+            usage: None,
+            model: None,
+            finish_reason: Some(kernel::types::io::FinishReason::Stop),
+            degraded: false,
+        })
+    }
+
+    async fn chat_stream(
+        &self,
+        _cfg: &RouterConfig,
+        req: &ChatRequest,
+    ) -> Result<
+        Pin<Box<dyn futures::Stream<Item = Result<StreamChunk, GatewayError>> + Send>>,
+        GatewayError,
+    > {
+        let prompt = req
+            .messages
+            .first()
+            .map(|m| m.as_text().to_string())
+            .unwrap_or_default();
+        if is_first(&self.calls, &prompt) {
+            return Err(rate_limited());
+        }
+        Ok(Box::pin(futures::stream::iter(vec![
+            Ok(StreamChunk {
+                content: "from ".into(),
+                finish_reason: None,
+                usage: None,
+                tool_calls: Vec::new(),
+            }),
+            Ok(StreamChunk {
+                content: "opus".into(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+                tool_calls: Vec::new(),
+            }),
+        ])))
+    }
+}
+
+/// A gateway on chain `"c"`: `fable` (priority 1) then `opus` (priority 2),
+/// rate-limit falls over. The #205 fallover fixture — both the unary
+/// (`execute`) and streamed (`execute_stream`) walks see the same two attempts.
+pub async fn fallover_gateway() -> (Gateway, CallLog) {
+    let calls: CallLog = Arc::new(Mutex::new(Vec::new()));
+    let adapters = AdapterRegistry::new();
+    adapters
+        .register_chat(Arc::new(FalloverAdapter {
+            calls: calls.clone(),
+        }))
+        .await;
+    let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
+    let mut routers = HashMap::new();
+    routers.insert(
+        "r".to_string(),
+        RouterConfig {
+            adapter: None,
+            url: "http://localhost".to_string(),
+            api_key_env: None,
+            api_key: None,
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: None,
+            headers: HashMap::new(),
+        },
+    );
+    let mut models = HashMap::new();
+    for id in ["fable", "opus"] {
+        models.insert(
+            id.to_string(),
+            ModelConfig {
+                id: id.to_string(),
+                api_model_id: None,
+                provider: "r".to_string(),
+                family: None,
+                capabilities: vec![Capability::TextChat],
+                context_window: FIXTURE_CONTEXT_WINDOW,
+                max_output_tokens: FIXTURE_MAX_OUTPUT_TOKENS,
+                pricing: None,
+                catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
+            },
+        );
+    }
+    let mut chains = HashMap::new();
+    chains.insert(
+        "c".to_string(),
+        FallbackChainConfig {
+            id: "c".to_string(),
+            capability: Capability::TextChat,
+            models: vec![
+                ChainEntry {
+                    model: "fable".to_string(),
+                    router: Some("r".to_string()),
+                    api_model_id: None,
+                    priority: 1,
+                    plane: Default::default(),
+                },
+                ChainEntry {
+                    model: "opus".to_string(),
+                    router: Some("r".to_string()),
+                    api_model_id: None,
+                    priority: 2,
+                    plane: Default::default(),
+                },
+            ],
+            fallback_triggers: vec![FallbackTrigger::RateLimit],
+        },
+    );
+    (
+        Gateway::new(
+            GatewayConfig {
+                routers,
+                models,
+                chains,
+                constraints: Default::default(),
+                panels: Default::default(),
+                consensus: Default::default(),
+            },
+            adapters,
+            cb,
+        ),
+        calls,
+    )
 }
 
 /// A gateway on chain `"c"` whose adapter fails any request whose prompt
