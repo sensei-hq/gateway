@@ -280,6 +280,7 @@ mod tests {
         // Requires XAI_API_KEY env var
         let adapter = GrokAdapter::new().unwrap();
         let config = RouterConfig {
+            adapter: None,
             url: "https://api.x.ai".to_string(),
             api_key_env: Some("XAI_API_KEY".to_string()),
             api_key: None,
@@ -319,6 +320,7 @@ mod tests {
         assert_eq!(Model::id(&adapter), "grok");
 
         let config = RouterConfig {
+            adapter: None,
             url: "https://api.x.ai".to_string(),
             api_key_env: Some("__NONEXISTENT_XAI_KEY_FOR_TEST__".to_string()),
             api_key: None,

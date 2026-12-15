@@ -27,6 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Config — one router (endpoint + credentials), one model.
     let config = GatewayBuilder::new()
         .add_router("openai", RouterConfig {
+            adapter: None, // adapter kind (defaults to the router id)
             url: "https://api.openai.com/v1".into(),
             api_key_env: Some("OPENAI_API_KEY".into()), // resolved from env at call time
             api_key: None,                              // or inject a literal key here

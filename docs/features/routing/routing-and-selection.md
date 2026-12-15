@@ -72,6 +72,8 @@ A router is a named provider endpoint. Routers live in
 
 ```rust
 pub struct RouterConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
@@ -90,6 +92,7 @@ pub struct RouterConfig {
 
 | Field         | Type                      | Notes |
 |---------------|---------------------------|-------|
+| `adapter`     | `Option<String>`          | Adapter kind the facade builds; `None` (or absent from JSON) means the router id. |
 | `url`         | `String`                  | Base endpoint. Required. |
 | `api_key_env` | `Option<String>`          | Name of an env var holding the key. Omitted from JSON when `None`. |
 | `api_key`     | `Option<String>`          | Literal key, injected by the caller (Keychain). **Takes precedence over `api_key_env`.** Omitted from JSON when `None`. |

@@ -17,6 +17,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn router(url: &str) -> RouterConfig {
     RouterConfig {
+        adapter: None,
         url: url.to_string(),
         api_key_env: None,
         api_key: Some("test-key".into()),

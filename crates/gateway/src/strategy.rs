@@ -590,6 +590,7 @@ mod tests {
     // the field construction used in selection.rs's own tests.
     fn sm(model: &str, priority: u8) -> SelectedModel {
         let router_config = RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,

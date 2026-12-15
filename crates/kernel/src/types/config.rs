@@ -10,6 +10,20 @@ fn default_true() -> bool {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RouterConfig {
+    /// Which wire implementation serves this router (gh#201): the adapter
+    /// kind the facade builds (`"openai"`, `"anthropic"`, `"openrouter"`,
+    /// …). `None` — and, in a config file, an absent key — means "the
+    /// router's own id", so configs authored before this field existed wire
+    /// exactly as before. Set it to share one adapter kind across several
+    /// router ids (`"groq"` and `"azure"` both with `adapter = "openai"`):
+    /// each router still registers its adapter under its own id, so each
+    /// keeps its own `url`/credentials while speaking the same wire.
+    /// Kinds whose adapter cannot register under a different id (every
+    /// fixed-id provider other than the OpenAI-compatible and System One
+    /// families) require the router id to equal the kind; the facade records
+    /// the mismatch in `BuildSkipped` instead of building it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
@@ -60,6 +74,7 @@ pub struct RouterConfig {
 impl std::fmt::Debug for RouterConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RouterConfig")
+            .field("adapter", &self.adapter)
             .field("url", &self.url)
             .field("api_key_env", &self.api_key_env)
             .field("api_key", &self.api_key.as_ref().map(|_| "***"))
@@ -541,6 +556,7 @@ mod tests {
     #[test]
     fn router_config_debug_redacts_api_key() {
         let cfg = RouterConfig {
+            adapter: None,
             url: "https://x".into(),
             api_key_env: None,
             api_key: Some("sk-super-secret".into()),
@@ -563,6 +579,7 @@ mod tests {
     #[test]
     fn router_config_serde_roundtrip() {
         let config = RouterConfig {
+            adapter: None,
             url: "https://api.openai.com/v1".to_string(),
             api_key_env: Some("OPENAI_API_KEY".to_string()),
             api_key: None,
@@ -573,6 +590,12 @@ mod tests {
         };
 
         let json = serde_json::to_string(&config).unwrap();
+        // gh#201: `None` serializes absent, so a config without the field is
+        // byte-identical before and after deserialization.
+        assert!(
+            !json.contains("\"adapter\":"),
+            "a None adapter must be omitted: {json}"
+        );
         let deserialized: RouterConfig = serde_json::from_str(&json).unwrap();
 
         assert_eq!(deserialized.url, "https://api.openai.com/v1");
@@ -580,6 +603,33 @@ mod tests {
         assert!(deserialized.enabled);
         assert_eq!(deserialized.timeout_ms, Some(30000));
         assert_eq!(deserialized.headers.get("X-Custom").unwrap(), "value");
+        assert!(deserialized.adapter.is_none());
+    }
+
+    #[test]
+    fn router_config_adapter_kind_roundtrips() {
+        // gh#201: an explicit adapter kind — the second-router-per-kind case —
+        // serializes and deserializes faithfully.
+        let config = RouterConfig {
+            adapter: Some("openai".to_string()),
+            url: "https://api.groq.com/openai/v1".to_string(),
+            api_key_env: None,
+            api_key: None,
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: None,
+            headers: HashMap::new(),
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"adapter\":\"openai\""), "{json}");
+        let deserialized: RouterConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.adapter, Some("openai".to_string()));
+
+        // And in a config file: an absent key deserializes to None (the
+        // facade then treats the router id as the kind).
+        let legacy: RouterConfig =
+            serde_json::from_str(r#"{"url": "https://api.example.com"}"#).unwrap();
+        assert!(legacy.adapter.is_none());
     }
 
     #[test]
@@ -733,6 +783,7 @@ mod tests {
     #[test]
     fn router_config_api_key_field_serializes() {
         let config = RouterConfig {
+            adapter: None,
             url: "https://api.example.com".to_string(),
             api_key_env: None,
             api_key: Some("sk-literal".to_string()),
@@ -751,6 +802,7 @@ mod tests {
     #[test]
     fn router_config_omits_api_key_when_none() {
         let config = RouterConfig {
+            adapter: None,
             url: "https://api.example.com".to_string(),
             api_key_env: Some("X_KEY".to_string()),
             api_key: None,

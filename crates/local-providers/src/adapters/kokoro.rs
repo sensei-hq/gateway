@@ -260,6 +260,7 @@ mod tests {
             output_format: AudioFormat::Wav,
         };
         let router = RouterConfig {
+            adapter: None,
             url: String::new(),
             api_key_env: None,
             api_key: None,

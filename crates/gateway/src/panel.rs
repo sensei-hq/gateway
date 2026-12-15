@@ -248,6 +248,7 @@ mod tests {
         routers.insert(
             "r".to_string(),
             RouterConfig {
+                adapter: None,
                 url: "http://x".into(),
                 api_key_env: None,
                 api_key: None,

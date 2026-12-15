@@ -108,6 +108,7 @@ mod tests {
 
     fn router_config(timeout_ms: Option<u64>, headers: HashMap<String, String>) -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: "https://api.example.com".to_string(),
             api_key_env: None,
             api_key: None,

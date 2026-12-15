@@ -621,6 +621,7 @@ mod tests {
     #[test]
     fn no_tiers_all_concrete_equals_hand_authored_gateway_config() {
         let router = RouterConfig {
+            adapter: None,
             url: "http://localhost".into(),
             api_key_env: None,
             api_key: None,
@@ -747,6 +748,7 @@ mod tests {
         // `research_bulk` chain. `provider = "noop"` makes the engine resolve the
         // (router: None) chain entries to the "noop" router → the NoopAdapter.
         let router = RouterConfig {
+            adapter: None,
             url: "http://localhost".into(),
             api_key_env: None,
             api_key: None,

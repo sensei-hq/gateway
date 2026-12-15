@@ -938,6 +938,7 @@ mod tests {
         };
 
         let router_cfg = RouterConfig {
+            adapter: None,
             url: "embedded://llama-cpp".into(),
             api_key_env: None,
             api_key: None,
@@ -1039,6 +1040,7 @@ mod tests {
 
     fn embedded_router_cfg() -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: "embedded://llama-cpp".into(),
             api_key_env: None,
             api_key: None,

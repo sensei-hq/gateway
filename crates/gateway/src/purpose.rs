@@ -458,6 +458,7 @@ mod tests {
         routers.insert(
             "noop".to_string(),
             RouterConfig {
+                adapter: None,
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,

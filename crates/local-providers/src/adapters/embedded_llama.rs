@@ -302,6 +302,7 @@ mod tests {
             seed: None,
         };
         let cfg = RouterConfig {
+            adapter: None,
             url: "embedded://embedded-llama".into(),
             api_key_env: None,
             api_key: None,
@@ -337,6 +338,7 @@ mod tests {
             EmbeddedLlamaAdapter::with_shared_backend("embedded-llama", Arc::new(resolver))
                 .expect("backend");
         let cfg = RouterConfig {
+            adapter: None,
             url: "embedded://embedded-llama".into(),
             api_key_env: None,
             api_key: None,

@@ -331,6 +331,7 @@ use gateway::types::config::{ModelConfig, ModelPricing, RouterConfig};
 
 let builder = GatewayBuilder::new()
     .add_router("cloudflare", RouterConfig {
+        adapter: None, // adapter kind (defaults to the router id)
         // The account id is part of every path; the adapter appends /run/@cf/cloudflare/<model>.
         url: "https://api.cloudflare.com/client/v4/accounts/<account_id>/ai".into(),
         api_key_env: Some("CLOUDFLARE_API_TOKEN".into()), // a Workers AI token (Read + Edit)
@@ -372,6 +373,7 @@ llama-server -m Bespoke-Nimble-9B-v3-Q4_K_M.gguf --alias nimble-v3 --port 8091 -
 ```rust
 let builder = builder
     .add_router("llamacpp", RouterConfig {
+        adapter: None, // adapter kind (defaults to the router id)
         url: "http://localhost:8091".into(), // the adapter appends /v1/systemone
         api_key_env: None,                   // keyless unless you started it with --api-key
         api_key: None,

@@ -815,6 +815,7 @@ mod tests {
         routers.insert(
             "ollama".to_string(),
             RouterConfig {
+                adapter: None,
                 url: "http://localhost:11434".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -827,6 +828,7 @@ mod tests {
         routers.insert(
             "anthropic".to_string(),
             RouterConfig {
+                adapter: None,
                 url: "https://api.anthropic.com".to_string(),
                 api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
                 api_key: None,
@@ -1740,6 +1742,7 @@ mod tests {
         routers.insert(
             "r".to_string(),
             RouterConfig {
+                adapter: None,
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -2536,6 +2539,7 @@ mod tests {
             routers.insert(
                 id.to_string(),
                 RouterConfig {
+                    adapter: None,
                     url: "http://localhost".to_string(),
                     api_key_env: None,
                     api_key: None,
@@ -2981,6 +2985,7 @@ mod tests {
             routers.insert(
                 id.to_string(),
                 RouterConfig {
+                    adapter: None,
                     url: "http://localhost".to_string(),
                     api_key_env: None,
                     api_key: None,
