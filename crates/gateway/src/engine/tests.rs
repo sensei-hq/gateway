@@ -867,6 +867,38 @@ async fn a_request_wrong_in_several_ways_reports_the_earliest_check() {
     );
 }
 
+/// A malformed decision payload is the caller's fault on either entry point.
+/// `execute_stream` has to say so before a stream exists, and ahead of the
+/// orderings and the chain beside a model, exactly as `execute` does; opening
+/// a stream that can only end in an error tells the caller nothing about what
+/// to fix.
+#[tokio::test]
+async fn a_malformed_decision_is_refused_before_a_stream_opens() {
+    use std::sync::atomic::Ordering;
+
+    let (gw, hits) = counting_gateway(test_config_with_noop()).await;
+
+    let mut request = chat_request();
+    request.payload = decision_without_questions();
+    let err = stream_refusal(&gw, &request).await;
+    assert!(refuses_the_decision(&err), "execute_stream: {err:?}");
+
+    request.chain = Some("chat_chain".to_string());
+    request.model = Some("noop".to_string());
+    request.routing = Some(two_orderings());
+    let err = stream_refusal(&gw, &request).await;
+    assert!(
+        refuses_the_decision(&err),
+        "execute_stream reports the decision payload ahead of the orderings: {err:?}"
+    );
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "a refused request must never reach a provider"
+    );
+}
+
 /// An unconfigured gateway says so, whatever else is wrong with the request.
 #[tokio::test]
 async fn an_empty_config_is_reported_ahead_of_every_request_check() {
