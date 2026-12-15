@@ -290,3 +290,66 @@ async fn streamed_turn_does_not_refire_chunk_or_attempt_hooks_on_replay() {
         "the resume never re-dispatches"
     );
 }
+
+/// The streamed dispatch's gate/clamp prelude duplicates the unary chokepoint
+/// (stack parity — see `dispatch_metered_stream`); this pins the verdict to
+/// the unary one so the copies cannot drift: an already-spent cap pauses the
+/// run BEFORE dispatch on both shapes, journals identically, and spends
+/// nothing (no hook, no adapter call).
+#[tokio::test]
+async fn streamed_budget_gate_refuses_with_the_unary_verdict_before_dispatch() {
+    async fn run_exhausted(streaming: bool) -> (String, Option<String>, usize, usize, usize) {
+        let (gateway, calls) = scripted_gateway(vec![final_response("the answer is 5")]).await;
+        let journal = InMemoryJournal::new();
+        let run = RunId(uuid::Uuid::new_v4());
+        let graph = Graph {
+            nodes: vec![agent_node("n1", "a", "hi")],
+        };
+        let ih = input_hash("c", &serde_json::json!("hi")).unwrap();
+        journal
+            .append(run, run_started_with_budget(100))
+            .await
+            .unwrap();
+        journal
+            .append(run, spent_effect("n0", effect_id("n0", 0, 0), ih, 120))
+            .await
+            .unwrap();
+        let spy = Arc::new(StreamSpy::new());
+        let mut exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+            .with_registry(tool_agent_registry())
+            .with_tools(calc_tools())
+            .with_hooks(spy.clone());
+        if streaming {
+            exec = exec.with_agent_streaming(true);
+        }
+        let out = exec.start(run, &graph).await.expect("drives");
+        let reason = out.paused.as_ref().map(|p| p.reason.clone());
+        let calls_len = calls.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let journal_debug = format!("{:?}", journal.load(run).await.expect("load"));
+        (
+            journal_debug,
+            reason,
+            calls_len,
+            spy.chunks().len(),
+            spy.attempts().len(),
+        )
+    }
+
+    let unary = run_exhausted(false).await;
+    let streamed = run_exhausted(true).await;
+
+    assert_eq!(
+        streamed.0, unary.0,
+        "exhausted-cap journals identical across shapes"
+    );
+    let reason = streamed.1.clone().unwrap();
+    assert!(
+        reason.starts_with("budget: "),
+        "the refusal is the budget Spent verdict: {reason}"
+    );
+    assert_eq!(streamed.1, unary.1, "same pause reason");
+    assert_eq!(streamed.2, 0, "no dispatch happened (streamed)");
+    assert_eq!(unary.2, 0, "no dispatch happened (unary)");
+    assert_eq!(streamed.3, 0, "no chunks without a dispatch");
+    assert_eq!(streamed.4, 0, "no attempts without a dispatch");
+}

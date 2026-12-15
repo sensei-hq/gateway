@@ -735,25 +735,665 @@ impl Executor {
         request: &InferenceRequest,
         meter: &Meter<'_>,
     ) -> Result<Result<InferenceResponse, Refusal>, GatewayError> {
-        // The prepare future is HEAP-BOXED: dispatch is awaited under deep
-        // executor nesting (drive -> loop -> body -> node -> dispatch ->
-        // gateway), and an extra nested future layer here pushed a marginal
-        // test thread past its stack on CI. Boxing keeps the stack profile
-        // of the pre-#205 single dispatch.
-        let prepared = match Box::pin(self.prepare_metered(request, meter)).await {
-            Ok(prepared) => prepared,
-            Err(refusal) => return Ok(Err(refusal)),
+        // Bound to a named local: it must live to the end of the function, and only a
+        // budgeted run — token cap, money cap or both (AG-12) — acquires it at all.
+        let _serialised = match meter.capped() {
+            true => Some(meter.gate().lock().await),
+            false => None,
         };
-        let Prepared {
-            request,
-            clamp,
-            _serialised,
-        } = prepared;
-        let response = self.gateway.execute(&request).await?;
-        match Self::charge_response(response, meter, clamp) {
-            Ok(response) => Ok(Ok(response)),
-            Err(refusal) => Ok(Err(refusal)),
+        let spent = meter.spent();
+        if let Some(cap) = meter.budget()
+            && spent >= cap
+        {
+            return Ok(Err(Refusal::BudgetExhausted {
+                spent,
+                budget: cap,
+                cause: BudgetRefusal::Spent,
+            }));
         }
+        // AG-12: the money gate — the same floor-trigger as the token gate above, against
+        // the money ledger. A run with both caps stops on whichever is reached first; the
+        // token gate is checked first so a run that has exhausted both reports the token
+        // cap exactly as it did before money existed.
+        let money_spent = meter.money_spent();
+        if let Some(mcap) = meter.money_budget()
+            && money_spent >= mcap
+        {
+            return Ok(Err(Refusal::MoneyExhausted {
+                spent: money_spent,
+                budget: mcap,
+                cause: BudgetRefusal::Spent,
+                floor_cost: 0,
+                output_limit: None,
+            }));
+        }
+        // AG-12: a money cap needs a PRICE for whatever entry will serve this call. AG-8
+        // #155: the clamp probes the selection (`Gateway::selected_pricing`) and prices at
+        // the SERVING model's own rates, rather than the chain's worst case on every axis
+        // — a budgeted run on a chain whose primary is cheap can now spend what the
+        // primary's price affords, not what the dearest fallback would. The probe races
+        // health state (documented on the gateway side), and a failover to a dearer entry
+        // overshoots by the price spread. `None` — an unpriced serving model, an unknown
+        // chain, or no chain at all — FAILS CLOSED, before any money is spent: the gateway
+        // reports no cost for an unpriced model, so the cap would be blind to it. This is
+        // the pre-call twin of the post-call `Unmetered` refusal below, and a node failure
+        // for the same reason (re-driving the same chain refuses again). A free model
+        // declares an explicit zero price, which prices.
+        //
+        // Read for EVERY payload, not just `Chat`: the clamp below only applies to `Chat`,
+        // but an `Embed` against an unpriced chain is just as unmeasurable.
+        let rates = match meter.money_budget() {
+            None => None,
+            Some(_) => {
+                let pricing = if request.chain.is_some() {
+                    self.gateway.selected_pricing(request).await
+                } else {
+                    None
+                };
+                match pricing {
+                    Some(p) => Some(MoneyRates::from_pricing(&p)),
+                    None => {
+                        return Ok(Err(Refusal::Unpriced {
+                            chain: request.chain.clone(),
+                        }));
+                    }
+                }
+            }
+        };
+        // The SP-DATA-5 clamp. The gate immediately above is a FLOOR-TRIGGER — it
+        // refuses only once `spent` has ALREADY passed the cap — so without this a
+        // single call can overshoot by however much output the adapter allows when
+        // `max_tokens` is `None`. That is not one number; it is five different ones, and
+        // the survey below was re-read against the adapters rather than assumed, because
+        // an earlier version of this comment got two of the five wrong:
+        //
+        // - `openai_compat` (`openai_compat/mod.rs:73`, `:128`) is the only true
+        //   pass-through: the wire field is `skip_serializing_if = "Option::is_none"`, so
+        //   `None` OMITS it and the model's own maximum applies.
+        // - `anthropic` (`anthropic/mod.rs:155`, `:218`) and `bedrock`
+        //   (`bedrock/mod.rs:205`, `:271`) substitute their own `DEFAULT_MAX_TOKENS` of
+        //   1024 unconditionally.
+        // - `gemini` (`gemini.rs:636`, `:685`) builds `generationConfig` only when
+        //   `max_tokens.is_some() || temperature.is_some()`, and every producer here
+        //   sends `temperature: None` (`support.rs:500`, `support.rs:539`, and this
+        //   module's own selector request). So with `max_tokens: None` NO
+        //   `generationConfig` is sent at all and gemini's 1024 is never reached —
+        //   Gemini's own server-side default applies.
+        // - the local engine (`llama_cpp/mod.rs:398`, `:597`) does
+        //   `max_tokens.unwrap_or(default_max_tokens)`, which the chat builder sets to
+        //   512 (`:142`). `None` there means 512, not the model's maximum.
+        //
+        // Setting `max_tokens` replaces all five with one rule under our control: the
+        // call CANNOT return more output than the remaining budget affords.
+        //
+        // The DIRECTION of the change therefore differs by family, and it is not the
+        // split the design first recorded. Against a large cap the emitted value is the
+        // chain's own `max_output_tokens` (2048 to 8192 across the shipped example
+        // catalog and presets), so the
+        // clamp WIDENS on `anthropic`, `bedrock` and the local engine — all three of
+        // which substitute a small constant for `None` — and NARROWS on `openai_compat`
+        // and `gemini`, where `None` meant the model's or the provider's own maximum. The
+        // design's §6 records both directions as accepted costs, with the alternative
+        // that was rejected. The run's TOTAL is bounded either way, which is the property
+        // this exists for; only the per-call shape moves.
+        //
+        // What this does NOT do is eliminate the overshoot, and the distinction is the
+        // whole reason the design argues for a pessimistic estimate. With
+        // `max_tokens = remaining − est_input`, the real total is
+        // `actual_input + output ≤ actual_input + (remaining − est_input)`, which
+        // exceeds `remaining` by exactly `actual_input − est_input`. So the residual is
+        // the ESTIMATE's error, biased toward refusing early because
+        // `gateway::estimate_input_tokens_pessimistic` divides by 3 and counts every part
+        // that goes on the wire, which over-counts on the JSON-heavy prompts this
+        // orchestrator actually sends. Bounded and biased safe, not zero.
+        //
+        // "Biased toward refusing early" carries a SCRIPT assumption, and it is worth
+        // naming because nothing else in the code does. The estimate is
+        // `ceil(UTF-8 BYTES / 3)`, and three bytes per token is an over-count only where
+        // a token is worth three or more bytes — Latin-script text, where a byte is a
+        // character. It used to be `chars / 3`, which under-counted CJK by a factor of
+        // three (3 bytes per character, tokenizing near 1 token PER character), and
+        // counting bytes closes most of that: 3 bytes/3 lands at ~1 token per CJK
+        // character, which is roughly the truth rather than a third of it. The margin is
+        // thinner there than on Latin text and the sign can still flip on scripts that
+        // tokenize worse than one token per character, so the §4 residual
+        // (`actual_input − est_input`) is not guaranteed non-negative on non-Latin input.
+        // The AC11 `tracing::warn!` below is the measurement of what is left, and a real
+        // tokenizer (design §8) is the fix. (The byte count arrived with the estimator
+        // unification — see the tombstone above `ClampRecord` — so this paragraph is the
+        // one place that records the improvement it brought as a side effect.)
+        //
+        // Only for a budgeted run (a token cap, a money cap or both), and only for `Chat`:
+        // `Embed`/`Stt` have no `max_tokens` to set, so they fall through to the
+        // pre-existing floor-trigger behaviour unchanged. A run with neither cap never even
+        // computes the estimate — the additivity guarantee the whole pre-SP-DATA-5 suite
+        // rests on.
+        //
+        // The request is CLONED and the clone modified: `dispatch_metered` takes a
+        // `&InferenceRequest` and the caller's copy must not change under it. That is
+        // safe for the memo fence because every determinism key covers the SEMANTIC
+        // inputs and none of them covers a transport parameter: `support::input_hash`
+        // hashes `{chain}|{payload}`, `agent_input_hash` hashes
+        // `{chain}|{system}|{messages}|{tools}`, and the selector hashes
+        // `{chain}|{system,user}`. `max_tokens` appears in none of the three, so a call
+        // whose clamp differs between drives still hashes identically and replays from
+        // its memo rather than raising `DeterminismViolation`.
+        let clamped;
+        let mut clamp: Option<ClampRecord> = None;
+        let request = match (meter.capped(), &request.payload) {
+            (true, Payload::Chat { .. }) => {
+                // ONE estimate, computed by the GATEWAY's estimator over the very payload
+                // that is about to be dispatched — not a second one of the orchestrator's
+                // own. The tombstone above `ClampRecord` records the function this
+                // replaced and the defect that made two numbers unacceptable; the short
+                // version is that everything below reasons about the set
+                // `{ m : m.context_window >= est }` being the set selection draws from,
+                // and that is a claim about ONE `est`.
+                //
+                // `&request.payload` and not the destructured parts: `Gateway::execute`
+                // estimates `&request.payload` too (`engine/execute.rs`), and the clone
+                // this block goes on to make differs from it only in `max_tokens`, which
+                // the `Chat` arm of the estimator does not read. So the figure here is
+                // the figure the `ContextWindowGate` will judge this request by, by
+                // construction rather than by agreement.
+                //
+                // `u32`, as the accessor wants it. The saturation the old `u64` sum
+                // needed at the accessor boundary is now inside the estimator, which
+                // saturates to `u32::MAX` on a payload too large to count — safe in the
+                // only direction that matters, because it can only ask for a LARGER
+                // window than the truth and so shrink the serving set.
+                let est_u32 = gateway::estimate_input_tokens_pessimistic(&request.payload);
+                let est = u64::from(est_u32);
+                // `cap - spent` cannot underflow while the gate at the top of this
+                // function stands: it returned when `spent >= cap`, reading the same two
+                // values (`cap` from `meter.budget()`, a plain field read, and this same
+                // `spent` local). The gate is the ONLY thing keeping that true, so this
+                // subtraction is written to do two different jobs depending on the
+                // build, and both are deliberate.
+                //
+                // In a DEBUG build the `debug_assert!` panics with a message naming the
+                // cause, which is what makes removing or reordering the gate loud rather
+                // than silently absorbed: delete the gate and every budget-producer test
+                // that drives past the cap reddens on this `debug_assert!`'s own message,
+                // plus two that do not touch it —
+                // `a_non_chat_payload_is_gated_but_not_clamped` (the one payload the
+                // clamp skips, so the gate is all that is left) and
+                // `spending_exactly_the_cap_stops_the_run` (whose reason assertion tells
+                // the gate's message from the floor's). Stated as a property rather than
+                // a count: the count moved the last two times a budget test was added,
+                // and a stale number in a load-bearing comment is worse than no number.
+                //
+                // In a RELEASE build there is no tripwire to rely on — the workspace
+                // profile sets no `overflow-checks`, so a plain `cap - spent` would WRAP
+                // to something near `u64::MAX` and sail past the floor into a dispatch
+                // that should have been refused. `checked_sub` fails CLOSED instead: the
+                // impossible case refuses the call, which is the same answer the gate
+                // would have given. That is the whole point of not writing
+                // `saturating_sub` here — a saturating subtraction would produce 0 and
+                // refuse too, but SILENTLY, in debug as well, and the gate's removal
+                // would then be invisible to the suite.
+                // (AG-12: the token half now sits under `match meter.budget()`, because a
+                // money-only run reaches this block with no token cap at all.)
+                let token_allowance = match meter.budget() {
+                    Some(cap) => {
+                        debug_assert!(
+                            spent <= cap,
+                            "the `spent >= cap` gate was bypassed or reordered: spent {spent} > cap {cap}"
+                        );
+                        let Some(remaining) = cap.checked_sub(spent) else {
+                            return Ok(Err(Refusal::BudgetExhausted {
+                                spent,
+                                budget: cap,
+                                cause: BudgetRefusal::Spent,
+                            }));
+                        };
+                        // `saturating_sub` on the ESTIMATE is a different matter and is
+                        // load-bearing: `est` genuinely can exceed what is left, for a long
+                        // prompt against a nearly spent budget, and a plain subtraction there
+                        // would wrap to an enormous allowance — a clamp WIDER than the cap,
+                        // which is worse than no clamp at all.
+                        let allowance = remaining.saturating_sub(est);
+                        if allowance < orchestrator_core::MIN_OUTPUT_TOKENS {
+                            // Below the floor, refuse rather than clamp — and refuse BEFORE the
+                            // call, so no input tokens are spent on a reply that would arrive
+                            // truncated mid-sentence and flow downstream as work product. This
+                            // is the EXISTING durable pause, not a new refusal kind: the
+                            // operator's recovery (`torii run wake --budget-tokens N`) is
+                            // already built and already documented.
+                            return Ok(Err(Refusal::BudgetExhausted {
+                                spent,
+                                budget: cap,
+                                cause: BudgetRefusal::BelowFloor {
+                                    allowance,
+                                    est_input: est,
+                                    // The BUDGET allowance alone fell under the floor — no model
+                                    // bound was consulted to reach this point, so there is no
+                                    // window to blame and a cap raise genuinely is the remedy.
+                                    window: None,
+                                    // Same reason: neither model bound has been read yet, so
+                                    // there is nothing here that could tie.
+                                    output_limit_ties: false,
+                                },
+                            }));
+                        }
+                        Some(allowance)
+                    }
+                    None => None,
+                };
+                // AG-12: the MONEY half of the clamp — the token clamp's arithmetic, priced.
+                //
+                // `remaining` micro-dollars, less what the call costs before it emits
+                // anything (the per-request fee plus the pessimistic input estimate at the
+                // chain's worst-case input price, both rounded UP), buys
+                // `left / output_price` output tokens, rounded DOWN. So the call's real
+                // cost is at most `remaining` plus `(actual_input − est_input) × input_price`
+                // — the token clamp's own residual, priced — plus under one micro-dollar of
+                // rounding in the gateway's float total. Bounded and biased safe, exactly
+                // as the token clamp is; and it uses the SAME `est` the token half and the
+                // gateway's `ContextWindowGate` use.
+                //
+                // Below `MIN_OUTPUT_TOKENS` it refuses on the floor — the same durable
+                // pause, so a money-capped run can pause with `spent < cap` too.
+                let money = match (meter.money_budget(), &rates) {
+                    (Some(mcap), Some(rates)) => {
+                        debug_assert!(
+                            money_spent <= mcap,
+                            "the money gate was bypassed or reordered: spent {money_spent} > cap {mcap}"
+                        );
+                        let reserved = rates.reserved(est);
+                        let floor_cost = reserved.saturating_add(rates.floor_reply());
+                        // `checked_sub` fails CLOSED in release for the reason the token
+                        // half gives; `saturating_sub` on the reservation is load-bearing
+                        // (a long prompt can cost more than is left).
+                        let Some(remaining) = mcap.checked_sub(money_spent) else {
+                            return Ok(Err(Refusal::MoneyExhausted {
+                                spent: money_spent,
+                                budget: mcap,
+                                cause: BudgetRefusal::Spent,
+                                floor_cost,
+                                output_limit: None,
+                            }));
+                        };
+                        // A reservation larger than what is left affords NOTHING —
+                        // explicitly, not via `saturating_sub` to 0: at a zero output
+                        // price `affordable_output(0)` is unlimited, and the call would
+                        // go out with its input cost alone past the cap (AG-12 review).
+                        let affordable = match remaining.checked_sub(reserved) {
+                            Some(left) => rates.affordable_output(left),
+                            None => 0,
+                        };
+                        if affordable < orchestrator_core::MIN_OUTPUT_TOKENS {
+                            return Ok(Err(Refusal::MoneyExhausted {
+                                spent: money_spent,
+                                budget: mcap,
+                                cause: BudgetRefusal::BelowFloor {
+                                    allowance: affordable,
+                                    est_input: est,
+                                    window: None,
+                                    output_limit_ties: false,
+                                },
+                                floor_cost,
+                                output_limit: None,
+                            }));
+                        }
+                        Some((affordable, mcap, floor_cost))
+                    }
+                    _ => None,
+                };
+                // The budget term the rest of the clamp works with: the tighter of the two
+                // caps. On a token-only run this IS the token allowance, unchanged. One of
+                // the two is always present here — the arm is entered only when a cap is
+                // set, and a money cap without a price already returned `Unpriced` — so the
+                // `u64::MAX` fallback is unreachable and would in any case be bounded by
+                // the model ceiling below rather than sent.
+                let allowance = match (token_allowance, money.map(|(a, ..)| a)) {
+                    (Some(t), Some(m)) => t.min(m),
+                    (t, m) => t.or(m).unwrap_or(u64::MAX),
+                };
+                // The MODEL's own output limit, which the allowance knows nothing
+                // about. `allowance` is a pure budget figure: for any realistic
+                // whole-run cap it is far larger than any model's maximum output, and
+                // the providers do not shrug that off — Anthropic answers a 400
+                // `invalid_request_error`, and every adapter here forwards `max_tokens`
+                // verbatim. Without this bound, setting a budget would hard-FAIL the
+                // first call of a run that succeeds unbudgeted: the clamp causing the
+                // failure it exists to prevent.
+                //
+                // `None` (an unknown chain, or one with no resolvable models) means "no
+                // ceiling from here" — a missing catalog entry must not silently truncate
+                // every reply, and the budget allowance still bounds the call. The
+                // deleted `over_budget` treated an unknown window the same way, and this
+                // is now the LAST place that convention lives: the gateway's
+                // `ContextWindowGate` has no unknown-window case at all, because it reads
+                // a resolved candidate's non-optional `ModelConfig.context_window`.
+                //
+                // It is a `min` over the CHAIN, which has a cost §6 records: on a
+                // HETEROGENEOUS fallback chain the weakest entry's limit binds from the
+                // very first call, however much budget remains. A budgeted run on
+                // [gpt-4o 16384, small-fallback 4096] gets 4096-token replies on the
+                // primary throughout, where the same run unbudgeted would get 16384.
+                // That is the price of setting `max_tokens` before selection, and it is
+                // paid deliberately: a request that fails over lands on a different
+                // entry, and a value the fallback would reject turns a survivable
+                // failover into a hard 400.
+                //
+                // A ceiling of `Some(0)` would emit `max_tokens: Some(0)` — "generate
+                // nothing" — and is NOT special-cased here. It is rejected one layer
+                // down instead: `collect_validation_errors` refuses a model with
+                // `max_output_tokens == 0`, because zero output is broken for every
+                // reader of that field and not just this one. Deliberately not widened
+                // to "ignore any ceiling below MIN_OUTPUT_TOKENS" — that would send an
+                // over-large `max_tokens` to a model whose limit is genuinely small,
+                // which is the case the floor-before-ceiling ordering exists to serve.
+                // The residual is the documented unchecked `Gateway::new` /
+                // `update_config` path, which validates nothing at all.
+                //
+                // **The output limit is not the only model bound, and on its own it is
+                // not enough.** A provider enforces `prompt + max_tokens <=
+                // context_window` as well, and the unbudgeted path never trips that
+                // because `max_tokens: None` is OMITTED from the wire entirely
+                // (`openai_compat/convert.rs`'s `skip_serializing_if`), so the sum is
+                // never formed. Bounding only by `max_output_tokens` therefore
+                // reintroduces the very regression the paragraph above describes, by the
+                // other route: a long-prompt call that succeeds unbudgeted hard-FAILS
+                // once a budget is set. Worse than the output-limit case, because it
+                // arrives as a `NodeFailed` rather than a budget pause — `torii run wake
+                // --budget-tokens N` cannot recover it and the operator's only remedy is
+                // to drop the budget.
+                //
+                // Not hypothetical: the shipped presets are `8192 / 4096`
+                // (`gateway/src/catalog/presets.rs`), so any prompt past ~4096 tokens is
+                // in this territory, and SP-6 s4 bounds ONE `## Context` section at
+                // 32 KiB — ~10.9k tokens by itself under `chars/3`. Found by the
+                // whole-slice review, which reproduced the provider's 400 against a
+                // double applying the documented sum rule.
+                //
+                // `est` is subtracted rather than the real prompt count for the reason
+                // the whole clamp uses it: the real count is not known until the response
+                // comes back, and `est` is biased HIGH, so this bound errs toward asking
+                // for less. Same `None` handling as the output limit — an unknown chain
+                // yields no bound from here rather than a silent truncation.
+                //
+                // **The window it subtracts from is the smallest one that can SERVE this
+                // request, not the chain's smallest — and the difference is a whole
+                // slice.** `min_context_window(chain)` was safe, because a value fitting
+                // the weakest entry fits every entry, and far too strong: on a
+                // `[128k, 8k]` chain a 20k prompt gave `8192 − 20000`, `saturating_sub`
+                // floored it at 0, the floor check below refused — and it refused HERE,
+                // inside the orchestrator, before `Gateway::execute` was called at all.
+                // So SP-7a's `ContextWindowGate`, which admits the 128k entry and serves
+                // the request, never ran on any budgeted run. Two components disagreed
+                // about one request and the upstream one won.
+                //
+                // `min_serving_context_window(chain, est)` folds the min over exactly the
+                // candidates the gate admits (`window >= est`). Selection can only return
+                // a member of that set, and every member is at least the minimum over it,
+                // so the bound is safe for whichever candidate wins WITHOUT knowing which
+                // — the property the chain minimum bought by being needlessly pessimistic.
+                // The accessor's own doc carries the full argument, including why
+                // bounding by the chain's LARGEST window was rejected.
+                //
+                // **"Exactly the candidates the gate admits" is a claim about ONE `est`,
+                // and it shipped false for a day.** The clamp had its own estimator and it
+                // returned a bigger number than the gate's on ASCII text, so its serving
+                // set was a strict SUBSET of the set selection drew from and both bullets
+                // above failed — either the subset was empty and no window term was
+                // contributed at all, or it excluded the small candidate that then won.
+                // The tombstone above `ClampRecord` has the arithmetic. `est` is now the
+                // gate's own figure from the gate's own function, which is why the two
+                // sets are the same set rather than two sets that agree in testing.
+                //
+                // **`None` here means nothing in the chain can serve the request, and it
+                // must contribute NO window term** — not a zero, which would trip the
+                // floor below and re-create the early refusal this change exists to
+                // remove. The `(a, b) => a.or(b)` arm is what delivers that: with the
+                // output limit `Some` and the window `None` the ceiling is the output
+                // limit alone, the call proceeds, and the GATE refuses it — naming each
+                // candidate's own window, which is a diagnosis the clamp cannot produce.
+                // That handover is the design's choice, not a fallback: the clamp's
+                // `BelowFloor` is budget-flavoured and names a cap raise, and a cap raise
+                // has never been able to make a prompt fit a window.
+                //
+                // `est_u32` is passed straight through — the estimator returns a `u32`, so
+                // there is no conversion here to get wrong any more. Its own saturation to
+                // `u32::MAX` on an uncountable payload is documented at the estimator and
+                // errs the safe way: a larger `est` shrinks the serving set and shrinks
+                // the bound. Reaching it takes a prompt of some 12.9 billion bytes, at
+                // which point the set is empty for every `context_window` short of
+                // `u32::MAX` itself and the refusal is the gate's. A config that literally
+                // declared `u32::MAX` would keep that entry with a window term of 0 and
+                // refuse on the floor below, which is also correct — nothing is dispatched
+                // either way.
+                //
+                // `saturating_sub` on the next line is now UNREACHABLE saturation: every
+                // window in the serving set satisfies `w >= est_u32` by construction, so
+                // the subtraction is always exact. Kept rather than swapped for `-`
+                // because a plain subtraction would panic in debug and WRAP in release
+                // (the workspace profile sets no `overflow-checks`) if the accessor's
+                // filter were ever loosened, and a wrapped window term is an enormous
+                // `max_tokens` sent at a model that cannot take it.
+                //
+                // `binding_window` carries the RAW serving window when the window term is
+                // what produced the ceiling, and it exists purely so the refusal below can
+                // be truthful. Without it the two very different situations — "your cap is
+                // too small" and "the smallest model that can hold this prompt has no room
+                // left for a reply" — reach the operator in identical budget wording, and
+                // only one of them is fixed by the `torii run wake --budget-tokens N` that
+                // wording names. A tie counts as window-bound: when both terms land on the
+                // same figure the window is a true cause of the refusal, and the window is
+                // the half a cap raise cannot move.
+                let (ceiling, binding_window, output_limit_ties) = match request.chain.as_deref() {
+                    Some(chain) => {
+                        let out = self.gateway.min_max_output_tokens(chain).await;
+                        let min_win = self
+                            .gateway
+                            .min_serving_context_window(chain, est_u32)
+                            .await;
+                        let window = min_win.map(|w| w.saturating_sub(est_u32));
+                        let ceiling = match (out, window) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                        let binding = match (ceiling, window, min_win) {
+                            (Some(c), Some(term), Some(raw)) if term == c => Some(raw),
+                            _ => None,
+                        };
+                        // A tie is the window binding AND the output limit landing on the
+                        // same figure. Recorded separately from `binding` because the tie
+                        // does not change WHICH arm reports the refusal — the window arm
+                        // is still the least-misdirecting one — only what that arm has to
+                        // say about the remedy, since clearing the window half of a tie
+                        // leaves the output half binding.
+                        let ties = binding.is_some() && out == ceiling;
+                        (ceiling, binding, ties)
+                    }
+                    None => (None, None, false),
+                };
+                // The floor again, now against the bound that will ACTUALLY be emitted.
+                // The check above tests the budget allowance alone, which is the right
+                // question for "has this run got enough left"; this one catches the case
+                // where the run has budget to spare but the MODEL cannot fit a useful
+                // reply beside the prompt. Without it a window term of 0 (a prompt at or
+                // past the whole context window) would emit `max_tokens: Some(0)` —
+                // "generate nothing" — which the paragraph above rules out for the output
+                // limit and which is no more acceptable here.
+                //
+                // Deliberately a refusal rather than "ignore a ceiling under the floor":
+                // ignoring it sends an over-large `max_tokens` at a model that cannot
+                // take it, which is the 400 this whole block exists to avoid.
+                //
+                // `window` is threaded through so the refusal can name the term that
+                // actually bound it. This USED to be recorded here as a known gap — the
+                // message read as a budget problem whatever the cause and named a raise
+                // that could not help — which was survivable while SP-DATA-5 shipped
+                // alone and stopped being so when SP-7a deleted the orchestrator's
+                // pre-dispatch window halt: that halt used to fire FIRST on a budgeted
+                // run and fail the node with a window message, so this arm is now the
+                // only thing an over-window budgeted run ever sees.
+                if ceiling.is_some_and(|c| u64::from(c) < orchestrator_core::MIN_OUTPUT_TOKENS) {
+                    let cause = BudgetRefusal::BelowFloor {
+                        allowance: ceiling.map_or(allowance, u64::from),
+                        est_input: est,
+                        window: binding_window,
+                        output_limit_ties,
+                    };
+                    // Reported against the TOKEN cap whenever there is one — exactly as
+                    // before AG-12 — and against the money cap only on a money-only run.
+                    // The `(cap, _)` arm's `unwrap_or(0)` is unreachable for the reason
+                    // given at `allowance` above.
+                    //
+                    // On a money-only run with NO binding window the ceiling is the
+                    // chain's output limit itself (`ceiling = min(out, window)` and the
+                    // window did not bind), and the refusal says so rather than quoting a
+                    // money figure a raise could already satisfy.
+                    let output_limit = match binding_window {
+                        None => ceiling,
+                        Some(_) => None,
+                    };
+                    return Ok(Err(match (meter.budget(), money) {
+                        (None, Some((_, mcap, floor_cost))) => Refusal::MoneyExhausted {
+                            spent: money_spent,
+                            budget: mcap,
+                            cause,
+                            floor_cost,
+                            output_limit,
+                        },
+                        (cap, _) => Refusal::BudgetExhausted {
+                            spent,
+                            budget: cap.unwrap_or(0),
+                            cause,
+                        },
+                    }));
+                }
+                let mut r = request.clone();
+                if let Payload::Chat { max_tokens, .. } = &mut r.payload {
+                    // NEVER widen: a caller's own limit wins whenever it is lower. A
+                    // clamp that could RAISE a caller's ceiling is the same defect as a
+                    // tool that supplies argv and thereby widens its own sandbox policy,
+                    // which SP-4 s4 spent a slice ruling out. Every orchestrator
+                    // producer passes `None` today, so this guards a future caller
+                    // rather than a present one.
+                    //
+                    // `u32::MAX` on an allowance too large for the `u32` field: this is
+                    // saturation of the u64→u32 conversion ONLY, not a claim that
+                    // `u32::MAX` is ever emitted. The `min` with `ceiling` on the next
+                    // line is what actually bounds it whenever the chain resolves, and a
+                    // budget with more than 4 billion tokens left is not the case the
+                    // budget half exists to constrain anyway.
+                    let want = u32::try_from(allowance).unwrap_or(u32::MAX);
+                    let want = ceiling.map_or(want, |limit| want.min(limit));
+                    // Bound before it is stored, rather than read back out of
+                    // `max_tokens` afterwards: the signals below need this number and
+                    // reading it back would need an `expect` on an `Option` this line
+                    // just filled.
+                    let emitted = max_tokens.map_or(want, |caller| caller.min(want));
+                    *max_tokens = Some(emitted);
+                    clamp = Some(ClampRecord {
+                        allowance,
+                        emitted: u64::from(emitted),
+                        est_input: est,
+                    });
+                }
+                clamped = r;
+                &clamped
+            }
+            _ => request,
+        };
+        let response = self.gateway.execute(request).await?;
+        let Some(usage) = &response.usage else {
+            if meter.capped() {
+                return Ok(Err(Refusal::Unmetered {
+                    model: response
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| "<unknown>".to_string()),
+                }));
+            }
+            // Unbudgeted and unmetered: nothing to charge, nothing to gate.
+            return Ok(Ok(response));
+        };
+        // The clamp's two diagnostics, and they say DIFFERENT things: the first that our
+        // budget cut a reply short, the second that our estimate of the input was low.
+        //
+        // Both are `tracing` records and neither is a journal event — a decision, not a
+        // deferral (design §5.4). They describe our own ESTIMATOR, not run state:
+        // nothing folds them, no resume depends on them, and no operator decision keys
+        // on them. A journal event would make them durable FORMAT — a `FORMAT_VERSION`
+        // concern, a fold arm, and a row on every clamped call of every budgeted run —
+        // to carry what the ledger already implies, since `usage` is journaled and the
+        // allowance is recomputable from the fold. They earn their place by being cheap.
+        //
+        // Both live inside this `if let` because both are statements ABOUT the clamp.
+        // Hoisting either out would make every unbudgeted call — every pre-SP-DATA-5
+        // run in the system — report against an estimate that was never made, which is
+        // the additivity guarantee broken in the log rather than in the request.
+        if let Some(clamp) = &clamp {
+            if u64::from(usage.output_tokens) >= clamp.emitted {
+                // The reply stopped AT the limit we imposed, so it was almost certainly
+                // cut short rather than finished. Inferred from the token count because
+                // `InferenceResponse` carries no finish reason — only a streaming chunk
+                // does — so this is the available signal, not the ideal one.
+                //
+                // Compared against `emitted` and not `allowance`: `emitted` is what the
+                // provider was actually told, and on any chain whose model limit is
+                // below the allowance (the common case for a large cap) a reply can
+                // never reach `allowance` at all, so keying on that would report nothing
+                // on exactly the runs where replies get truncated. Both numbers are
+                // logged so the reader can tell WHICH bound bit: equal means the budget
+                // truncated this reply, `emitted < allowance` means the model's own
+                // limit (or a caller's own `max_tokens`) did and the budget merely did
+                // not prevent it.
+                //
+                // `>=` rather than `==` is fail-loud: a provider that reported one token
+                // more than it was allowed should still surface here, not fall silently
+                // between the two comparisons.
+                tracing::info!(
+                    max_tokens = clamp.emitted,
+                    allowance = clamp.allowance,
+                    output_tokens = u64::from(usage.output_tokens),
+                    "budget clamp bit: the reply stopped at the clamped output limit"
+                );
+            }
+            if u64::from(usage.input_tokens) > clamp.est_input {
+                // The residual overshoot the design's §4 bounds, and the reason the
+                // claim is "bounded and biased safe" rather than "eliminated": the total
+                // exceeds the remaining budget by exactly `actual_input − est_input`.
+                // Emitted so that term is MEASURABLE in production instead of assumed —
+                // the provider reports the real input count at the same chokepoint that
+                // made the estimate, which is the only feedback loop a `chars / 3`
+                // heuristic can have.
+                tracing::warn!(
+                    estimated = clamp.est_input,
+                    actual = u64::from(usage.input_tokens),
+                    "budget clamp under-estimated the input; the cap may be exceeded by \
+                     the difference"
+                );
+            }
+        }
+        meter.record(u64::from(usage.total_tokens));
+        // AG-12: charge the call's priced cost to the money meter — the SAME integer the
+        // producer journals (`content::cost_micro_usd` via `Fold::recorded_usage`). No
+        // usable USD cost under a money cap fails closed, after the tokens above are
+        // charged: the provider has been paid, and the token ledger should know it even
+        // though the money ledger cannot.
+        if meter.money_budget().is_some() {
+            match response
+                .actual_cost
+                .as_ref()
+                .and_then(super::content::cost_micro_usd)
+            {
+                Some(micro) => meter.record_money(micro),
+                None => {
+                    return Ok(Err(Refusal::Uncosted {
+                        model: response
+                            .model
+                            .clone()
+                            .unwrap_or_else(|| "<unknown>".to_string()),
+                    }));
+                }
+            }
+        }
+        Ok(Ok(response))
     }
 
     /// #205: the streaming sibling of [`dispatch_metered`](Self::dispatch_metered).
@@ -764,6 +1404,16 @@ impl Executor {
     /// stream, so callers journal a streamed turn exactly like a unary one
     /// (chunks are never journaled). Only the agent ReAct turn dispatches
     /// here; no other producer streams.
+    ///
+    /// [`dispatch_metered`](Self::dispatch_metered) keeps its own inline copy
+    /// of the gate/clamp/charge rather than calling
+    /// [`prepare_metered`](Self::prepare_metered): it is awaited under the
+    /// LOOPEST nesting in the executor (drive → loop → body → node →
+    /// dispatch → gateway), and an extra nested future layer there overflowed
+    /// CI test threads. The streamed path is shallow (a two-turn agent) and
+    /// shares the helpers. Two copies is worse than one, so the drift guard
+    /// is behavioural: a streamed budget refusal test pins the streamed half
+    /// to the same verdict as the unary one.
     pub(super) async fn dispatch_metered_stream(
         &self,
         run: RunId,
@@ -772,12 +1422,7 @@ impl Executor {
         request: &InferenceRequest,
         meter: &Meter<'_>,
     ) -> Result<Result<InferenceResponse, Refusal>, GatewayError> {
-        // The prepare future is HEAP-BOXED: dispatch is awaited under deep
-        // executor nesting (drive -> loop -> body -> node -> dispatch ->
-        // gateway), and an extra nested future layer here pushed a marginal
-        // test thread past its stack on CI. Boxing keeps the stack profile
-        // of the pre-#205 single dispatch.
-        let prepared = match Box::pin(self.prepare_metered(request, meter)).await {
+        let prepared = match self.prepare_metered(request, meter).await {
             Ok(prepared) => prepared,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -977,13 +1622,15 @@ impl Executor {
         })
     }
 
-    /// The budget gate + clamp half of [`dispatch_metered`](Self::dispatch_metered)
-    /// and [`dispatch_metered_stream`](Self::dispatch_metered_stream), shared
-    /// so the two dispatch shapes cannot drift on what refuses or clamps a
-    /// call. Returns the dispatch-ready request (cloned, never the caller's)
-    /// and the clamp record the charge half reports against. The serialisation
-    /// guard rides along so the check→dispatch→charge sequence stays atomic
-    /// under a budget.
+    /// The budget gate + clamp half of
+    /// [`dispatch_metered_stream`](Self::dispatch_metered_stream) ONLY. It
+    /// mirrors the same block in [`dispatch_metered`](Self::dispatch_metered)
+    /// rather than sharing it — see that function's doc for the stack-depth
+    /// reason — and the behavioural guard against drift is a streamed budget
+    /// refusal test, not construction. Returns the dispatch-ready request
+    /// (cloned, never the caller's) and the clamp record the charge half
+    /// reports against. The serialisation guard rides along so the
+    /// check→dispatch→charge sequence stays atomic under a budget.
     async fn prepare_metered<'a>(
         &self,
         request: &InferenceRequest,
@@ -1561,11 +2208,14 @@ impl Executor {
     }
 
     /// One completed call's post-response accounting (the charge half of the
-    /// metered chokepoint): validate the provider reported usage under a budget,
-    /// emit the clamp diagnostics, and charge the token + money meters. Shared by
-    /// the unary and streamed dispatch shapes so streaming can neither bypass the
-    /// gate nor under/over-charge beside it. Returns `Err(refusal)` for the two
-    /// post-call refusals (unmetered under a budget, uncosted under a money cap).
+    /// streamed metered chokepoint): validate the provider reported usage under
+    /// a budget, emit the clamp diagnostics, and charge the token + money
+    /// meters. The unary shape charges inline in
+    /// [`dispatch_metered`](Self::dispatch_metered) (stack parity with the
+    /// pre-#205 single dispatch) — this twin mirrors it so the streamed path
+    /// can neither bypass the gate nor under/over-charge beside it. Returns
+    /// `Err(refusal)` for the two post-call refusals (unmetered under a
+    /// budget, uncosted under a money cap).
     fn charge_response(
         response: InferenceResponse,
         meter: &Meter<'_>,
