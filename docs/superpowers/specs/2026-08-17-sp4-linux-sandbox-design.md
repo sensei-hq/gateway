@@ -180,10 +180,22 @@ allowed); no read-confinement / cgroups / syscall-hardening beyond network egres
   "linux")'.dependencies]` so macOS never builds them; `seccompiler` (pure-Rust) over a
   `libseccomp` C dependency.
 
+**⚠️ AMENDED (AG-8 #156) — `Hosts` is now precisely enforced.** The §4.1 pseudocode above
+(`Hosts(_) => None`, coarse allow-all) is superseded: `Hosts` runs through a per-sandbox CONNECT
+egress proxy with deny-rest — landlock `ConnectTcp` restricted to the proxy's ephemeral port
+(+ ephemeral `BindTcp`), and a TCP-only seccomp filter (non-TCP IP sockets / AF_PACKET /
+io_uring → EPERM), with the child steered via `HTTP(S)_PROXY` and a cleared `NO_PROXY`. A
+child-hook self-test proves the net rule is enforced (kernel without the network ABI ⇒
+refuse-loud). Residual: landlock mediates ports, not addresses (any address on the proxy's
+ephemeral port is landlock-allowed; that port listens only on loopback, so others are dead).
+§4.3/§4.5/`§6` below are superseded accordingly — the network section now reads "Deny via
+seccomp; Hosts via proxy + landlock/seccomp deny-rest; Any unfiltered".
+
 ## 6. Deferred (stated)
 
 - **Precise network host allowlists** (`Hosts` stays coarse allow-all both platforms — needs an
-  egress proxy or per-connection policy).
+  egress proxy or per-connection policy). **[SUPERSEDED by AG-8 #156 — see the amendment above;
+  the egress proxy landed.]**
 - **Read-confinement** (broad file-read is allowed so a binary can start); **syscall-hardening**
   beyond IP egress (a general seccomp deny-list); **cgroups** (finer cpu/mem than rlimits).
 - **BSD `pledge`/`unveil`**; a **`shell` reconciler** (in-doubt auto-resume — shared with the
