@@ -494,4 +494,72 @@ mod tests {
         assert!(!response.content.unwrap().is_empty());
         assert!(response.usage.is_some());
     }
+
+    // gh#207: no baked-in fallback model — a call with no `model` is a
+    // clear `InvalidRequest`, never the (unpublished-era) default id.
+    fn keyed_config() -> RouterConfig {
+        RouterConfig {
+            adapter: None,
+            url: "http://127.0.0.1:9".into(),
+            api_key_env: None,
+            api_key: Some("test-key".into()),
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: Some(1000),
+            headers: std::collections::HashMap::new(),
+        }
+    }
+
+    fn assert_missing_model(err: &GatewayError) {
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(
+                    message.contains("anthropic"),
+                    "names the adapter: {message}"
+                );
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
+
+    fn none_chat() -> kernel::types::io::ChatRequest {
+        kernel::types::io::ChatRequest {
+            model: None,
+            messages: vec![Message::text(MessageRole::User, "Hello".to_string())],
+            system: None,
+            max_tokens: Some(64),
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let adapter = AnthropicAdapter::new().unwrap();
+        let err = adapter
+            .chat(&keyed_config(), &none_chat())
+            .await
+            .unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let adapter = AnthropicAdapter::new().unwrap();
+        let err = match adapter.chat_stream(&keyed_config(), &none_chat()).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected InvalidRequest, got Ok"),
+        };
+        assert_missing_model(&err);
+    }
 }

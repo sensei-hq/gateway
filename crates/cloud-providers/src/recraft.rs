@@ -246,4 +246,39 @@ mod tests {
             "expected Authentication error, got: {err:?}",
         );
     }
+
+    // gh#207: no baked-in fallback model — a call with no `model` is a
+    // clear `InvalidRequest`. The keyed config passes the auth check so
+    // the model check fires pre-network.
+
+    #[tokio::test]
+    async fn image_without_model_is_invalid_request() {
+        let adapter = RecraftAdapter::new().unwrap();
+        let config = RouterConfig {
+            adapter: None,
+            url: "http://127.0.0.1:9".into(),
+            api_key_env: None,
+            api_key: Some("test-key".into()),
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: Some(1000),
+            headers: std::collections::HashMap::new(),
+        };
+        let req = ImageRequest {
+            model: None,
+            prompt: "A cat".into(),
+            size: None,
+            quality: None,
+            style: None,
+            n: 1,
+        };
+        let err = adapter.generate_image(&config, &req).await.unwrap_err();
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(message.contains("recraft"), "names the adapter: {message}");
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
 }

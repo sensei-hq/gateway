@@ -301,4 +301,38 @@ mod tests {
         assert_eq!(videos[0].url, "https://cdn.klingai.com/video1.mp4");
         assert!((videos[0].duration.unwrap() - 5.0).abs() < f32::EPSILON);
     }
+
+    // gh#207: no baked-in fallback model — a call with no `model` is a
+    // clear `InvalidRequest`. The keyed config passes the auth check so
+    // the model check fires pre-network.
+
+    #[tokio::test]
+    async fn video_without_model_is_invalid_request() {
+        use kernel::adapters::capability::VideoModel;
+        let adapter = KlingAdapter::new().unwrap();
+        let config = RouterConfig {
+            adapter: None,
+            url: "http://127.0.0.1:9".into(),
+            api_key_env: None,
+            api_key: Some("test-key".into()),
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: Some(1000),
+            headers: std::collections::HashMap::new(),
+        };
+        let req = VideoRequest {
+            model: None,
+            prompt: "A cat".into(),
+            duration_secs: Some(5),
+            resolution: None,
+        };
+        let err = adapter.generate_video(&config, &req).await.unwrap_err();
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(message.contains("kling"), "names the adapter: {message}");
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
 }

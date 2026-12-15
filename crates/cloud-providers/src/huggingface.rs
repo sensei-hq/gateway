@@ -180,4 +180,74 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, GatewayError::Authentication { .. }));
     }
+
+    // gh#207: no baked-in fallback model (HF has no universal default —
+    // thousands of models) — a call with no `model` is a clear
+    // `InvalidRequest`. A wrong-class default here was the Llama chat id.
+
+    fn keyed_cfg() -> RouterConfig {
+        cfg("http://127.0.0.1:9", Some("test-key"))
+    }
+
+    fn assert_missing_model(err: &GatewayError) {
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(
+                    message.contains("huggingface"),
+                    "names the adapter: {message}"
+                );
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
+
+    fn none_chat() -> ChatRequest {
+        ChatRequest {
+            model: None,
+            messages: Vec::new(),
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let a = HuggingFaceAdapter::new().unwrap();
+        let err = a.chat(&keyed_cfg(), &none_chat()).await.unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let a = HuggingFaceAdapter::new().unwrap();
+        let err = match a.chat_stream(&keyed_cfg(), &none_chat()).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected InvalidRequest, got Ok"),
+        };
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn embed_without_model_is_invalid_request() {
+        use kernel::adapters::capability::EmbedModel;
+        let a = HuggingFaceAdapter::new().unwrap();
+        let req = EmbedRequest {
+            model: None,
+            texts: vec!["hi".into()],
+        };
+        let err = a.embed(&keyed_cfg(), &req).await.unwrap_err();
+        assert_missing_model(&err);
+    }
 }

@@ -355,4 +355,83 @@ mod tests {
             "expected Authentication error from typed chat path, got: {result:?}",
         );
     }
+
+    // gh#207: no baked-in fallback models — a call with no `model` is a
+    // clear `InvalidRequest` (chat/audio classes are distinct). The keyed
+    // config passes the auth check so the model check fires pre-network.
+
+    fn keyed_config() -> RouterConfig {
+        RouterConfig {
+            adapter: None,
+            url: "http://127.0.0.1:9".into(),
+            api_key_env: None,
+            api_key: Some("test-key".into()),
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: Some(1000),
+            headers: std::collections::HashMap::new(),
+        }
+    }
+
+    fn assert_missing_model(err: &GatewayError) {
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(message.contains("grok"), "names the adapter: {message}");
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let adapter = GrokAdapter::new().unwrap();
+        let req = kernel::types::io::ChatRequest {
+            model: None,
+            messages: vec![Message::text(MessageRole::User, "Hello".to_string())],
+            system: None,
+            max_tokens: Some(64),
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        };
+        let err = adapter.chat(&keyed_config(), &req).await.unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn stt_without_model_is_invalid_request() {
+        use kernel::adapters::capability::SttModel;
+        let adapter = GrokAdapter::new().unwrap();
+        let req = SttRequest {
+            model: None,
+            audio: vec![0xFF],
+            language: None,
+            format: "mp3".into(),
+        };
+        let err = adapter.transcribe(&keyed_config(), &req).await.unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn tts_without_model_is_invalid_request() {
+        use kernel::adapters::capability::TtsModel;
+        let adapter = GrokAdapter::new().unwrap();
+        let req = kernel::types::io::TtsRequest {
+            model: None,
+            text: "Hello".into(),
+            voice: None,
+            speed: None,
+            output_format: kernel::types::request::AudioFormat::Mp3,
+        };
+        let err = adapter.speak(&keyed_config(), &req).await.unwrap_err();
+        assert_missing_model(&err);
+    }
 }

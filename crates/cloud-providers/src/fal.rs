@@ -445,4 +445,67 @@ mod tests {
         let video = result.video.unwrap();
         assert_eq!(video.url, "https://fal.media/video1.mp4");
     }
+
+    // gh#207: no baked-in fallback models — a call with no `model` is a
+    // clear `InvalidRequest` (image/video classes are distinct). The keyed
+    // config passes the auth check so the model check fires pre-network.
+
+    fn keyed_config() -> RouterConfig {
+        RouterConfig {
+            adapter: None,
+            url: "http://127.0.0.1:9".into(),
+            api_key_env: None,
+            api_key: Some("test-key".into()),
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: Some(1000),
+            headers: std::collections::HashMap::new(),
+        }
+    }
+
+    fn assert_missing_model(err: &GatewayError) {
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(message.contains("fal"), "names the adapter: {message}");
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn image_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ImageModel;
+        let adapter = FalAdapter::new().unwrap();
+        let req = ImageRequest {
+            model: None,
+            prompt: "A cat".into(),
+            size: None,
+            quality: None,
+            style: None,
+            n: 1,
+        };
+        let err = adapter
+            .generate_image(&keyed_config(), &req)
+            .await
+            .unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn video_without_model_is_invalid_request() {
+        use kernel::adapters::capability::VideoModel;
+        let adapter = FalAdapter::new().unwrap();
+        let req = VideoRequest {
+            model: None,
+            prompt: "A cat".into(),
+            duration_secs: Some(5),
+            resolution: None,
+        };
+        let err = adapter
+            .generate_video(&keyed_config(), &req)
+            .await
+            .unwrap_err();
+        assert_missing_model(&err);
+    }
 }
