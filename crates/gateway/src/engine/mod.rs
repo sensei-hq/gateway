@@ -917,12 +917,34 @@ impl Gateway {
         for (id, router) in config.routers.iter_mut() {
             router.api_key = resolver(id);
         }
-        // A refreshed credential may fix an auth/credits lock on any of that
-        // router's endpoints, so clear its terminal locks — the model is
-        // eligible again next request. Timed (rate/quota) locks are unrelated
-        // to the key and are left intact. `model_lockout` is a separate,
-        // Arc-backed field, so this coexists with the `config` write guard.
-        for id in config.routers.keys() {
+        let ids: Vec<String> = config.routers.keys().cloned().collect();
+        self.clear_terminal_locks(&ids);
+    }
+
+    /// Refresh every router's bearer credential — the subscription-kind
+    /// channel (`RouterConfig::bearer_token`). Mirrors
+    /// [`Self::refresh_router_keys`] for the other slot: a `None` resolution
+    /// clears a stale bearer (the router switched back to the API-key
+    /// kind), and terminal locks clear exactly as for a refreshed key.
+    pub async fn refresh_router_bearer_tokens<F>(&self, resolver: F)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut config = self.config.write().await;
+        for (id, router) in config.routers.iter_mut() {
+            router.bearer_token = resolver(id);
+        }
+        let ids: Vec<String> = config.routers.keys().cloned().collect();
+        self.clear_terminal_locks(&ids);
+    }
+
+    /// Clear terminal (`Auth`/`Credits`) locks for the given routers: a
+    /// refreshed credential may fix such a lock, so the model is eligible
+    /// again next request. Timed (rate/quota) locks are unrelated to the
+    /// credential and are left intact. `model_lockout` is a separate,
+    /// Arc-backed field, so this coexists with the `config` write guard.
+    fn clear_terminal_locks(&self, router_ids: &[String]) {
+        for id in router_ids {
             self.model_lockout.clear_terminal_for_router(id);
         }
     }
