@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use crate::test_support::noop_chat_chain;
 
-fn test_config_with_noop() -> GatewayConfig {
+pub(super) fn test_config_with_noop() -> GatewayConfig {
     let mut routers = HashMap::new();
     routers.insert(
         "noop".to_string(),
@@ -63,7 +63,7 @@ fn test_config_with_noop() -> GatewayConfig {
     }
 }
 
-fn test_gateway() -> Gateway {
+pub(super) fn test_gateway() -> Gateway {
     let config = test_config_with_noop();
     let adapters = AdapterRegistry::new();
     let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
@@ -71,14 +71,14 @@ fn test_gateway() -> Gateway {
     Gateway::new(config, adapters, cb)
 }
 
-async fn register_noop(gw: &Gateway) {
+pub(super) async fn register_noop(gw: &Gateway) {
     use crate::adapters::RegisterInto;
     // NoopAdapter implements every capability trait + RegisterInto, so this
     // lands it in all six capability maps in one call.
     Arc::new(NoopAdapter).register_into(&gw.adapters).await;
 }
 
-fn chat_request() -> InferenceRequest {
+pub(super) fn chat_request() -> InferenceRequest {
     InferenceRequest {
         capability: Capability::TextChat,
         model: None,
@@ -115,7 +115,7 @@ fn chat_request() -> InferenceRequest {
 /// A GatewayConfig with a single "priced" router+model (`TextChat`, no
 /// chain, priced at $0.0008/1k input and $0.004/1k output), shared by the
 /// tests that assert on `Cost::from_usage x pricing` / persisted spend.
-fn priced_gateway_config() -> GatewayConfig {
+pub(super) fn priced_gateway_config() -> GatewayConfig {
     let mut routers = HashMap::new();
     routers.insert(
         "priced".to_string(),
@@ -164,7 +164,7 @@ fn priced_gateway_config() -> GatewayConfig {
 }
 
 /// A chat request pinned directly at the "priced" router/model (no chain).
-fn priced_chat_request() -> InferenceRequest {
+pub(super) fn priced_chat_request() -> InferenceRequest {
     InferenceRequest {
         capability: Capability::TextChat,
         model: Some("priced".to_string()),
@@ -201,7 +201,7 @@ fn priced_chat_request() -> InferenceRequest {
 /// Chat adapter that reports a fixed, non-trivial token usage (1000 in /
 /// 500 out), so callers can assert cost = usage x pricing (or persisted
 /// spend) without a live provider.
-struct UsageAdapter;
+pub(super) struct UsageAdapter;
 impl crate::adapters::capability::Model for UsageAdapter {
     fn id(&self) -> &str {
         "priced"
@@ -234,8 +234,8 @@ impl crate::adapters::capability::ChatModel for UsageAdapter {
 
 /// gh#208 — a `RerankModel` adapter returning a deterministic ranking:
 /// score decreases with index, so the ranked order is the input order.
-struct FakeReranker {
-    id: String,
+pub(super) struct FakeReranker {
+    pub(super) id: String,
 }
 
 impl crate::adapters::capability::Model for FakeReranker {
@@ -402,8 +402,8 @@ async fn rerank_without_adapter_is_a_miss_not_unsupported() {
 
 // Adapter that records the model it receives via `chat`, so we can assert the
 // engine injects the chain-selected api_model_id rather than passing None.
-struct RecordingAdapter {
-    seen_model: Arc<std::sync::Mutex<Option<String>>>,
+pub(super) struct RecordingAdapter {
+    pub(super) seen_model: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl crate::adapters::capability::Model for RecordingAdapter {
@@ -568,7 +568,7 @@ async fn chain_selection_injects_resolved_api_model_id() {
 /// The `noop` config with the model's provider-facing id ("noop-v2") set apart
 /// from its registry id ("noop"), so a test can tell which of the two reached
 /// the adapter.
-fn aliased_noop_config() -> GatewayConfig {
+pub(super) fn aliased_noop_config() -> GatewayConfig {
     let mut config = test_config_with_noop();
     config
         .models
@@ -579,7 +579,7 @@ fn aliased_noop_config() -> GatewayConfig {
 }
 
 /// A direct request for the aliased `noop` model on the `noop` router.
-fn direct_aliased_noop_request() -> InferenceRequest {
+pub(super) fn direct_aliased_noop_request() -> InferenceRequest {
     let mut request = chat_request();
     request.router = Some("noop".to_string());
     request.model = Some("noop".to_string());
@@ -717,7 +717,7 @@ async fn a_direct_stream_sends_the_resolved_api_model_id() {
 // build for their legs.
 
 /// Both orderings at once, the pair `engine::util::validate_routing` refuses.
-fn two_orderings() -> crate::types::request::RoutingPreferences {
+pub(super) fn two_orderings() -> crate::types::request::RoutingPreferences {
     use crate::types::request::{CandidateRef, Ranking, RoutingPreferences};
     let noop = vec![CandidateRef {
         router: None,
@@ -735,7 +735,7 @@ fn two_orderings() -> crate::types::request::RoutingPreferences {
 }
 
 /// A decision payload with no questions, which `validate_decision` refuses.
-fn decision_without_questions() -> Payload {
+pub(super) fn decision_without_questions() -> Payload {
     Payload::Decision {
         state: serde_json::json!("a ticket"),
         questions: Default::default(),
@@ -744,14 +744,14 @@ fn decision_without_questions() -> Payload {
     }
 }
 
-fn refuses_the_decision(err: &GatewayError) -> bool {
+pub(super) fn refuses_the_decision(err: &GatewayError) -> bool {
     matches!(
         err,
         GatewayError::InvalidRequest { message } if message.contains("decision `questions`")
     )
 }
 
-fn refuses_two_orderings(err: &GatewayError) -> bool {
+pub(super) fn refuses_two_orderings(err: &GatewayError) -> bool {
     matches!(
         err,
         GatewayError::InvalidRequest { message }
@@ -761,7 +761,7 @@ fn refuses_two_orderings(err: &GatewayError) -> bool {
 
 /// The setup error `execute_stream` returns for `request`; panics if a stream
 /// opens instead.
-async fn stream_refusal(gw: &Gateway, request: &InferenceRequest) -> GatewayError {
+pub(super) async fn stream_refusal(gw: &Gateway, request: &InferenceRequest) -> GatewayError {
     match gw.execute_stream(request).await {
         Ok(_) => panic!("execute_stream opened a stream for a request it must refuse"),
         Err(err) => err,
@@ -770,7 +770,9 @@ async fn stream_refusal(gw: &Gateway, request: &InferenceRequest) -> GatewayErro
 
 /// `config` served by one chat adapter on the `noop` router that counts every
 /// provider call it receives.
-async fn counting_gateway(config: GatewayConfig) -> (Gateway, Arc<std::sync::atomic::AtomicUsize>) {
+pub(super) async fn counting_gateway(
+    config: GatewayConfig,
+) -> (Gateway, Arc<std::sync::atomic::AtomicUsize>) {
     let gw = gw_from(config);
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     gw.adapters
@@ -784,7 +786,7 @@ async fn counting_gateway(config: GatewayConfig) -> (Gateway, Arc<std::sync::ato
 
 /// [`quorum_config`] with its debate panel registered as `board` and a
 /// judge-less consensus over that panel registered as `debate`.
-fn workflow_config() -> GatewayConfig {
+pub(super) fn workflow_config() -> GatewayConfig {
     use crate::types::config::{ConsensusConfig, RoleSpec};
 
     let mut config = quorum_config(&[]);
@@ -1088,7 +1090,7 @@ async fn execute_fills_actual_cost_from_usage_and_pricing() {
 
 /// Chat adapter reporting 1000 input (800 cached) / 500 output, so callers
 /// can assert the cached-read price flows into `actual_cost` (gh#203).
-struct CachedUsageAdapter;
+pub(super) struct CachedUsageAdapter;
 impl crate::adapters::capability::Model for CachedUsageAdapter {
     fn id(&self) -> &str {
         "priced"
@@ -1241,14 +1243,17 @@ async fn execute_populates_session_project_and_estimated_cost_on_the_recorded_ro
 }
 
 /// A noop gateway with a store and the given constraints attached.
-fn constrained_gateway(constraints: ConstraintsConfig, store: Arc<InMemoryStore>) -> Gateway {
+pub(super) fn constrained_gateway(
+    constraints: ConstraintsConfig,
+    store: Arc<InMemoryStore>,
+) -> Gateway {
     let mut config = test_config_with_noop();
     config.constraints = constraints;
     let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
     Gateway::new(config, AdapterRegistry::new(), cb).with_store(store)
 }
 
-fn authed(subject: Uuid, tier: Option<&str>) -> InferenceRequest {
+pub(super) fn authed(subject: Uuid, tier: Option<&str>) -> InferenceRequest {
     let mut r = chat_request();
     r.auth = Some(AuthContext {
         subject_id: subject,
@@ -1257,7 +1262,7 @@ fn authed(subject: Uuid, tier: Option<&str>) -> InferenceRequest {
     r
 }
 
-fn requests_per_day(limit: u64) -> Vec<QuotaLimit> {
+pub(super) fn requests_per_day(limit: u64) -> Vec<QuotaLimit> {
     vec![QuotaLimit {
         unit: MeterUnit::Requests,
         window: Window::Day,
@@ -1517,7 +1522,7 @@ async fn concurrent_reserved_calls_cannot_exceed_a_hard_limit() {
 /// trait bodies (soft path) serve it. Pins that pre-existing implementors
 /// keep compiling AND keep working: sequential quota enforcement still
 /// refuses the over-limit call, exactly as the soft check did before.
-struct SoftOnlyStore(Arc<InMemoryStore>);
+pub(super) struct SoftOnlyStore(pub(super) Arc<InMemoryStore>);
 
 #[async_trait::async_trait]
 impl crate::store::GatewayStore for SoftOnlyStore {
@@ -1994,7 +1999,7 @@ async fn execute_records_attempts() {
 /// in via direct access to `Gateway::recorders` — this module is a
 /// descendant of `engine`, so the private field is visible here without
 /// adding any public injection API (that's plan (f)'s `with_recorder`).
-struct CountingRecorder(Arc<std::sync::atomic::AtomicUsize>);
+pub(super) struct CountingRecorder(pub(super) Arc<std::sync::atomic::AtomicUsize>);
 
 impl crate::gates::HealthRecorder for CountingRecorder {
     fn on_outcome(
@@ -2014,7 +2019,7 @@ impl crate::gates::HealthRecorder for CountingRecorder {
 /// call site tagging the wrong phase (e.g. `stream.rs`'s acquisition dispatch
 /// reverted to `Complete`, reinstating the very bug the phase split fixes)
 /// had nothing pinning it.
-struct PhaseRecorder(Arc<std::sync::Mutex<Vec<crate::gates::AttemptPhase>>>);
+pub(super) struct PhaseRecorder(pub(super) Arc<std::sync::Mutex<Vec<crate::gates::AttemptPhase>>>);
 
 impl crate::gates::HealthRecorder for PhaseRecorder {
     fn on_outcome(&self, outcome: &crate::gates::AttemptOutcome<'_>) -> Option<std::time::Instant> {
@@ -2038,10 +2043,10 @@ impl crate::gates::HealthRecorder for PhaseRecorder {
 /// `mean_tokens_per_sec` was pinned nowhere, so swapping the completion
 /// dispatch's `stream_start.elapsed()` for `attempt_start.elapsed()` — the
 /// Critical 2 fix, and equally its reversal — left the entire suite green.
-type RecordedOutcomes =
+pub(super) type RecordedOutcomes =
     Arc<std::sync::Mutex<Vec<(crate::gates::AttemptPhase, bool, Option<u32>, u64)>>>;
 
-struct OutcomeRecorder(RecordedOutcomes);
+pub(super) struct OutcomeRecorder(pub(super) RecordedOutcomes);
 
 impl crate::gates::HealthRecorder for OutcomeRecorder {
     fn on_outcome(&self, outcome: &crate::gates::AttemptOutcome<'_>) -> Option<std::time::Instant> {
@@ -2291,8 +2296,8 @@ async fn execute_update_config_takes_effect() {
 
 // --- FailingAdapter for error/fallback path tests ---
 
-struct FailingAdapter {
-    error: GatewayError,
+pub(super) struct FailingAdapter {
+    pub(super) error: GatewayError,
 }
 
 impl crate::adapters::capability::Model for FailingAdapter {
@@ -2353,7 +2358,7 @@ impl crate::adapters::capability::ChatModel for FailingAdapter {
 /// An adapter that answers correctly but slowly (400ms) — the fixture for
 /// the per-request timeout (gh#96): a 50ms deadline must cut it off, no
 /// deadline lets it through.
-struct SlowAdapter;
+pub(super) struct SlowAdapter;
 
 impl crate::adapters::capability::Model for SlowAdapter {
     fn id(&self) -> &str {
@@ -2381,7 +2386,7 @@ impl crate::adapters::capability::ChatModel for SlowAdapter {
 }
 
 /// Config with a failing adapter as primary and noop as fallback.
-fn test_config_with_failing_and_noop() -> GatewayConfig {
+pub(super) fn test_config_with_failing_and_noop() -> GatewayConfig {
     let mut routers = HashMap::new();
     routers.insert(
         "failing".to_string(),
@@ -2487,14 +2492,14 @@ fn test_config_with_failing_and_noop() -> GatewayConfig {
 }
 
 /// Helper: gateway with a failing adapter registered.
-fn test_gateway_with_chain() -> Gateway {
+pub(super) fn test_gateway_with_chain() -> Gateway {
     let config = test_config_with_failing_and_noop();
     let adapters = AdapterRegistry::new();
     let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
     Gateway::new(config, adapters, cb)
 }
 
-async fn register_failing(gw: &Gateway, error: GatewayError) {
+pub(super) async fn register_failing(gw: &Gateway, error: GatewayError) {
     gw.adapters
         .register_chat(Arc::new(FailingAdapter { error }))
         .await;
@@ -2504,7 +2509,7 @@ async fn register_failing(gw: &Gateway, error: GatewayError) {
 /// the `failing`→`noop` chain, so a test can prove the classify()-driven
 /// in-flight fallover is independent of the configured trigger set (design
 /// §3.1).
-fn gateway_with_triggers(triggers: Vec<FallbackTrigger>) -> Gateway {
+pub(super) fn gateway_with_triggers(triggers: Vec<FallbackTrigger>) -> Gateway {
     let mut config = test_config_with_failing_and_noop();
     config
         .chains
@@ -2516,8 +2521,8 @@ fn gateway_with_triggers(triggers: Vec<FallbackTrigger>) -> Gateway {
 }
 
 /// Readiness probe returning canned phases per model (Absent for unknown ids).
-struct FakeProbe {
-    phases: HashMap<String, kernel::ProvisionPhase>,
+pub(super) struct FakeProbe {
+    pub(super) phases: HashMap<String, kernel::ProvisionPhase>,
 }
 
 #[async_trait::async_trait]
@@ -3162,7 +3167,7 @@ async fn terminal_credits_403_stops_even_with_trigger() {
 /// entries share one router (and therefore one credential — dispatch and the
 /// per-request credential override are both keyed by router name); the third
 /// entry runs on another router with its own credential.
-fn a_fail_a2_b_chain_gateway(triggers: Vec<FallbackTrigger>) -> Gateway {
+pub(super) fn a_fail_a2_b_chain_gateway(triggers: Vec<FallbackTrigger>) -> Gateway {
     let mut routers = HashMap::new();
     for r in ["failing", "noop"] {
         routers.insert(
@@ -3252,7 +3257,7 @@ fn a_fail_a2_b_chain_gateway(triggers: Vec<FallbackTrigger>) -> Gateway {
 /// `failing`, the second entry is dead-router-skipped, the walk exhausts, and
 /// every candidate is gated — so exhaustion is `AllGated`, not
 /// `AllAttemptsFailed`.
-fn same_router_only_chain_gateway(triggers: Vec<FallbackTrigger>) -> Gateway {
+pub(super) fn same_router_only_chain_gateway(triggers: Vec<FallbackTrigger>) -> Gateway {
     let mut routers = HashMap::new();
     routers.insert(
         "failing".to_string(),
@@ -3529,7 +3534,7 @@ async fn unclassified_500_stops_without_trigger() {
 }
 
 /// Minimal config: one keyless router "cap" with one TextChat model on it.
-fn cap_config() -> GatewayConfig {
+pub(super) fn cap_config() -> GatewayConfig {
     let mut routers = HashMap::new();
     routers.insert(
         "cap".to_string(),
@@ -4151,8 +4156,8 @@ async fn try_update_config_rejects_invalid_and_preserves_current() {
 
 /// Chat adapter whose `chat_stream` yields two content chunks then a
 /// terminal (empty-content) chunk carrying `TokenUsage`.
-struct FakeStreamer {
-    id: String,
+pub(super) struct FakeStreamer {
+    pub(super) id: String,
 }
 
 impl crate::adapters::capability::Model for FakeStreamer {
@@ -4219,9 +4224,9 @@ impl crate::adapters::capability::ChatModel for FakeStreamer {
 
 /// Chat adapter whose `chat_stream` fails at setup (before any chunk)
 /// with a `ProviderError` carrying the given HTTP status.
-struct FakeStreamFailer {
-    id: String,
-    status: u16,
+pub(super) struct FakeStreamFailer {
+    pub(super) id: String,
+    pub(super) status: u16,
 }
 
 impl crate::adapters::capability::Model for FakeStreamFailer {
@@ -4264,8 +4269,8 @@ impl crate::adapters::capability::ChatModel for FakeStreamFailer {
 /// Chat adapter whose `chat_stream` yields one good chunk then an error — a
 /// stream that dies AFTER the caller has committed to it. Distinct from
 /// `FakeStreamFailer`, which fails at setup and is already covered.
-struct FakeStreamMidFailer {
-    id: String,
+pub(super) struct FakeStreamMidFailer {
+    pub(super) id: String,
 }
 
 impl crate::adapters::capability::Model for FakeStreamMidFailer {
@@ -4329,18 +4334,18 @@ impl crate::adapters::capability::ChatModel for FakeStreamMidFailer {
 /// `duration_ms` truncates to 0 and `PerformanceRecorder::on_outcome`'s
 /// `ms > 0` guard (correctly) declines to invent a throughput sample at all —
 /// which is right in production and useless for an assertion about the rate.
-const SETUP_DELAY: std::time::Duration = std::time::Duration::from_millis(60);
-const GENERATION_DELAY: std::time::Duration = std::time::Duration::from_millis(60);
+pub(super) const SETUP_DELAY: std::time::Duration = std::time::Duration::from_millis(60);
+pub(super) const GENERATION_DELAY: std::time::Duration = std::time::Duration::from_millis(60);
 /// What both paths' fixtures report as output tokens, so the only thing that
 /// can differ between them is the DURATION the rate is divided by.
-const SPLIT_DELAY_OUTPUT_TOKENS: u32 = 500;
+pub(super) const SPLIT_DELAY_OUTPUT_TOKENS: u32 = 500;
 
 /// Non-streaming counterpart of `SplitDelayStreamer`: one `chat` call whose
 /// total wall time is `SETUP_DELAY + GENERATION_DELAY` and which returns the
 /// same `SPLIT_DELAY_OUTPUT_TOKENS`. Serving the identical work
 /// non-streaming must report the identical throughput.
-struct WholeCallDelayAdapter {
-    id: String,
+pub(super) struct WholeCallDelayAdapter {
+    pub(super) id: String,
 }
 
 impl crate::adapters::capability::Model for WholeCallDelayAdapter {
@@ -4403,8 +4408,8 @@ impl crate::adapters::capability::ChatModel for WholeCallDelayAdapter {
 /// exists makes `stream_start.elapsed()` and `attempt_start.elapsed()`
 /// indistinguishable, which is why the completion dispatch's span went
 /// unpinned through an entire slice: swapping the two left the suite green.
-struct SplitDelayStreamer {
-    id: String,
+pub(super) struct SplitDelayStreamer {
+    pub(super) id: String,
 }
 
 impl crate::adapters::capability::Model for SplitDelayStreamer {
@@ -4472,9 +4477,9 @@ impl crate::adapters::capability::ChatModel for SplitDelayStreamer {
 /// (`Timeout` to cool the router, `RateLimit` to lock the endpoint) — the
 /// same closure convention `FakeStreamErrAdapter` already uses for setup
 /// failures, applied to the mid-stream terminus instead.
-struct FakeStreamMidFailerWith {
-    id: String,
-    err: Arc<dyn Fn() -> GatewayError + Send + Sync>,
+pub(super) struct FakeStreamMidFailerWith {
+    pub(super) id: String,
+    pub(super) err: Arc<dyn Fn() -> GatewayError + Send + Sync>,
 }
 
 impl crate::adapters::capability::Model for FakeStreamMidFailerWith {
@@ -4520,7 +4525,7 @@ impl crate::adapters::capability::ChatModel for FakeStreamMidFailerWith {
     }
 }
 
-async fn register_stream_mid_err(
+pub(super) async fn register_stream_mid_err(
     gw: &Gateway,
     id: &str,
     err: impl Fn() -> GatewayError + Send + Sync + 'static,
@@ -4539,8 +4544,8 @@ async fn register_stream_mid_err(
 /// `duration_ms` truncates to 0 and the M3 mutation (restoring a throughput
 /// sample to the failure dispatch) would be masked by the `ms > 0` guard
 /// rather than caught by the assertion.
-struct FakeStreamMidFailerWithUsage {
-    id: String,
+pub(super) struct FakeStreamMidFailerWithUsage {
+    pub(super) id: String,
 }
 
 impl crate::adapters::capability::Model for FakeStreamMidFailerWithUsage {
@@ -4603,7 +4608,7 @@ impl crate::adapters::capability::ChatModel for FakeStreamMidFailerWithUsage {
 /// gh#208 — a chunk-level scrubber replacing one marker with the fixed
 /// placeholder, in the shape the orchestrator executor applies at its own
 /// dispatch (`redact_text` over the whole chunk string).
-struct MarkerRedactor;
+pub(super) struct MarkerRedactor;
 
 impl crate::engine::redact::StreamRedactor for MarkerRedactor {
     fn redact_chunk(&self, content: &str) -> String {
@@ -4643,7 +4648,7 @@ async fn stream_chunks_are_redacted_at_dispatch_when_a_redactor_is_wired() {
     );
 }
 
-async fn collect_stream(gw: &Gateway, request: &InferenceRequest) -> Vec<StreamEvent> {
+pub(super) async fn collect_stream(gw: &Gateway, request: &InferenceRequest) -> Vec<StreamEvent> {
     use futures::StreamExt;
     let mut stream = gw
         .execute_stream(request)
@@ -4661,7 +4666,7 @@ async fn collect_stream(gw: &Gateway, request: &InferenceRequest) -> Vec<StreamE
 /// unlike `collect_stream`, which `.expect()`s a stream and panics on `Err`.
 /// Needed to drive an endpoint PAST the point its breaker opens without the
 /// test panicking on the very call that (correctly) starts failing selection.
-async fn try_drain_stream(gw: &Gateway, request: &InferenceRequest) {
+pub(super) async fn try_drain_stream(gw: &Gateway, request: &InferenceRequest) {
     use futures::StreamExt;
     if let Ok(mut stream) = gw.execute_stream(request).await {
         while stream.next().await.is_some() {}
@@ -4976,9 +4981,9 @@ async fn execute_stream_non_chat_capability_errors_up_front() {
 /// A chat adapter whose `chat_stream` fails at setup with a freshly-built
 /// error (the streaming analogue of `ChatErrAdapter`), so distinct routers can
 /// return distinct setup failures in one gateway.
-struct FakeStreamErrAdapter {
-    id: String,
-    err: Arc<dyn Fn() -> GatewayError + Send + Sync>,
+pub(super) struct FakeStreamErrAdapter {
+    pub(super) id: String,
+    pub(super) err: Arc<dyn Fn() -> GatewayError + Send + Sync>,
 }
 
 impl crate::adapters::capability::Model for FakeStreamErrAdapter {
@@ -5014,7 +5019,7 @@ impl crate::adapters::capability::ChatModel for FakeStreamErrAdapter {
     }
 }
 
-async fn register_stream_err(
+pub(super) async fn register_stream_err(
     gw: &Gateway,
     id: &str,
     err: impl Fn() -> GatewayError + Send + Sync + 'static,
@@ -5448,7 +5453,7 @@ async fn execute_stream_terminal_credits_on_one_router_exhausts_all_gated() {
 
 // --- Panel fan-out (execute_panel) ---
 
-fn router(enabled: bool) -> RouterConfig {
+pub(super) fn router(enabled: bool) -> RouterConfig {
     RouterConfig {
         adapter: None,
         url: "http://localhost".to_string(),
@@ -5461,7 +5466,7 @@ fn router(enabled: bool) -> RouterConfig {
     }
 }
 
-fn chat_model(id: &str, provider: &str, family: &str) -> ModelConfig {
+pub(super) fn chat_model(id: &str, provider: &str, family: &str) -> ModelConfig {
     ModelConfig {
         id: id.to_string(),
         api_model_id: None,
@@ -5478,7 +5483,7 @@ fn chat_model(id: &str, provider: &str, family: &str) -> ModelConfig {
     }
 }
 
-fn one_model_chain(id: &str, model: &str, router: &str) -> FallbackChainConfig {
+pub(super) fn one_model_chain(id: &str, model: &str, router: &str) -> FallbackChainConfig {
     FallbackChainConfig {
         id: id.to_string(),
         capability: Capability::TextChat,
@@ -6097,7 +6102,7 @@ async fn execute_consensus_addressed_unknown_id_errors() {
 
 /// Config for the quorum tests: gemma/qwen debaters, a mixtral synthesizer,
 /// and judge chains whose families are given by `judges` (id, family).
-fn quorum_config(judges: &[(&str, &str)]) -> GatewayConfig {
+pub(super) fn quorum_config(judges: &[(&str, &str)]) -> GatewayConfig {
     let mut models = HashMap::from([
         (
             "m-gemma".to_string(),
@@ -6138,7 +6143,7 @@ fn quorum_config(judges: &[(&str, &str)]) -> GatewayConfig {
     }
 }
 
-fn quorum_panel(slots: &[&str]) -> crate::types::config::PanelConfig {
+pub(super) fn quorum_panel(slots: &[&str]) -> crate::types::config::PanelConfig {
     use crate::types::config::{DistinctBy, PanelConfig, PanelSlot};
     PanelConfig {
         id: "jury".to_string(),
@@ -6156,7 +6161,7 @@ fn quorum_panel(slots: &[&str]) -> crate::types::config::PanelConfig {
     }
 }
 
-fn debate_panel() -> crate::types::config::PanelConfig {
+pub(super) fn debate_panel() -> crate::types::config::PanelConfig {
     use crate::types::config::{DistinctBy, PanelConfig, PanelSlot};
     PanelConfig {
         id: "debate".to_string(),
@@ -6178,7 +6183,7 @@ fn debate_panel() -> crate::types::config::PanelConfig {
     }
 }
 
-fn gw_from(config: GatewayConfig) -> Gateway {
+pub(super) fn gw_from(config: GatewayConfig) -> Gateway {
     let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
     Gateway::new(config, AdapterRegistry::new(), cb)
 }
@@ -6398,8 +6403,8 @@ async fn execute_panel_strict_drops_runtime_family_convergence() {
 /// A best-effort `SelectionObserver` that records every announced lockout as
 /// `(endpoint, reason, until.is_some())`. Playing the *caller*, it is what
 /// "persists" — the gateway only announces (design §5c).
-struct RecordingObserver(
-    Arc<std::sync::Mutex<Vec<(String, crate::gates::lockout::LockReason, bool)>>>,
+pub(super) struct RecordingObserver(
+    pub(super) Arc<std::sync::Mutex<Vec<(String, crate::gates::lockout::LockReason, bool)>>>,
 );
 
 impl crate::gates::lockout::SelectionObserver for RecordingObserver {
@@ -6898,13 +6903,13 @@ async fn breaker_and_cooldown_observers_fire_mirroring_lockout() {
 
 /// Two-candidate TextChat chain `[a-model@A, b-model@B]` with the given
 /// fallback triggers. Endpoints resolve to `"A:a-model"` and `"B:b-model"`.
-fn ab_chain_config(triggers: Vec<FallbackTrigger>) -> GatewayConfig {
+pub(super) fn ab_chain_config(triggers: Vec<FallbackTrigger>) -> GatewayConfig {
     ab_chain_config_priced(triggers, None)
 }
 
 /// Like [`ab_chain_config`], but both models carry the given optional pricing
 /// (used by the all-over-budget case).
-fn ab_chain_config_priced(
+pub(super) fn ab_chain_config_priced(
     triggers: Vec<FallbackTrigger>,
     pricing: Option<ModelPricing>,
 ) -> GatewayConfig {
@@ -6979,7 +6984,7 @@ fn ab_chain_config_priced(
     }
 }
 
-fn ab_gateway(config: GatewayConfig) -> Gateway {
+pub(super) fn ab_gateway(config: GatewayConfig) -> Gateway {
     let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
     Gateway::new(config, AdapterRegistry::new(), cb)
 }
@@ -6987,9 +6992,9 @@ fn ab_gateway(config: GatewayConfig) -> Gateway {
 /// A chat adapter with a caller-chosen `id` that always fails with a
 /// freshly-built error, so distinct routers can return distinct provider
 /// failures in one gateway.
-struct ChatErrAdapter {
-    id: String,
-    err: Arc<dyn Fn() -> GatewayError + Send + Sync>,
+pub(super) struct ChatErrAdapter {
+    pub(super) id: String,
+    pub(super) err: Arc<dyn Fn() -> GatewayError + Send + Sync>,
 }
 
 impl crate::adapters::capability::Model for ChatErrAdapter {
@@ -7009,7 +7014,7 @@ impl crate::adapters::capability::ChatModel for ChatErrAdapter {
     }
 }
 
-async fn register_chat_err(
+pub(super) async fn register_chat_err(
     gw: &Gateway,
     id: &str,
     err: impl Fn() -> GatewayError + Send + Sync + 'static,
@@ -7026,7 +7031,7 @@ async fn register_chat_err(
 /// `now + expected_secs`. A tolerance window (not an exact instant) keeps the
 /// assertion robust against wall-clock drift, yet tight enough to reject `None`
 /// and the wrong endpoint's expiry.
-fn assert_resume_near(
+pub(super) fn assert_resume_near(
     resume_after: Option<chrono::DateTime<chrono::Utc>>,
     expected_secs: i64,
     tol_secs: i64,
@@ -7342,7 +7347,7 @@ async fn all_over_budget_returns_allgated_raise_budget() {
 /// request on tier "free", now), used to pre-seed a store so `get_usage_since`
 /// already reports usage at a tier cap — without routing a live call through
 /// the engine (which would itself attempt a model).
-fn seed_request_call(subject: Uuid) -> crate::store::InferenceCall {
+pub(super) fn seed_request_call(subject: Uuid) -> crate::store::InferenceCall {
     crate::store::InferenceCall {
         id: Uuid::new_v4(),
         session_id: None,
@@ -7372,9 +7377,9 @@ fn seed_request_call(subject: Uuid) -> crate::store::InferenceCall {
 /// and B are "healthy/ready" (a live provider would serve the request), which
 /// is what makes the subscription-quota guard non-vacuous: if the hard stop
 /// did NOT short-circuit, one of these WOULD be attempted.
-struct CountingOkAdapter {
-    id: String,
-    hits: Arc<std::sync::atomic::AtomicUsize>,
+pub(super) struct CountingOkAdapter {
+    pub(super) id: String,
+    pub(super) hits: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl crate::adapters::capability::Model for CountingOkAdapter {
@@ -7537,7 +7542,7 @@ async fn all_gated_resume_after_is_a_future_pause_instant() {
 /// The priority order is the point: with the window gate absent or misfed, selection
 /// returns `small` and the assertions below fail on the model name rather than on some
 /// derived property.
-fn window_chain_config(big: u32, small: u32) -> GatewayConfig {
+pub(super) fn window_chain_config(big: u32, small: u32) -> GatewayConfig {
     let mut routers = HashMap::new();
     routers.insert(
         "noop".to_string(),
@@ -7617,7 +7622,7 @@ fn window_chain_config(big: u32, small: u32) -> GatewayConfig {
 /// on both halves holding, so they are asserted once, here, rather than assumed at three
 /// call sites. If a future change to either estimator collapses the gap, these fire and
 /// name the reason instead of the callers silently losing their discriminating power.
-fn schema_heavy_chat_payload() -> Payload {
+pub(super) fn schema_heavy_chat_payload() -> Payload {
     // 40 calls at ~250 argument tokens each: ~10k pessimistic tokens. The cost
     // estimate counts only the prose (~3 tokens) — an assistant turn's
     // `as_text()` is empty, so its tool calls are invisible to it. With the
@@ -7674,7 +7679,7 @@ fn schema_heavy_chat_payload() -> Payload {
 ///
 /// Bytes rather than tokens because bytes are what the estimator divides; the tests
 /// that care about the token figure assert it explicitly rather than trusting the name.
-fn chat_request_of_length(bytes: usize) -> InferenceRequest {
+pub(super) fn chat_request_of_length(bytes: usize) -> InferenceRequest {
     InferenceRequest {
         chain: Some("win_chain".to_string()),
         payload: Payload::Chat {
@@ -8302,7 +8307,7 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
 
 /// Build a one-router/one-model chat config keyed on `id`, so each half of the
 /// comparison below gets its own `"{id}:{id}"` endpoint.
-fn single_endpoint_config(id: &str) -> GatewayConfig {
+pub(super) fn single_endpoint_config(id: &str) -> GatewayConfig {
     let mut routers = HashMap::new();
     routers.insert(
         id.to_string(),
@@ -8346,7 +8351,7 @@ fn single_endpoint_config(id: &str) -> GatewayConfig {
 }
 
 /// Pin a request to `id`'s router+model.
-fn pinned_chat_request(id: &str) -> InferenceRequest {
+pub(super) fn pinned_chat_request(id: &str) -> InferenceRequest {
     let mut r = chat_request();
     r.model = Some(id.to_string());
     r.router = Some(id.to_string());
@@ -8625,7 +8630,7 @@ async fn a_streamed_calls_persisted_duration_includes_acquisition() {
 /// A single-router/single-model ("mid"/"mid") config with NO fallback
 /// candidate — used below so the point of each test is watching ONE
 /// endpoint's health state evolve across repeated attempts, not fallback.
-fn mid_gateway_config() -> GatewayConfig {
+pub(super) fn mid_gateway_config() -> GatewayConfig {
     let mut routers = HashMap::new();
     routers.insert(
         "mid".to_string(),
@@ -8669,7 +8674,7 @@ fn mid_gateway_config() -> GatewayConfig {
 }
 
 /// A chat request pinned directly at the "mid" router/model (no chain).
-fn mid_chat_request() -> InferenceRequest {
+pub(super) fn mid_chat_request() -> InferenceRequest {
     InferenceRequest {
         capability: Capability::TextChat,
         model: Some("mid".to_string()),
@@ -9159,7 +9164,7 @@ fn production_selection_never_uses_the_fixed_seed_default() {
 /// same fixture reads as "not measured" under the default and as "measured"
 /// under a threshold of 2 — which is the only way to observe the threshold
 /// itself rather than the observations.
-fn observe_twice(gw: &Gateway) {
+pub(super) fn observe_twice(gw: &Gateway) {
     for _ in 0..2 {
         for (endpoint, router, duration_ms) in [
             ("failing:fail-model", "failing", 500),
@@ -9180,7 +9185,7 @@ fn observe_twice(gw: &Gateway) {
 
 /// A `sort: latency` selection over `chat_chain`, through the real production
 /// construction path.
-fn latency_route(gw: &Gateway, config: &GatewayConfig) -> Vec<String> {
+pub(super) fn latency_route(gw: &Gateway, config: &GatewayConfig) -> Vec<String> {
     gw.selection_service(config)
         .select_all(&SelectionCriteria {
             capability: Capability::TextChat,
@@ -9360,7 +9365,7 @@ fn production_selection_reads_the_gateways_live_performance_store() {
 /// - price order (`noop` at 1.0, then `fail-model` at 2.0) is the REVERSE of
 ///   priority order (`fail-model` is 1, `noop` is 2), so a `sort: price` that
 ///   silently did nothing is visible.
-fn priced_failing_and_noop() -> GatewayConfig {
+pub(super) fn priced_failing_and_noop() -> GatewayConfig {
     let mut config = test_config_with_failing_and_noop();
     for (model, price) in [("fail-model", 2.0), ("noop", 1.0)] {
         let m = config.models.get_mut(model).expect("fixture model exists");
@@ -9375,7 +9380,7 @@ fn priced_failing_and_noop() -> GatewayConfig {
     config
 }
 
-fn priced_chain_criteria() -> SelectionCriteria {
+pub(super) fn priced_chain_criteria() -> SelectionCriteria {
     SelectionCriteria {
         capability: Capability::TextChat,
         model: None,
@@ -9646,7 +9651,7 @@ async fn the_response_carries_the_weights_the_draw_actually_used() {
 /// Panics rather than returning an `Option<Option<_>>` when the stream did not
 /// end in a `Done` at all: a stream that ended in an `Error` would otherwise
 /// read as "no decision", which is a different claim entirely.
-fn done_routing(events: &[StreamEvent]) -> Option<crate::types::trace::RoutingDecision> {
+pub(super) fn done_routing(events: &[StreamEvent]) -> Option<crate::types::trace::RoutingDecision> {
     match events.last() {
         Some(StreamEvent::Done { routing, .. }) => routing.clone(),
         other => panic!("expected a terminal Done event, got {other:?}"),
@@ -9825,8 +9830,8 @@ async fn the_streamed_decision_matches_what_execute_reports() {
 /// actually bites a metering write — a saturated connection pool or an
 /// unreachable database — which is LATENCY, not an `Err`. A store that returns
 /// an error promptly was already handled; one that never answers was not.
-struct StalledStore {
-    stall: std::time::Duration,
+pub(super) struct StalledStore {
+    pub(super) stall: std::time::Duration,
 }
 
 #[async_trait::async_trait]
@@ -9891,8 +9896,8 @@ impl crate::store::GatewayStore for StalledStore {
 /// that wrongly spans the whole walk is separable from one scoped to the
 /// winning candidate. `FakeStreamFailer` fails instantly and cannot tell the
 /// two apart.
-struct SlowSetupFailer {
-    id: String,
+pub(super) struct SlowSetupFailer {
+    pub(super) id: String,
 }
 
 impl crate::adapters::capability::Model for SlowSetupFailer {
@@ -9939,7 +9944,7 @@ impl crate::adapters::capability::ChatModel for SlowSetupFailer {
 }
 
 /// The span the FIRST, failing candidate burns in `the_persisted_duration_excludes_a_failed_candidates_span`.
-const FAILED_CANDIDATE_SPAN: std::time::Duration = std::time::Duration::from_millis(250);
+pub(super) const FAILED_CANDIDATE_SPAN: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// C2 — the terminal `Done` must not be hostage to the metering write.
 ///
@@ -10196,8 +10201,8 @@ async fn a_direct_streamed_request_carries_no_routing_decision() {
 /// A store that takes the ledger row and REFUSES every trace — the shape the real
 /// one produces when Postgres is unhappy (torii's `db_err`: `GatewayError` has no
 /// Storage variant).
-struct TraceFailingStore {
-    calls: std::sync::Mutex<Vec<crate::store::InferenceCall>>,
+pub(super) struct TraceFailingStore {
+    pub(super) calls: std::sync::Mutex<Vec<crate::store::InferenceCall>>,
 }
 
 #[async_trait::async_trait]
