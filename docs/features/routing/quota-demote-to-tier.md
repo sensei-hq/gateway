@@ -5,7 +5,7 @@ module: routing
 status: implemented
 phase: 1
 spec: SP-0
-source: crates/gateway/src/engine.rs, crates/kernel/src/types/error.rs
+source: crates/gateway/src/engine/mod.rs, crates/kernel/src/types/error.rs
 ---
 
 # Quota Demote-to-Tier

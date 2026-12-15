@@ -3,7 +3,7 @@ title: Budget & Cost
 doctype: feature
 module: governance
 status: implemented
-source: crates/gateway/src/engine.rs, crates/kernel/src/types/cost.rs
+source: crates/gateway/src/engine/mod.rs, crates/kernel/src/types/cost.rs
 ---
 
 # Feature: Budget & Cost Metering
@@ -11,7 +11,7 @@ source: crates/gateway/src/engine.rs, crates/kernel/src/types/cost.rs
 - **Status:** Reference (reflects code as of 2026-07-17)
 - **Crate:** `gateway`
 - **Primary sources:** `src/budget.rs`, `src/types/cost.rs`, `src/types/config.rs`, `src/types/request.rs`
-- **Live wiring:** `src/selection.rs`, `src/types/error.rs`, `src/engine.rs`
+- **Live wiring:** `src/selection.rs`, `src/types/error.rs`, `src/engine/mod.rs`
 
 ---
 
@@ -285,7 +285,7 @@ pub struct InferenceRequest {
 }
 ```
 
-Flow of the value (`src/engine.rs`): the engine estimates input tokens from the
+Flow of the value (`src/engine/mod.rs`): the engine estimates input tokens from the
 payload (`estimate_input_tokens`) and builds a `SelectionCriteria` carrying
 `budget: request.budget` and `input_tokens`. Model selection then does the check.
 

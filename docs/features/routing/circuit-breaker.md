@@ -14,7 +14,7 @@ failing endpoints from selection so the engine stops hammering a provider that
 is down, rate-limiting, or erroring.
 
 Source: `crates/gateway/src/circuit_breaker.rs`,
-`crates/gateway/src/selection.rs`, `crates/gateway/src/engine.rs`.
+`crates/gateway/src/selection.rs`, `crates/gateway/src/engine/mod.rs`.
 
 ## Purpose
 
@@ -133,7 +133,7 @@ before closing the circuit." Treat the name as a historical artifact.
 
 ## How the engine records outcomes
 
-`Gateway::execute` (`engine.rs`) walks the ordered candidate list and, for each
+`Gateway::execute` (`engine/mod.rs`) walks the ordered candidate list and, for each
 attempt, builds the endpoint key and records the outcome against the shared
 breaker:
 
@@ -141,16 +141,16 @@ breaker:
 let endpoint = format!("{}:{}", candidate.router, candidate.model);
 // ... adapter.execute(...) ...
 Ok(mut response) => {
-    self.circuit_breaker.record_success(&endpoint);   // engine.rs
+    self.circuit_breaker.record_success(&endpoint);   // engine/mod.rs
     // ... returns the response
 }
 Err(err) => {
-    self.circuit_breaker.record_failure(&endpoint);   // engine.rs
+    self.circuit_breaker.record_failure(&endpoint);   // engine/mod.rs
     // ... fallback or break based on trigger classification
 }
 ```
 
-Notable behaviours traced from `engine.rs`:
+Notable behaviours traced from `engine/mod.rs`:
 
 - **Outcome is keyed on the adapter `Result`, not the response body.**
   `record_success` fires whenever `adapter.execute` returns `Ok(_)`, even if the

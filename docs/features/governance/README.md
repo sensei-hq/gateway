@@ -15,7 +15,7 @@ credential expiration tracking, and predicted-exhaustion lockout.
 
 | Feature | Status | Source | Notes |
 |---|---|---|---|
-| [Budget & cost](budget-and-cost.md) | Implemented | `crates/gateway/src/engine.rs` | `ModelPricing`, estimate/actual cost, budget filter |
+| [Budget & cost](budget-and-cost.md) | Implemented | `crates/gateway/src/engine/mod.rs` | `ModelPricing`, estimate/actual cost, budget filter |
 | [Subscription quota](subscription-quota.md) | Implemented | `crates/kernel/src/types/config.rs` | tier quotas, `reserve_quota` pre-flight |
 | [Usage metering](usage-metering.md) | In torii (DECISIONS §11) | torii `metering` | counters vs free/paid limits, reset windows |
 | [Expiration tracking](expiration-tracking.md) | Planned (SP-0 reactive `401→auth-lock`; stateful tracking → torii, DECISIONS §11) | gateway + torii | proactive oauth/subscription/credits/free-tier-reset alerts |

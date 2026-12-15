@@ -86,7 +86,7 @@ else const …*: the router's `url` is used whenever it is set.
 
 ### System One decision routers (`systemone.rs`)
 
-`SystemOneAdapter` (`crates/cloud-providers/src/systemone.rs`) is a generic,
+`SystemOneAdapter` (`crates/cloud-providers/src/systemone/mod.rs`) is a generic,
 id-configurable, decision-only adapter for any bearer-auth host of
 `POST {base}/v1/systemone`. Built with `SystemOneAdapter::with_id(id)` or
 `from_config_with_id(id, config)`. The ids `openrouter` and `typesafe` default their
