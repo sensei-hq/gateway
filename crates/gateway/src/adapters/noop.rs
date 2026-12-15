@@ -59,6 +59,7 @@ impl crate::adapters::capability::ChatModel for NoopAdapter {
             tool_calls: Vec::new(),
             usage: None,
             model: None,
+            finish_reason: None,
             degraded: true,
         })
     }

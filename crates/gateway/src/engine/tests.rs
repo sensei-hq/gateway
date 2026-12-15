@@ -215,6 +215,7 @@ impl crate::adapters::capability::ChatModel for UsageAdapter {
                 total_tokens: 1500,
             }),
             model: Some("priced".to_string()),
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -245,6 +246,7 @@ impl crate::adapters::capability::ChatModel for RecordingAdapter {
             tool_calls: Vec::new(),
             usage: None,
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -1517,6 +1519,7 @@ impl crate::adapters::capability::ChatModel for SlowAdapter {
             tool_calls: Vec::new(),
             usage: None,
             model: None,
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -3505,6 +3508,7 @@ impl crate::adapters::capability::ChatModel for WholeCallDelayAdapter {
                 total_tokens: 1500,
             }),
             model: Some(self.id.clone()),
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -4744,6 +4748,7 @@ async fn execute_panel_applies_per_slot_system_prompt() {
                 tool_calls: Vec::new(),
                 usage: None,
                 model: req.model.clone(),
+                finish_reason: None,
                 degraded: false,
             })
         }

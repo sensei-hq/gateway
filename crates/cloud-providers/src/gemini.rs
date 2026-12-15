@@ -34,7 +34,7 @@ use crate::base::{
 use kernel::types::config::RouterConfig;
 use kernel::types::cost::TokenUsage;
 use kernel::types::error::GatewayError;
-use kernel::types::io::{ChatRequest, ChatResponse, EmbedRequest, EmbedResponse};
+use kernel::types::io::{ChatRequest, ChatResponse, EmbedRequest, EmbedResponse, FinishReason};
 use kernel::types::request::{
     MediaAttachment, MediaSource, Message, MessageContent, MessageRole, StreamChunk, ToolCall,
     ToolDefinition,
@@ -724,6 +724,16 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
         let content = extract_text(&resp);
         let tool_calls = extract_tool_calls(&resp);
         let usage = usage_from_gemini(&resp.usage_metadata);
+        // gh#202: normalise the wire `finishReason` (`STOP`/`MAX_TOKENS`/
+        // `SAFETY`…) so a token-cap truncation is visible non-streaming.
+        // Gemini has no tool-call token — `STOP` beside function-call parts
+        // classifies as `ToolCalls` via the calls flag.
+        let finish_reason = FinishReason::classify(
+            resp.candidates
+                .first()
+                .and_then(|c| c.finish_reason.as_deref()),
+            !tool_calls.is_empty(),
+        );
 
         Ok(ChatResponse {
             content: if content.is_empty() {
@@ -734,6 +744,7 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
             tool_calls,
             usage,
             model: Some(model),
+            finish_reason,
             degraded: false,
         })
     }

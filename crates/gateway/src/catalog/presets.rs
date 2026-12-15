@@ -648,6 +648,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     model: None,
+                    finish_reason: None,
                     degraded: false,
                 })
             }

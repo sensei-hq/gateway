@@ -124,7 +124,9 @@ more parallel-`Option` product type inside adapters.
 
 The typed request/response structs mirror each `Payload` variant — e.g.
 `ChatRequest { model, messages, system, max_tokens, temperature, tools }` /
-`ChatResponse { content, tool_calls, usage, model }`; `EmbedRequest { model, texts }`
+`ChatResponse { content, tool_calls, usage, model, finish_reason }` — where
+`finish_reason` is the normalised stop (gh#202) described in
+[tool-calling](tool-calling.md#5-response-flow--receiving-tool-calls); `EmbedRequest { model, texts }`
 / `EmbedResponse { embeddings, usage }`; `DecisionRequest { model, state, questions,
 images, keep_alive }` / `DecisionResponse { answers, usage, model, degraded }`; and so
 on for STT, TTS, image, and video.

@@ -208,8 +208,7 @@ pub(super) struct ChatCompletionResponse {
 #[derive(Debug, Deserialize)]
 pub(super) struct ChatChoice {
     pub(super) message: ChatResponseMessage,
-    #[allow(dead_code)]
-    finish_reason: Option<String>,
+    pub(super) finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

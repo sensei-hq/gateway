@@ -176,7 +176,7 @@ impl kernel::adapters::capability::ChatModel for EmbeddedLlamaAdapter {
             self.err("embedded-llama requires request.model (the model id to load)")
         })?;
         let worker = self.worker_for(model_id, WorkerMode::Generation).await?;
-        let content = worker.generate(
+        let (content, finish_reason) = worker.generate_with_finish(
             &req.messages,
             req.system.as_deref(),
             req.max_tokens,
@@ -187,6 +187,7 @@ impl kernel::adapters::capability::ChatModel for EmbeddedLlamaAdapter {
             tool_calls: Vec::new(),
             usage: None,
             model: Some(model_id.to_string()),
+            finish_reason: Some(finish_reason),
             degraded: false,
         })
     }

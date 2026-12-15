@@ -36,6 +36,7 @@ fn empty_response() -> InferenceResponse {
         tool_calls: Vec::new(),
         estimated_cost: None,
         actual_cost: None,
+        finish_reason: None,
         attempts: Vec::new(),
         routing: None,
     }
@@ -82,6 +83,7 @@ pub fn from_chat_response(r: ChatResponse) -> InferenceResponse {
         tool_calls: r.tool_calls,
         usage: r.usage,
         model: r.model,
+        finish_reason: r.finish_reason,
         ..empty_response()
     }
 }

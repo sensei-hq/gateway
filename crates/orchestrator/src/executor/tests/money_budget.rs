@@ -624,6 +624,7 @@ impl gateway::adapters::capability::ChatModel for RaisingMidDriveAdapter {
                 total_tokens: 110,
             }),
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }

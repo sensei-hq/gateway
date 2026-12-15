@@ -102,6 +102,11 @@ pub enum OrchestratorError {
     // writing dead arms against a decision this crate no longer owns.
     #[error("agent node {node:?} exceeded max_steps")]
     AgentMaxStepsExceeded { node: NodeId },
+    // gh#202: a model turn ended at the token cap (`finish_reason=length`),
+    // which is a truncation, not a final answer — the node fails rather
+    // than completing with the partial text.
+    #[error("agent node {node:?} response truncated (finish_reason=length)")]
+    AgentTruncated { node: NodeId },
     #[error(
         "consolidate {node:?} starved: {have} viable input(s), need {need} — refusing to synthesize over too few survivors"
     )]

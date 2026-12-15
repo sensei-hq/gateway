@@ -11009,6 +11009,7 @@ async fn model_text_secret_is_redacted_tool_calls_intact() {
         }],
         usage: None,
         model: Some("m".into()),
+        finish_reason: Some(kernel::types::io::FinishReason::ToolCalls),
         degraded: false,
     };
     let (gateway, _calls) = scripted_gateway(vec![turn0, final_response("done")]).await;
@@ -28532,6 +28533,7 @@ async fn an_agent_turn_replays_from_its_memo_though_selection_may_differ() {
         tool_calls: Vec::new(),
         usage: None,
         model: None,
+        finish_reason: None,
         degraded: false,
     }])
     .await;

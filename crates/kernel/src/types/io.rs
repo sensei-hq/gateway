@@ -3,11 +3,87 @@
 //! speaks `InferenceRequest`/`InferenceResponse`; the engine translates
 //! at the boundary (see `crate::dispatch`).
 
+use serde::{Deserialize, Serialize};
+
 use super::cost::TokenUsage;
 use super::request::{
     AudioFormat, ImageResult, Message, ResponseFormat, ToolCall, ToolChoice, ToolDefinition,
     VideoResult,
 };
+
+/// Normalised finish reason for a completed chat turn (gh#202).
+///
+/// Non-streaming responses previously carried no stop information, so a
+/// `max_tokens` truncation was indistinguishable from a complete answer.
+/// Every vocabulary below is what the streaming path already emits for
+/// each provider, folded onto this one set: a non-streaming caller sees
+/// the same stop/length/tool_calls/content_filter language the stream
+/// chunks carry. An unrecognised provider token maps to [`FinishReason::Other`] —
+/// never to [`FinishReason::Stop`], so an unknown stop is never presented as a
+/// complete answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    /// The model finished on its own (or on a stop sequence).
+    Stop,
+    /// The output hit the token cap and was cut off mid-answer.
+    Length,
+    /// The turn ended to emit tool calls.
+    ToolCalls,
+    /// The turn stopped on a content policy filter.
+    ContentFilter,
+    /// A provider stop token outside the normalised set (or an unknown one).
+    Other,
+}
+
+impl FinishReason {
+    /// Normalise one provider-native stop token onto this set. Matching is
+    /// case-insensitive (Gemini's `STOP`/`MAX_TOKENS`, OpenAI's `stop`).
+    pub fn from_provider_token(token: &str) -> Self {
+        match token.to_ascii_lowercase().as_str() {
+            // OpenAI `stop`, Anthropic/Bedrock `end_turn`/`stop_sequence`,
+            // Gemini `STOP`.
+            "stop" | "end_turn" | "stop_sequence" => Self::Stop,
+            // OpenAI `length`, Anthropic/Bedrock `max_tokens`, Gemini `MAX_TOKENS`.
+            "length" | "max_tokens" => Self::Length,
+            // OpenAI `tool_calls`, Anthropic/Bedrock `tool_use`.
+            "tool_calls" | "tool_use" => Self::ToolCalls,
+            // OpenAI `content_filter`, Bedrock `content_filtered`, Gemini's
+            // policy stops (`SAFETY`/`RECITATION`/`BLOCKLIST`/
+            // `PROHIBITED_CONTENT`/`SPII`/`IMAGE_SAFETY`).
+            "content_filter" | "content_filtered" | "safety" | "recitation" | "blocklist"
+            | "prohibited_content" | "spii" | "image_safety" => Self::ContentFilter,
+            // `pause_turn`/`refusal` (Anthropic), `guardrail_intervened`
+            // (Bedrock), Gemini's `OTHER`/other candidates, anything new.
+            _ => Self::Other,
+        }
+    }
+
+    /// Classify a whole turn from its raw stop token and whether it ended
+    /// with tool calls. Providers whose wire shape has no tool-call token
+    /// (Gemini's `STOP` beside function-call parts, Bedrock's `end_turn`
+    /// beside tool-use blocks) still classify as [`FinishReason::ToolCalls`] when calls
+    /// are present. A missing token is `None` (unreported) unless tool
+    /// calls prove the `ToolCalls` ending.
+    pub fn classify(token: Option<&str>, has_tool_calls: bool) -> Option<Self> {
+        if has_tool_calls {
+            return Some(Self::ToolCalls);
+        }
+        token.map(Self::from_provider_token)
+    }
+
+    /// The wire spelling, for journaled/serialized forms that carry the
+    /// reason as a plain string (e.g. the orchestrator's turn output).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+            Self::ToolCalls => "tool_calls",
+            Self::ContentFilter => "content_filter",
+            Self::Other => "other",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
@@ -35,6 +111,9 @@ pub struct ChatResponse {
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<TokenUsage>,
     pub model: Option<String>,
+    /// Normalised finish reason (gh#202). `None` when the provider reported
+    /// no stop token (e.g. degraded placeholder replies).
+    pub finish_reason: Option<FinishReason>,
     /// `true` = a placeholder/degraded reply (e.g. the no-provider fallback), not a real provider result.
     pub degraded: bool,
 }

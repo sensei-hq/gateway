@@ -28,7 +28,7 @@ use crate::base::{
 };
 use kernel::types::config::RouterConfig;
 use kernel::types::error::GatewayError;
-use kernel::types::io::{ChatRequest, ChatResponse};
+use kernel::types::io::{ChatRequest, ChatResponse, FinishReason};
 use kernel::types::request::{StreamChunk, ToolCall};
 
 mod convert;
@@ -104,12 +104,20 @@ pub(crate) async fn chat(
         .map(|tcs| tcs.iter().map(from_openai_tool_call).collect())
         .unwrap_or_default();
     let usage = usage_from_response(&resp.usage);
+    // gh#202: normalise the wire `finish_reason` (`stop`/`length`/
+    // `tool_calls`/`content_filter`) so non-streaming callers can tell a
+    // complete answer from a truncation.
+    let finish_reason = FinishReason::classify(
+        first.and_then(|c| c.finish_reason.as_deref()),
+        !tool_calls.is_empty(),
+    );
 
     Ok(ChatResponse {
         content,
         tool_calls,
         usage,
         model: Some(model),
+        finish_reason,
         degraded: false,
     })
 }

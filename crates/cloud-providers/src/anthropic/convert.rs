@@ -123,8 +123,7 @@ enum AnthropicImageSource {
 #[derive(Debug, Deserialize)]
 pub(super) struct AnthropicResponse {
     pub(super) content: Vec<ContentBlock>,
-    #[allow(dead_code)]
-    stop_reason: Option<String>,
+    pub(super) stop_reason: Option<String>,
     pub(super) usage: AnthropicUsage,
 }
 

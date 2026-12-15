@@ -41,7 +41,7 @@ use futures::Stream;
 use kernel::types::config::RouterConfig;
 use kernel::types::cost::TokenUsage;
 use kernel::types::error::GatewayError;
-use kernel::types::io::{ChatRequest, ChatResponse, EmbedRequest, EmbedResponse};
+use kernel::types::io::{ChatRequest, ChatResponse, EmbedRequest, EmbedResponse, FinishReason};
 use kernel::types::request::{StreamChunk, StreamingToolCall};
 
 mod convert;
@@ -250,6 +250,13 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
             output_tokens: u.output_tokens.max(0) as u32,
             total_tokens: u.total_tokens.max(0) as u32,
         });
+        // gh#202: normalise the wire `stop_reason` (`end_turn`/`max_tokens`/
+        // `tool_use`/`content_filtered`…) so a token-cap truncation is
+        // visible non-streaming.
+        let finish_reason = FinishReason::classify(
+            Some(response.stop_reason().as_str()),
+            !tool_calls.is_empty(),
+        );
 
         Ok(ChatResponse {
             content: if content.is_empty() {
@@ -260,6 +267,7 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
             tool_calls,
             usage,
             model: Some(model_id),
+            finish_reason,
             degraded: false,
         })
     }
