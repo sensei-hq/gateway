@@ -193,10 +193,16 @@ Two guards to keep in mind:
   stays retryable. It is never recorded by the circuit breaker, lockout,
   cooldown or performance recorders, and its stream error code is
   `"input_rejected"`.
-- **`Authentication` is the canonical stop.** Even with all five triggers
-  listed, an auth error breaks the loop immediately. This is asserted directly
-  by `auth_error_never_triggers_fallback` in `error.rs` and
-  `execute_stops_on_auth_error` in `engine.rs`.
+- **`Authentication` is scoped to its router, not a chain-wide stop (gh#196).**
+  `should_trigger_fallback` still returns false for auth (asserted by
+  `auth_error_never_triggers_fallback` in `error.rs`), but the walk classifies
+  first: a terminal limit (401 / credits) dead-routers its own router —
+  same-router candidates are skipped un-attempted — and walks on to candidates
+  on other routers with their own credentials, on both the unary walk
+  (`StepOutcome::DeadRouter`) and the streaming pre-first-byte walk
+  (`execute_stream`). A chain entirely on the dead router exhausts as gated
+  with a rotate-the-credential remedy (see `execute_stops_on_auth_error` and
+  the streaming gh#196 tests in `engine/tests.rs`).
 
 ---
 

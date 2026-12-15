@@ -4036,14 +4036,56 @@ async fn execute_stream_input_rejection_beside_a_setup_rate_limit_is_all_gated()
     }
 }
 
-/// (5) Guard: an early terminal stop leaves a PLAIN error, not all_gated.
-/// `[A (401 auth), B (ok)]` → A's terminal auth stops the walk with B still
-/// untried, so the terminal `StreamEvent::Error` carries `resume_after: None`
-/// and is NOT coded `all_gated` (mirrors `execute_stops_on_auth_error`'s
-/// guard: an untried, still-eligible candidate means "not every candidate was
-/// gated").
+/// (5) Guard: an early non-fallback stop leaves a PLAIN error, not all_gated.
+/// `[A (500, no trigger), B (ok)]` → A's unclassified hard failure stops the
+/// walk with B still untried and still eligible, so the terminal
+/// `StreamEvent::Error` carries `resume_after: None` and is NOT coded
+/// `all_gated`. (A terminal 401/credits failure is NOT an early stop any
+/// more — see the gh#196 tests below: it dead-routers its own router and
+/// walks on to the other router.)
 #[tokio::test]
-async fn execute_stream_early_terminal_stop_is_not_all_gated() {
+async fn execute_stream_early_stop_is_not_all_gated() {
+    let gw = ab_gateway(ab_chain_config(vec![]));
+    register_stream_err(&gw, "A", || GatewayError::ProviderError {
+        adapter: "A".into(),
+        message: "boom".into(),
+        status: Some(500),
+    })
+    .await;
+    gw.adapters
+        .register_chat(Arc::new(FakeStreamer {
+            id: "B".to_string(),
+        }))
+        .await;
+
+    let events = collect_stream(&gw, &chat_request()).await;
+
+    assert!(
+        !events.iter().any(|e| matches!(e, StreamEvent::Done { .. })),
+        "the untried B must never stream (a 500 with no trigger stops the walk), got {events:?}"
+    );
+    match events.last() {
+        Some(StreamEvent::Error {
+            code, resume_after, ..
+        }) => {
+            assert_ne!(code, "all_gated", "an early stop is NOT all_gated");
+            assert_eq!(code, "500");
+            assert!(
+                resume_after.is_none(),
+                "a non-fallback stop with an untried candidate carries no resume_after"
+            );
+        }
+        other => panic!("expected a terminal plain Error, got {other:?}"),
+    }
+}
+
+/// gh#196 streaming parity: a terminal 401 at stream setup on one
+/// router falls over to a candidate on ANOTHER router — it no longer
+/// stops the whole stream walk — and the failed router's lockout is
+/// still recorded exactly as in `execute`.
+#[tokio::test]
+async fn execute_stream_terminal_401_falls_over_to_other_router_and_records_lockout() {
+    use crate::gates::lockout::LockReason;
     let gw = ab_gateway(ab_chain_config(vec![]));
     register_stream_err(&gw, "A", || GatewayError::Authentication {
         adapter: "A".into(),
@@ -4059,21 +4101,120 @@ async fn execute_stream_early_terminal_stop_is_not_all_gated() {
     let events = collect_stream(&gw, &chat_request()).await;
 
     assert!(
+        matches!(events.first(), Some(StreamEvent::ProviderSwitch { from_adapter, to_adapter, .. }) if from_adapter == "A" && to_adapter == "B"),
+        "a terminal 401 must fall over to the other router (leading ProviderSwitch), got {events:?}"
+    );
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Done { model, .. }) if model == "b-model"),
+        "the request must complete on the other router (Done for b-model), got {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Error { .. })),
+        "a per-router terminal fallover must not emit an Error event, got {events:?}"
+    );
+    let entry = gw
+        .model_lockout
+        .get("A:a-model")
+        .expect("the terminal 401 still records its per-endpoint lockout");
+    assert_eq!(entry.reason, LockReason::Auth);
+    assert!(
+        entry.until.is_none(),
+        "an auth lockout is terminal (until = None)"
+    );
+}
+
+/// gh#196 streaming parity, second half: a same-router candidate after a
+/// terminal failure is skipped WITHOUT being attempted, while a later
+/// other-router candidate still serves — exactly one `ProviderSwitch`
+/// (the skipped candidate never streams, so it never earns a switch).
+#[tokio::test]
+async fn execute_stream_terminal_401_skips_same_router_candidate_but_serves_other_router() {
+    let gw = a_fail_a2_b_chain_gateway(vec![FallbackTrigger::ProviderError]);
+    register_stream_err(&gw, "failing", || GatewayError::Authentication {
+        adapter: "failing".into(),
+        message: "bad key".into(),
+    })
+    .await;
+    gw.adapters
+        .register_chat(Arc::new(FakeStreamer {
+            id: "noop".to_string(),
+        }))
+        .await;
+
+    let events = collect_stream(&gw, &chat_request()).await;
+
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Done { model, .. }) if model == "noop"),
+        "the other-router candidate must serve after the same-router skip, got {events:?}"
+    );
+    let switches: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::ProviderSwitch {
+                from_adapter,
+                from_model,
+                to_adapter,
+                to_model,
+                ..
+            } => Some((
+                from_model.clone(),
+                to_model.clone(),
+                from_adapter.clone(),
+                to_adapter.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        switches,
+        vec![(
+            "fail-model".to_string(),
+            "noop".to_string(),
+            "failing".to_string(),
+            "noop".to_string(),
+        )],
+        "exactly one switch, straight from fail-model to noop: fail-model-2 on the dead router is skipped un-attempted, got {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Error { .. })),
+        "a per-router terminal fallover must not emit an Error event, got {events:?}"
+    );
+}
+
+/// gh#196 streaming parity, exhaustion half: a chain entirely on the
+/// dead router ends in a terminal `all_gated` error with NO deadline
+/// (the remedy is a human, not a wake-up), not a plain chain-wide stop.
+#[tokio::test]
+async fn execute_stream_terminal_credits_on_one_router_exhausts_all_gated() {
+    let gw = same_router_only_chain_gateway(vec![FallbackTrigger::ProviderError]);
+    register_stream_err(&gw, "failing", || GatewayError::ProviderError {
+        adapter: "failing".into(),
+        message: "insufficient credits".into(),
+        status: Some(403),
+    })
+    .await;
+
+    let events = collect_stream(&gw, &chat_request()).await;
+
+    assert!(
         !events.iter().any(|e| matches!(e, StreamEvent::Done { .. })),
-        "the untried B must never stream (auth stops the walk), got {events:?}"
+        "nothing on the dead router may stream, got {events:?}"
     );
     match events.last() {
         Some(StreamEvent::Error {
             code, resume_after, ..
         }) => {
-            assert_ne!(code, "all_gated", "an early terminal stop is NOT all_gated");
-            assert_eq!(code, "authentication");
+            assert_eq!(code, "all_gated", "every attempt gated ⇒ all_gated code");
             assert!(
                 resume_after.is_none(),
-                "a non-fallback stop with an untried candidate carries no resume_after"
+                "a terminal credits gate has no wake-up deadline"
             );
         }
-        other => panic!("expected a terminal plain Error, got {other:?}"),
+        other => panic!("expected a terminal all_gated Error, got {other:?}"),
     }
 }
 

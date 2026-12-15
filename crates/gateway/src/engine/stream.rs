@@ -22,9 +22,12 @@ impl super::Gateway {
     /// registered adapter) is skipped to the next candidate when the chain's
     /// `fallback_triggers` allow it, and a [`StreamEvent::ProviderSwitch`] is
     /// emitted ahead of the next candidate's output so the consumer observes
-    /// the switch. Once a candidate begins streaming, an error mid-stream is
-    /// surfaced as a terminal [`StreamEvent::Error`] and the stream stops — no
-    /// mid-stream fallback, since bytes have already been sent.
+    /// the switch. A terminal limit (401 / credits, gh#196) is scoped to its
+    /// router: same-router candidates are skipped un-attempted and
+    /// other-router candidates are still tried. Once a candidate begins
+    /// streaming, an error mid-stream is surfaced as a terminal
+    /// [`StreamEvent::Error`] and the stream stops — no mid-stream fallback,
+    /// since bytes have already been sent.
     ///
     /// # Terminal events
     /// A successful candidate ends with a [`StreamEvent::Done`] carrying the
@@ -154,9 +157,36 @@ impl super::Gateway {
             // a terminal `Error` when every candidate fails at setup).
             let mut pending_switches: Vec<StreamEvent> = Vec::new();
             let total = candidates.len();
+            // Routers a terminal failure (401 / credits) has just shown to need a
+            // human — the credential behind each is dead (gh#196). A later
+            // candidate on one of these routers is skipped without being attempted
+            // (it would fail on the same credential); a candidate on any OTHER
+            // router keeps going — its credential is untouched by the failure.
+            // Mirrors `execute`'s `dead_routers`. Maps router → the remedy the
+            // terminal failure named, so each skip contributes the same gate as
+            // the failure behind it.
+            let mut dead_routers: std::collections::HashMap<
+                String,
+                crate::types::error::HumanAction,
+            > = std::collections::HashMap::new();
+            // The most recent setup failure's code/message, for the terminal
+            // event when the walk ends on a dead-router skip of the last
+            // candidate (no setup failure then falls through to the in-loop
+            // exhaustion branch, whose code/message this reproduces).
+            let mut last_fail_code = String::new();
+            let mut last_fail_message = String::new();
 
             for (idx, candidate) in candidates.iter().enumerate() {
                 let has_more = idx + 1 < total;
+                if let Some(action) = dead_routers.get(&candidate.router) {
+                    tracing::debug!(
+                        adapter = %candidate.router,
+                        model = %candidate.model,
+                        "candidate on a terminally-failed router; skipping without attempting"
+                    );
+                    contributions.push(super::exhaustion::GateContribution::Terminal(*action));
+                    continue;
+                }
                 let endpoint = candidate.endpoint_key();
                 // Wall time for THIS candidate's setup/acquisition attempt — not
                 // the time to stream to completion (Task 5's job). No tokens
@@ -178,6 +208,10 @@ impl super::Gateway {
                 let mut fail_code = String::new();
                 let mut fail_message = String::new();
                 let mut fail_should_fallback = false;
+                // The terminal reason when this setup failure classifies as a
+                // terminal limit (401 / credits): the failure dead-routers this
+                // candidate's router (gh#196) rather than stopping the walk.
+                let mut fail_terminal: Option<crate::gates::lockout::LockReason> = None;
                 // The real setup `GatewayError`, retained so it reaches the
                 // recorder sinks (cooldown / lockout) and drives exhaustion
                 // aggregation. `None` for the no-adapter arm (not a provider
@@ -201,11 +235,17 @@ impl super::Gateway {
                             fail_message = e.to_string();
                             // Classify-first fallover, identical to `execute` (§3.1):
                             // a recoverable provider limit demotes on THIS request;
-                            // a terminal one stops; a non-limit error keeps the
-                            // configured trigger semantics.
-                            fail_should_fallback = match crate::gates::lockout::classify(&e) {
+                            // a terminal one dead-routers its router (gh#196) and
+                            // walks on; a non-limit error keeps the configured
+                            // trigger semantics.
+                            let classification = crate::gates::lockout::classify(&e);
+                            fail_should_fallback = match classification {
                                 Some(reason) => reason.is_recoverable(),
                                 None => e.should_trigger_fallback(&fallback_triggers),
+                            };
+                            fail_terminal = match classification {
+                                Some(reason) if reason.is_terminal() => Some(reason),
+                                _ => None,
                             };
                             fail_error = Some(e);
                         }
@@ -228,12 +268,18 @@ impl super::Gateway {
                                     fail_code = stream_error_code(&e);
                                     fail_message = e.to_string();
                                     // Classify-first fallover, identical to
-                                    // `execute` (§3.1).
-                                    fail_should_fallback =
-                                        match crate::gates::lockout::classify(&e) {
-                                            Some(reason) => reason.is_recoverable(),
-                                            None => e.should_trigger_fallback(&fallback_triggers),
-                                        };
+                                    // `execute` (§3.1): a recoverable limit demotes
+                                    // here; a terminal one dead-routers its router
+                                    // (gh#196) and the walk continues.
+                                    let classification = crate::gates::lockout::classify(&e);
+                                    fail_should_fallback = match classification {
+                                        Some(reason) => reason.is_recoverable(),
+                                        None => e.should_trigger_fallback(&fallback_triggers),
+                                    };
+                                    fail_terminal = match classification {
+                                        Some(reason) if reason.is_terminal() => Some(reason),
+                                        _ => None,
+                                    };
                                     fail_error = Some(e);
                                 }
                             }
@@ -576,16 +622,35 @@ impl super::Gateway {
                         contributions.push(super::exhaustion::GateContribution::HardFailure);
                     }
                 }
+                // A terminal failure dead-routers its router: same-router
+                // candidates are skipped from here on; other-router candidates
+                // are still tried (gh#196, mirroring `execute`).
+                if let Some(reason) = fail_terminal {
+                    dead_routers.insert(
+                        candidate.router.clone(),
+                        super::exhaustion::human_action_for_terminal(reason),
+                    );
+                }
+                let will_fall_back = fail_should_fallback || fail_terminal.is_some();
+                last_fail_code = fail_code.clone();
+                last_fail_message = fail_message.clone();
                 tracing::warn!(
                     adapter = %candidate.router,
                     model = %candidate.model,
                     error = %fail_message,
-                    will_fall_back = has_more && fail_should_fallback,
+                    will_fall_back = has_more && will_fall_back,
                     "streaming candidate failed before first byte"
                 );
 
-                if has_more && fail_should_fallback {
-                    let next = &candidates[idx + 1];
+                // The next candidate this walk will actually try: the first
+                // one after this exit whose router is not dead. A terminal
+                // failure above has just dead-routered its own router, so a
+                // same-router neighbour is skipped, not named by the switch.
+                let next_eligible = candidates
+                    .iter()
+                    .skip(idx + 1)
+                    .find(|c| !dead_routers.contains_key(&c.router));
+                if has_more && will_fall_back && let Some(next) = next_eligible {
                     pending_switches.push(StreamEvent::ProviderSwitch {
                         from_adapter: candidate.router.clone(),
                         from_model: candidate.model.clone(),
@@ -640,12 +705,12 @@ impl super::Gateway {
                 for ev in pending_switches.drain(..) {
                     yield ev;
                 }
-                // Guard (mirrors `execute`): only aggregate to `AllGated` when the
-                // walk reached the LAST candidate (`!has_more`) — every candidate
-                // was attempted-and-gated. A non-fallback stop that left untried,
-                // still-eligible candidates (`has_more`) is NOT all-gated, so it
-                // stays a plain terminal error.
-                if !has_more {
+                // Guard (mirrors `execute`): only aggregate to `AllGated` when no
+                // still-eligible candidate remains (`next_eligible.is_none()`) —
+                // every candidate was attempted-and-gated or dead-router-skipped.
+                // A non-fallback stop that left an untried, still-eligible
+                // candidate is NOT all-gated, so it stays a plain terminal error.
+                if next_eligible.is_none() {
                     match super::exhaustion::all_gated_error(&skipped_owned, &contributions) {
                         Some(GatewayError::AllGated { resume_after, .. }) => {
                             yield StreamEvent::Error {
@@ -670,6 +735,33 @@ impl super::Gateway {
                     };
                 }
                 return;
+            }
+
+            // The walk ended on a dead-router skip of the last candidate: no
+            // candidate streamed and no setup failure fell through to the
+            // in-loop exhaustion branch (which returns), so the terminal error
+            // is emitted here — every candidate was attempted-and-gated or
+            // dead-router-skipped, so the `AllGated` aggregation applies; a
+            // hard fault still vetoes it inside `all_gated_error`, as in
+            // `execute`.
+            for ev in pending_switches.drain(..) {
+                yield ev;
+            }
+            match super::exhaustion::all_gated_error(&skipped_owned, &contributions) {
+                Some(GatewayError::AllGated { resume_after, .. }) => {
+                    yield StreamEvent::Error {
+                        code: "all_gated".to_string(),
+                        message: last_fail_message,
+                        resume_after,
+                    };
+                }
+                _ => {
+                    yield StreamEvent::Error {
+                        code: last_fail_code,
+                        message: last_fail_message,
+                        resume_after: None,
+                    };
+                }
             }
         };
 

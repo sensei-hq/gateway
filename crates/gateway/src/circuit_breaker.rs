@@ -30,11 +30,14 @@ pub struct CircuitBreakerConfig {
     /// natural key is router, and router-scoped breaker config is a
     /// follow-up, not something to invent here.
     ///
-    /// Same-endpoint bounded retry for transient errors and revisiting
-    /// terminal-error chain behaviour per-credential (auth/credit stopping
-    /// the whole chain walk even when later candidates use different
-    /// credentials) are likewise deferred as separate scoped decisions —
-    /// both change engine walk semantics and need their own slices.
+    /// Same-endpoint bounded retry for transient errors is likewise deferred as
+    /// a separate scoped decision — it changes engine walk semantics and needs
+    /// its own slice. Terminal-error chain behaviour per-credential (auth/credit
+    /// not stopping the whole chain walk when later candidates use different
+    /// credentials) is implemented, not deferred (gh#196): a terminal failure
+    /// dead-routers its own router and the walk continues on other routers, on
+    /// both the unary (`StepOutcome::DeadRouter`) and the streaming
+    /// pre-first-byte (`execute_stream`) walks.
     pub eviction_cap: usize,
 }
 
