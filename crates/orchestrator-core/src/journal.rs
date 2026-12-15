@@ -335,9 +335,22 @@ pub enum JournalEvent {
     /// `PlannerSelected` uses for a planner choice. Last delivery wins while the node is
     /// still paused; once it has completed, the node is folded complete and never
     /// re-executes, so a later signal changes nothing.
+    ///
+    /// `actor` is the authenticated decider when the signal came through
+    /// `Executor::answer_signal` (#193): the engine authorized the principal
+    /// against the node's approver list and the run's issuer BEFORE appending
+    /// this row, and recorded the principal's id. `None` means no decider
+    /// was recorded — a machine or internal signal (a raw journal append, or
+    /// a producer that predates #193). A raw journal append is still free
+    /// text — anyone who can reach the journal can write any `actor` — so
+    /// the guarantee is scoped to the answer API, not to this field.
+    /// `#[serde(default)]`: a stored row without the field deserializes as
+    /// `None`.
     SignalReceived {
         node: NodeId,
         payload: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
     },
     /// AG-8 #136: a business-level signal arrived, addressed by the key an
     /// `AwaitSignal` node declares on itself (the `key` field of
@@ -348,9 +361,22 @@ pub enum JournalEvent {
     /// node — and answers ONLY an `AwaitSignal`. A `HumanGate` is answerable
     /// ONLY by [`JournalEvent::GateDecided`], so this bypasses no menu
     /// validation, for the same reason `SignalReceived` does not.
+    ///
+    /// `actor` is the authenticated decider when the signal came through
+    /// `Executor::answer_signal_key` (#193): the engine authorized the
+    /// principal against the declaring node's approver list and the run's
+    /// issuer BEFORE appending this row, and recorded the principal's id.
+    /// `None` means no decider was recorded — a machine or internal signal
+    /// (a raw journal append, or a producer that predates #193). A raw
+    /// journal append is still free text — anyone who can reach the journal
+    /// can write any `actor` — so the guarantee is scoped to the answer API,
+    /// not to this field. `#[serde(default)]`: a stored row without the
+    /// field deserializes as `None`.
     SignalReceivedKey {
         key: String,
         payload: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
     },
     /// SP-6 s2: a `HumanGate` has begun asking, carrying the MENU the human was shown.
     ///
@@ -1278,6 +1304,85 @@ mod tests {
         );
     }
 
+    /// #193-followup: an old journal signal (no `actor`) loads as `None` — a
+    /// machine signal or a producer that predates the decider — and the format
+    /// stays at 1 because the field is additive. The serialization is also
+    /// byte-identical when `actor` is `None`, so old golden files see no change.
+    #[test]
+    fn an_old_signal_journal_loads_with_no_actor() {
+        assert_eq!(FORMAT_VERSION, 1);
+        let old_received =
+            r#"{"SignalReceived":{"node":"gate","payload":{"decision":"approved"}}}"#;
+        let e: JournalEvent =
+            serde_json::from_str(old_received).expect("old SignalReceived still loads");
+        match e {
+            JournalEvent::SignalReceived { actor, .. } => assert!(actor.is_none()),
+            other => panic!("wrong variant: {other:?}"),
+        }
+        let old_keyed =
+            r#"{"SignalReceivedKey":{"key":"order-42","payload":{"decision":"approved"}}}"#;
+        let e: JournalEvent =
+            serde_json::from_str(old_keyed).expect("old SignalReceivedKey still loads");
+        match e {
+            JournalEvent::SignalReceivedKey { actor, .. } => assert!(actor.is_none()),
+            other => panic!("wrong variant: {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_string(&JournalEvent::SignalReceived {
+                node: NodeId("gate".into()),
+                payload: serde_json::json!({"decision": "approved"}),
+                actor: None,
+            })
+            .expect("serializes"),
+            r#"{"SignalReceived":{"node":"gate","payload":{"decision":"approved"}}}"#,
+            "a `None` signal serializes byte-identically to before"
+        );
+        assert_eq!(
+            serde_json::to_string(&JournalEvent::SignalReceivedKey {
+                key: "order-42".into(),
+                payload: serde_json::json!({"decision": "approved"}),
+                actor: None,
+            })
+            .expect("serializes"),
+            r#"{"SignalReceivedKey":{"key":"order-42","payload":{"decision":"approved"}}}"#,
+            "a `None` keyed signal serializes byte-identically to before"
+        );
+    }
+
+    /// #193-followup: the authenticated decider round-trips through the journal.
+    #[test]
+    fn the_signal_actor_round_trips_through_the_journal() {
+        assert_eq!(FORMAT_VERSION, 1);
+        let received = JournalEvent::SignalReceived {
+            node: NodeId("gate".into()),
+            payload: serde_json::json!({"decision": "approved"}),
+            actor: Some("alice".into()),
+        };
+        let back: JournalEvent =
+            serde_json::from_str(&serde_json::to_string(&received).expect("serializes"))
+                .expect("round-trips");
+        match back {
+            JournalEvent::SignalReceived { actor, .. } => {
+                assert_eq!(actor.as_deref(), Some("alice"))
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+        let keyed = JournalEvent::SignalReceivedKey {
+            key: "order-42".into(),
+            payload: serde_json::json!({"decision": "approved"}),
+            actor: Some("bob".into()),
+        };
+        let back: JournalEvent =
+            serde_json::from_str(&serde_json::to_string(&keyed).expect("serializes"))
+                .expect("round-trips");
+        match back {
+            JournalEvent::SignalReceivedKey { actor, .. } => {
+                assert_eq!(actor.as_deref(), Some("bob"))
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
     /// AG-12: the money cap, a call's cost, the money raise and the snapshot's money half
     /// all round-trip — the fence stays at 1 because every one of them is additive.
     #[test]
@@ -1534,6 +1639,7 @@ mod tests {
         let received = JournalEvent::SignalReceived {
             node: NodeId("gate".into()),
             payload: serde_json::json!({"decision": "approved"}),
+            actor: None,
         };
         let s = serde_json::to_string(&received).expect("serializes");
         let back: JournalEvent = serde_json::from_str(&s).expect("round-trips");

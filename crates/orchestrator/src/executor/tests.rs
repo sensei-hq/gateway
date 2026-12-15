@@ -19719,6 +19719,7 @@ mod await_signal {
             vec![JournalEvent::SignalReceived {
                 node: gate(),
                 payload: serde_json::json!({ "decision": "approved" }),
+                actor: None,
             }],
         )
         .await;
@@ -19767,6 +19768,7 @@ mod await_signal {
             vec![JournalEvent::SignalReceivedKey {
                 key: "order-42".into(),
                 payload: serde_json::json!({ "decision": "approved" }),
+                actor: None,
             }],
         )
         .await;
@@ -19815,6 +19817,7 @@ mod await_signal {
             vec![JournalEvent::SignalReceivedKey {
                 key: "order-99".into(),
                 payload: serde_json::json!({ "decision": "approved" }),
+                actor: None,
             }],
         )
         .await;
@@ -19850,10 +19853,12 @@ mod await_signal {
                 JournalEvent::SignalReceivedKey {
                     key: "order-42".into(),
                     payload: serde_json::json!({ "decision": "draft" }),
+                    actor: None,
                 },
                 JournalEvent::SignalReceivedKey {
                     key: "order-42".into(),
                     payload: serde_json::json!({ "decision": "corrected" }),
+                    actor: None,
                 },
             ],
         )
@@ -19889,10 +19894,12 @@ mod await_signal {
                 JournalEvent::SignalReceivedKey {
                     key: "order-42".into(),
                     payload: serde_json::json!({ "decision": "keyed" }),
+                    actor: None,
                 },
                 JournalEvent::SignalReceived {
                     node: gate(),
                     payload: serde_json::json!({ "decision": "direct" }),
+                    actor: None,
                 },
             ],
         )
@@ -19927,6 +19934,7 @@ mod await_signal {
             vec![JournalEvent::SignalReceivedKey {
                 key: "order-42".into(),
                 payload: serde_json::json!({ "decision": "approved" }),
+                actor: None,
             }],
         )
         .await;
@@ -20412,6 +20420,7 @@ mod await_signal {
                 JournalEvent::SignalReceived {
                     node: gate(),
                     payload: serde_json::json!({ "decision": "approved" }),
+                    actor: None,
                 },
             )
             .await
@@ -20550,6 +20559,7 @@ mod await_signal {
             vec![JournalEvent::SignalReceived {
                 node: colliding.clone(),
                 payload: serde_json::json!({ "who": "one" }),
+                actor: None,
             }],
         )
         .await;
@@ -20665,6 +20675,7 @@ mod await_signal {
                 JournalEvent::SignalReceived {
                     node: gate(),
                     payload: serde_json::json!({ "decision": "approved" }),
+                    actor: None,
                 },
             )
             .await
@@ -20725,6 +20736,7 @@ mod await_signal {
             vec![JournalEvent::SignalReceived {
                 node: gate(),
                 payload: serde_json::json!({ "decision": "approved", "token": secret }),
+                actor: None,
             }],
         )
         .await;
@@ -25322,6 +25334,7 @@ mod human_loop_gate {
                 JournalEvent::SignalReceived {
                     node: after.clone(),
                     payload: serde_json::json!({ "ok": true }),
+                    actor: None,
                 },
             )
             .await
@@ -26180,6 +26193,7 @@ mod human_loop_gate {
                     JournalEvent::SignalReceived {
                         node: after.clone(),
                         payload: serde_json::json!({ "ok": true }),
+                        actor: None,
                     },
                 )
                 .await
@@ -31241,6 +31255,7 @@ mod tail_fold {
                 JournalEvent::SignalReceivedKey {
                     key: "k".into(),
                     payload: serde_json::json!(1),
+                    actor: None,
                 },
             ),
             (

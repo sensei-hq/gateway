@@ -250,7 +250,7 @@ fn fold_one(fold: &mut Fold, seq: Seq, event: &JournalEvent) {
         // silently-swallowed `SignalReceived` would mean a node that can never be
         // signalled, and it would compile perfectly. LAST wins: `insert` overwrites,
         // so an operator can correct a mistaken decision before the run resumes.
-        JournalEvent::SignalReceived { node, payload } => {
+        JournalEvent::SignalReceived { node, payload, .. } => {
             fold.signals.insert(node.clone(), payload.clone());
             fold.decision_seqs.insert(node.clone(), seq);
             fold.decision_rows
@@ -259,7 +259,7 @@ fn fold_one(fold: &mut Fold, seq: Seq, event: &JournalEvent) {
         // AG-8 #136: the keyed counterpart — EXPLICIT for the same reason as
         // above (a silently-swallowed keyed signal would mean a node that can
         // never be answered by its business key). LAST wins per key.
-        JournalEvent::SignalReceivedKey { key, payload } => {
+        JournalEvent::SignalReceivedKey { key, payload, .. } => {
             fold.keyed_signals.insert(key.clone(), payload.clone());
             fold.keyed_decision_seqs.insert(key.clone(), seq);
             fold.decision_rows
@@ -1467,6 +1467,7 @@ mod tests {
             JournalEvent::SignalReceived {
                 node: NodeId("gate".into()),
                 payload: serde_json::json!({"decision": "approved"}),
+                actor: None,
             },
         )];
         let fold = fold_journal(&evs);
@@ -1486,6 +1487,7 @@ mod tests {
                 JournalEvent::SignalReceived {
                     node: NodeId("gate".into()),
                     payload: serde_json::json!({ "decision": d }),
+                    actor: None,
                 },
             )
         };

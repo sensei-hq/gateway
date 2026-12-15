@@ -51,14 +51,14 @@ impl ExecutionJournal for LossyJournal {
                     effect_id: None,
                 }
             }
-            (Lossy::TruncatesOversizedSignal, JournalEvent::SignalReceived { node, payload })
-                if event_is_over_cap(&payload) =>
-            {
-                JournalEvent::SignalReceived {
-                    node,
-                    payload: serde_json::json!("truncated"),
-                }
-            }
+            (
+                Lossy::TruncatesOversizedSignal,
+                JournalEvent::SignalReceived { node, payload, .. },
+            ) if event_is_over_cap(&payload) => JournalEvent::SignalReceived {
+                node,
+                payload: serde_json::json!("truncated"),
+                actor: None,
+            },
             (_, other) => other,
         };
         self.inner.append(run, event).await

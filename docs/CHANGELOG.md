@@ -21,6 +21,12 @@ carries its own copy, so bump both together.
   identity validation — and record the principal's id as `actor`; a refusal
   is `OrchestratorError::NotAuthorized` and appends nothing. Additive only:
   `FORMAT_VERSION` stays 1.
+- #193-followup: the journal now records who decided a signal. `SignalReceived`
+  and `SignalReceivedKey` carry `actor: Option<String>` (`#[serde(default)]`)
+  — `Some(principal-id)` when the answer came through the engine-owned
+  `answer_signal` / `answer_signal_key`, `None` for machine or internal
+  signals. Old journals without the field load as `None`; `FORMAT_VERSION`
+  stays 1.
 
 ## 0.16.0 (2026-12-14) — AG-8 (#135–#166), #199, #200
 
