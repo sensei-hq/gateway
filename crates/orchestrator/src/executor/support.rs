@@ -1258,6 +1258,7 @@ mod tests {
                         total_tokens: 1_000,
                     }),
                     money_budget: None,
+                    issuer: None,
                 },
             ),
             (
@@ -1318,6 +1319,7 @@ mod tests {
                     money_budget: Some(MoneyBudget {
                         total_micro_usd: 1_000,
                     }),
+                    issuer: None,
                 },
             ),
             (
@@ -1356,6 +1358,7 @@ mod tests {
                 money_budget: Some(MoneyBudget {
                     total_micro_usd: 42,
                 }),
+                issuer: None,
             },
         )]);
         assert_eq!(
@@ -1378,6 +1381,7 @@ mod tests {
                     version: "v1".into(),
                     budget: Some(TokenBudget { total_tokens: 900 }),
                     money_budget: None,
+                    issuer: None,
                 },
             ),
             (
@@ -1448,6 +1452,7 @@ mod tests {
                 version: "v1".into(),
                 budget: None,
                 money_budget: None,
+                issuer: None,
             },
         )];
         let fold = fold_journal(&evs);

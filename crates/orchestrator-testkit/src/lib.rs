@@ -48,6 +48,7 @@ fn started(version: &str) -> JournalEvent {
         version: version.into(),
         budget: None,
         money_budget: None,
+        issuer: None,
     }
 }
 
@@ -243,6 +244,7 @@ pub async fn journal(j: &dyn ExecutionJournal) {
             money_budget: Some(orchestrator_core::MoneyBudget {
                 total_micro_usd: 100_000,
             }),
+            issuer: None,
         },
         JournalEvent::EffectRecorded {
             node: NodeId("n1".into()),

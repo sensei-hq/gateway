@@ -42,6 +42,7 @@ fn hold() -> Node {
         kind: NodeKind::AwaitSignal {
             timeout: None,
             key: None,
+            approvers: None,
         },
         deps: vec![],
     }
@@ -134,6 +135,7 @@ fn signal_graph() -> Graph {
                 kind: NodeKind::AwaitSignal {
                     timeout: None,
                     key: None,
+                    approvers: None,
                 },
                 deps: vec![],
             },
@@ -152,6 +154,7 @@ fn keyed_signal_graph() -> Graph {
                 kind: NodeKind::AwaitSignal {
                     timeout: None,
                     key: Some("order-42".into()),
+                    approvers: None,
                 },
                 deps: vec![],
             },
@@ -271,6 +274,7 @@ async fn an_early_signal_reports_received_without_an_ask_and_never_again() {
         version: "v1".into(),
         budget: None,
         money_budget: None,
+        issuer: None,
     })
     .await;
     h.append(JournalEvent::SignalReceived {
@@ -308,6 +312,7 @@ fn gate_graph() -> Graph {
                         },
                     ],
                     timeout: None,
+                    approvers: None,
                 },
                 deps: vec![],
             },
@@ -482,6 +487,7 @@ fn loop_gate_graph() -> Graph {
                                 stops: true,
                             },
                         ],
+                        approvers: None,
                     },
                     max_iters: 3,
                     budget_micro_usd: None,
@@ -987,6 +993,7 @@ async fn awaited_hooks_carry_the_recorded_deadline_and_the_journaled_prompt() {
     graph.nodes[1].kind = NodeKind::AwaitSignal {
         timeout: Some(hour),
         key: None,
+        approvers: None,
     };
     assert_eq!(
         h.drive_hitl(&graph).await,

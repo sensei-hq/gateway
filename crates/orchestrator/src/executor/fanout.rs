@@ -669,7 +669,7 @@ impl Executor {
                 // the question's `## Context`); the graph's `menu` is passed for the first
                 // ask only — every later drive resolves the decision against the JOURNALED
                 // copy. See `run_human_loop_gate`.
-                GateSpec::Human { agent, menu } => {
+                GateSpec::Human { agent, menu, .. } => {
                     let gate_path = NodeId(format!("{path}/__gate__"));
                     match self
                         .run_human_loop_gate(run, &gate_path, agent, menu, &output, fold)
@@ -710,7 +710,7 @@ impl Executor {
                 // hooks) but the ask and decision live at the Loop node's own id, and the
                 // step's `stop` is re-evaluated against each iteration's output rather
                 // than being a fixed menu `stops`.
-                GateSpec::HumanOnce { agent } => {
+                GateSpec::HumanOnce { agent, .. } => {
                     match self
                         .run_human_loop_gate_once(run, &loop_node.id, agent, &output, fold)
                         .await?

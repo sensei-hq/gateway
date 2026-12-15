@@ -140,6 +140,7 @@ fn agent_node(id: &str, agent: &str, input: &str) -> Node {
             agent: AgentRef(agent.into()),
             input: serde_json::json!(input),
             phase: None,
+            approvers: None,
         },
         deps: vec![],
     }
@@ -325,6 +326,7 @@ async fn agent_node_phase_selects_the_per_phase_chain() {
             agent: AgentRef("a".into()),
             input: serde_json::json!("hi"),
             phase: Some("plan".into()),
+            approvers: None,
         },
         deps: vec![],
     };
@@ -441,6 +443,7 @@ async fn phase_override_wins_over_base_route_through_from_config() {
             agent: AgentRef("a".into()),
             input: serde_json::json!("hi"),
             phase: Some("plan".into()),
+            approvers: None,
         },
         deps: vec![],
     };
@@ -3441,6 +3444,7 @@ async fn start_halts_on_determinism_violation_without_calling_gateway() {
                 // SP-DATA-5: this test doesn't exercise a budget.
                 budget: None,
                 money_budget: None,
+                issuer: None,
             },
         )
         .await
@@ -3504,6 +3508,7 @@ async fn start_refuses_resume_on_version_fence_mismatch() {
                 // SP-DATA-5: this test doesn't exercise a budget.
                 budget: None,
                 money_budget: None,
+                issuer: None,
             },
         )
         .await
@@ -4967,6 +4972,7 @@ fn agent_node_with_deps(id: &str, agent: &str, input: &str, deps: Vec<Dep>) -> N
             agent: AgentRef(agent.into()),
             input: serde_json::json!(input),
             phase: None,
+            approvers: None,
         },
         deps,
     }
@@ -7447,6 +7453,7 @@ async fn reload_bridges_a_resume_across_the_moved_generation() {
                 version,
                 budget: _,
                 money_budget: _,
+                issuer: _,
             } => Some(version),
             _ => None,
         })
@@ -7527,6 +7534,7 @@ async fn each_run_pins_the_generation_live_at_its_start() {
                         version,
                         budget: _,
                         money_budget: _,
+                        issuer: _,
                     } => Some(version),
                     _ => None,
                 })
@@ -7576,6 +7584,7 @@ async fn handle_wired_executor_resumes_a_partial_run_at_the_same_generation() {
                 version,
                 budget: _,
                 money_budget: _,
+                issuer: _,
             } => Some(version),
             _ => None,
         })
@@ -7691,6 +7700,7 @@ async fn start_on_a_handle_wired_executor_freshly_runs_and_pins_the_generation()
                 version,
                 budget: _,
                 money_budget: _,
+                issuer: _,
             } => Some(version),
             _ => None,
         })
@@ -13236,6 +13246,7 @@ fn run_started_with_budget(cap: u64) -> JournalEvent {
         version: "v1".into(),
         budget: Some(orchestrator_core::TokenBudget { total_tokens: cap }),
         money_budget: None,
+        issuer: None,
     }
 }
 
@@ -13328,6 +13339,7 @@ async fn budget_gate_stops_the_react_turn_producer() {
                     agent: AgentRef("a".into()),
                     input: serde_json::json!("hi"),
                     phase: None,
+                    approvers: None,
                 },
                 deps: vec![Dep::hard("n0")],
             },
@@ -14649,6 +14661,7 @@ async fn a_selector_cannot_swallow_the_executors_determinism_violation() {
                 version: "v1".into(),
                 budget: None,
                 money_budget: None,
+                issuer: None,
             },
         )
         .await
@@ -15046,6 +15059,7 @@ async fn the_react_turn_producer_journals_its_reported_usage() {
                 agent: AgentRef("a".into()),
                 input: serde_json::json!("hi"),
                 phase: None,
+                approvers: None,
             },
             deps: vec![],
         }],
@@ -15396,6 +15410,7 @@ async fn a_budgeted_agent_stops_between_react_turns() {
                 agent: AgentRef("a".into()),
                 input: serde_json::json!("hi"),
                 phase: None,
+                approvers: None,
             },
             deps: vec![],
         }],
@@ -16644,6 +16659,7 @@ async fn a_budgeted_agent_turn_is_clamped_and_counts_its_system_and_tools() {
                 agent: AgentRef("a".into()),
                 input: serde_json::json!("hi"),
                 phase: None,
+                approvers: None,
             },
             deps: vec![],
         }],
@@ -17437,6 +17453,7 @@ async fn a_budgeted_agent_turn_replays_from_its_memo_when_the_budget_moved() {
                 agent: AgentRef("a".into()),
                 input: serde_json::json!("hi"),
                 phase: None,
+                approvers: None,
             },
             deps: vec![],
         }],
@@ -19565,6 +19582,7 @@ mod scheduler_driver {
                     version: "v0-older-config".into(),
                     budget: None,
                     money_budget: None,
+                    issuer: None,
                 },
             )
             .await
@@ -19624,6 +19642,7 @@ mod await_signal {
                 kind: NodeKind::AwaitSignal {
                     timeout,
                     key: key.map(str::to_string),
+                    approvers: None,
                 },
                 deps: vec![],
             }],
@@ -19671,6 +19690,7 @@ mod await_signal {
                     version: "v1".into(),
                     budget: None,
                     money_budget: None,
+                    issuer: None,
                 },
             )
             .await
@@ -20042,6 +20062,7 @@ mod await_signal {
                     kind: NodeKind::AwaitSignal {
                         timeout: None,
                         key: None,
+                        approvers: None,
                     },
                     deps: vec![],
                 },
@@ -20106,6 +20127,7 @@ mod await_signal {
             kind: NodeKind::AwaitSignal {
                 timeout: Some(timeout),
                 key: None,
+                approvers: None,
             },
             deps: vec![],
         };
@@ -20114,6 +20136,7 @@ mod await_signal {
             kind: NodeKind::AwaitSignal {
                 timeout: None,
                 key: None,
+                approvers: None,
             },
             deps: vec![],
         };
@@ -20438,6 +20461,7 @@ mod await_signal {
                     kind: NodeKind::AwaitSignal {
                         timeout: Some(Duration::seconds(HOUR)),
                         key: None,
+                        approvers: None,
                     },
                     deps: vec![],
                 },
@@ -20509,6 +20533,7 @@ mod await_signal {
                     kind: NodeKind::AwaitSignal {
                         timeout: None,
                         key: None,
+                        approvers: None,
                     },
                     deps: vec![],
                 },
@@ -20785,6 +20810,7 @@ mod await_signal {
             kind: NodeKind::AwaitSignal {
                 timeout: Some(Duration::MAX),
                 key: None,
+                approvers: None,
             },
             deps: vec![],
         };
@@ -21016,6 +21042,7 @@ mod waiting_node_helpers {
             kind: NodeKind::AwaitSignal {
                 timeout: None,
                 key: None,
+                approvers: None,
             },
             deps: vec![],
         }
@@ -21204,6 +21231,7 @@ mod waiting_node_helpers {
                     version: "v1".into(),
                     budget: None,
                     money_budget: None,
+                    issuer: None,
                 },
             )
             .await
@@ -21223,6 +21251,7 @@ mod waiting_node_helpers {
             kind: NodeKind::AwaitSignal {
                 timeout: Some(Duration::milliseconds(1)),
                 key: None,
+                approvers: None,
             },
             deps: vec![],
         };
@@ -21326,6 +21355,7 @@ mod human_gate {
                 kind: NodeKind::HumanGate {
                     options: menu(),
                     timeout,
+                    approvers: None,
                 },
                 deps: vec![],
             }],
@@ -21796,6 +21826,7 @@ mod human_gate {
                         opt("reject", GateOutcome::Fail),
                     ],
                     timeout: None,
+                    approvers: None,
                 },
                 deps: vec![],
             }],
@@ -21892,6 +21923,7 @@ mod human_gate {
                     version: "v1".into(),
                     budget: None,
                     money_budget: None,
+                    issuer: None,
                 },
             )
             .await
@@ -22521,6 +22553,7 @@ mod human_agent {
                     version: "v1".into(),
                     budget: None,
                     money_budget: None,
+                    issuer: None,
                 },
             )
             .await
@@ -22809,6 +22842,7 @@ mod human_agent {
                         // the question.
                         input: serde_json::json!("THE-ACME-MSA-2026"),
                         phase: None,
+                        approvers: None,
                     },
                     deps: vec![Dep {
                         on: NodeId("brief".into()),
@@ -23720,6 +23754,7 @@ mod human_agent {
                         agent: AgentRef("reviewer".into()),
                         input: serde_json::json!("THE-ACME-MSA-2026"),
                         phase: None,
+                        approvers: None,
                     },
                     deps: vec![Dep::hard("brief")],
                 },
@@ -23845,6 +23880,7 @@ mod human_agent {
                         agent: AgentRef("reviewer".into()),
                         input: serde_json::json!("THE-ACME-MSA-2026"),
                         phase: None,
+                        approvers: None,
                     },
                     deps: vec![Dep::hard("brief"), Dep::hard("notes")],
                 },
@@ -23921,6 +23957,7 @@ mod human_agent {
                     version: "v1".into(),
                     budget: None,
                     money_budget: None,
+                    issuer: None,
                 },
             )
             .await
@@ -24133,6 +24170,7 @@ mod human_agent {
                         agent: AgentRef("reviewer".into()),
                         input: serde_json::json!("THE-ACME-MSA-2026"),
                         phase: None,
+                        approvers: None,
                     },
                     deps: vec![Dep::hard("brief")],
                 },
@@ -24223,6 +24261,7 @@ mod human_agent {
                     agent: AgentRef("reviewer".into()),
                     input: serde_json::json!("the Acme MSA"),
                     phase: None,
+                    approvers: None,
                 },
                 deps: vec![],
             }],
@@ -24381,6 +24420,7 @@ mod human_loop_gate {
                 gate: GateSpec::Human {
                     agent: AgentRef("reviewer".into()),
                     menu,
+                    approvers: None,
                 },
                 max_iters,
                 budget_micro_usd: None,
@@ -24437,6 +24477,7 @@ mod human_loop_gate {
                     kind: NodeKind::AwaitSignal {
                         timeout: None,
                         key: None,
+                        approvers: None,
                     },
                     deps: vec![Dep::hard(lp())],
                 },
@@ -25026,6 +25067,7 @@ mod human_loop_gate {
                     version: "v1".into(),
                     budget: None,
                     money_budget: None,
+                    issuer: None,
                 },
             )
             .await
@@ -25419,6 +25461,7 @@ mod human_loop_gate {
                     version: "v1".into(),
                     budget: None,
                     money_budget: None,
+                    issuer: None,
                 },
             )
             .await
@@ -25529,6 +25572,7 @@ mod human_loop_gate {
                     gate: GateSpec::Human {
                         agent: AgentRef("reviewer".into()),
                         menu: menu(),
+                        approvers: None,
                     },
                     max_iters: 3,
                     budget_micro_usd: None,
@@ -25604,6 +25648,7 @@ mod human_loop_gate {
                 version: "v1".into(),
                 budget: None,
                 money_budget: None,
+                issuer: None,
             },
             JournalEvent::NodeStarted { node: gate(0) },
             JournalEvent::NodeCompleted { node: gate(0) },
@@ -25667,6 +25712,7 @@ mod human_loop_gate {
                     version: "v1".into(),
                     budget: None,
                     money_budget: None,
+                    issuer: None,
                 },
             )
             .await
@@ -28957,6 +29003,7 @@ fn run_started_unbudgeted() -> JournalEvent {
         version: "v1".into(),
         budget: None,
         money_budget: None,
+        issuer: None,
     }
 }
 
@@ -30256,6 +30303,7 @@ mod loop_budget {
                     money_budget: Some(MoneyBudget {
                         total_micro_usd: cap_micro_usd,
                     }),
+                    issuer: None,
                 },
             )
             .await
@@ -30760,6 +30808,7 @@ mod loop_resume_tier {
                     input: serde_json::json!({ "goal": "g" }),
                     gate: GateSpec::HumanOnce {
                         agent: AgentRef("reviewer".into()),
+                        approvers: None,
                     },
                     max_iters,
                     budget_micro_usd: None,
@@ -31884,6 +31933,7 @@ mod moved_generation {
                     version: "v2#cfg0".into(),
                     budget: None,
                     money_budget: None,
+                    issuer: None,
                 },
             )
             .await
@@ -32308,6 +32358,7 @@ mod human_loop_gate_once {
                     input: serde_json::json!({ "prompt": "draft it" }),
                     gate: GateSpec::HumanOnce {
                         agent: AgentRef("reviewer".into()),
+                        approvers: None,
                     },
                     max_iters,
                     budget_micro_usd: None,
@@ -33910,6 +33961,7 @@ mod human_escalation {
                                 stops: true,
                             },
                         ],
+                        approvers: None,
                     },
                     max_iters: 2,
                     budget_micro_usd: None,

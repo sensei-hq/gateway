@@ -121,6 +121,7 @@ mod tests {
             // SP-DATA-5: this store test doesn't exercise a budget.
             budget: None,
             money_budget: None,
+            issuer: None,
         }
     }
 

@@ -157,6 +157,14 @@ pub enum JournalEvent {
         /// `None`, so a run without one serializes byte-identically to before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         money_budget: Option<crate::budget::MoneyBudget>,
+        /// #193: who submitted the run, journaled so the answer APIs can honor
+        /// "the issuer may always answer" without trusting the executor's
+        /// current configuration. `None` (and every pre-#193 journal) ⇒ no
+        /// issuer — the approver-list match then stands alone. Skipped when
+        /// `None`, so a run without one serializes byte-identically to before;
+        /// additive, like the caps above: [`FORMAT_VERSION`] stays 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issuer: Option<crate::principal::Principal>,
     },
     NodeStarted {
         node: NodeId,
@@ -375,10 +383,15 @@ pub enum JournalEvent {
     /// raw signal could answer one, `torii run signal --payload '{}'` would bypass every
     /// validation the slice adds.
     ///
-    /// `actor` is ATTRIBUTION, NOT AUTHENTICATION: it is whatever string the caller
-    /// supplied, so this answers "who claimed to decide", not "who decided". `note` is
-    /// `Option` because a `Complete` decision legitimately has none; the CLI separately
-    /// requires one for a `Fail` option (a documentation rule, not a safety rule).
+    /// `actor` is the authenticated decider when the decision came through
+    /// `Executor::answer_gate` (#193): the engine authorized the principal
+    /// against the node's approver list and the run's issuer BEFORE appending
+    /// this row, and recorded the principal's id. A raw journal append is
+    /// still free text — anyone who can reach the journal can write any
+    /// `actor` — so the guarantee is scoped to the answer API, not to this
+    /// field. `note` is `Option` because a `Complete` decision legitimately
+    /// has none; the CLI separately requires one for a `Fail` option (a
+    /// documentation rule, not a safety rule).
     GateDecided {
         node: NodeId,
         option: String,
@@ -468,10 +481,16 @@ pub enum JournalEvent {
     /// [`LoopGate::TextContains`](crate::graph::LoopGate::TextContains) both read
     /// `output["text"]`, and a dependent's `## Context` section renders the output as-is.
     ///
-    /// `actor` is ATTRIBUTION, NOT AUTHENTICATION — it is whatever string the caller
-    /// supplied — and it matters more here than on [`JournalEvent::GateDecided`]: a
-    /// gate's actor is an audit trail, whereas this one is recorded alongside text that
-    /// lands in the node's OUTPUT and so flows on into downstream model prompts.
+    /// `actor` is the authenticated answerer when the answer came through
+    /// `Executor::answer_agent` (#193): the engine authorized the principal
+    /// against the node's approver list and the run's issuer BEFORE appending
+    /// this row, and recorded the principal's id. A raw journal append is
+    /// still free text — anyone who can reach the journal can write any
+    /// `actor` — so the guarantee is scoped to the answer API, not to this
+    /// field. It matters more here than on [`JournalEvent::GateDecided`]: a
+    /// gate's actor is an audit trail, whereas this one is recorded alongside
+    /// text that lands in the node's OUTPUT and so flows on into downstream
+    /// model prompts.
     ///
     /// **`actor` is part of the node's OUTPUT, not journal-only attribution.** The
     /// completed node yields `{"text", "actor"}` (design §4 / AC2) — a SECOND canonical
@@ -619,12 +638,18 @@ pub enum JournalEvent {
     /// version of this doc said it did. The reason to keep the events apart is the menu
     /// vocabulary, not the decision's field set.)
     ///
-    /// `actor` is ATTRIBUTION, NOT AUTHENTICATION: whatever string the caller supplied,
-    /// so it answers "who claimed to decide", never "who decided", and must not be
-    /// branched on. A writer must REDACT it before appending, exactly as it redacts the
-    /// question — s3's whole-slice review found an unredacted `--as` to be a real
-    /// plaintext leak on this exact field (design §6; see the commentary at
-    /// `torii/src/cmd/human.rs`).
+    /// `actor` is the authenticated decider when the decision came through
+    /// `Executor::answer_loop_gate`/`answer_loop_once` (#193): the engine
+    /// authorized the principal against the loop's approver list and the
+    /// run's issuer BEFORE appending this row, and recorded the principal's
+    /// id. A raw journal append is still free text — anyone who can reach the
+    /// journal can write any `actor` — so the guarantee is scoped to the
+    /// answer APIs, not to this field. A writer must REDACT it before
+    /// appending, exactly as it redacts the question — s3's whole-slice review
+    /// found an unredacted `--as` to be a real plaintext leak on this exact
+    /// field (design §6; see the commentary at `torii/src/cmd/human.rs`).
+    /// (The answer APIs redact the principal id through the executor's
+    /// redactor at their own chokepoint.)
     ///
     /// **That obligation is the APPENDING writer's alone, and nothing downstream is a
     /// second line of defence.** Recorded here because the opposite is the natural
@@ -640,16 +665,19 @@ pub enum JournalEvent {
     /// redacted there. A loop gate's actor is written once and read only by an operator
     /// surface, so whatever reaches this field is what an audit reads forever.
     ///
-    /// The redaction therefore belongs at torii's decide path, and it has to be ADDED
-    /// there rather than inherited: `cmd::human::answer` redacts `--as` through
-    /// `redact_answer`, while `cmd::gate::decide` — the verb that will write THIS event —
-    /// deliberately does not, measuring the actor `Measured::AsGiven` on the ground that
-    /// `GateDecided.actor` goes through no redaction. A loop-gate branch bolted onto that
-    /// path inherits the gap silently, which is precisely how the s3 leak happened.
+    /// On the torii side, the redaction therefore belongs at torii's decide path, and
+    /// it has to be ADDED there rather than inherited: `cmd::human::answer` redacts
+    /// `--as` through `redact_answer`, while `cmd::gate::decide` — the verb that will
+    /// write THIS event — deliberately does not, measuring the actor
+    /// `Measured::AsGiven` on the ground that `GateDecided.actor` goes through no
+    /// redaction. A loop-gate branch bolted onto that path inherits the gap silently,
+    /// which is precisely how the s3 leak happened. (The engine-side answer APIs
+    /// redact at their own chokepoint, so a decision arriving through them carries
+    /// no unredacted actor either way.)
     ///
     /// **Why `actor` is REQUIRED**, a plain `String` exactly like
     /// [`JournalEvent::GateDecided`]'s and [`JournalEvent::AgentAnswered`]'s. A gate
-    /// decision is an APPROVAL, and an approval always records who claimed to give it.
+    /// decision is an APPROVAL, and an approval always records who gave it.
     /// That is not an analogy to s2: it is the same argument the s4 design makes for
     /// itself one section earlier (§3, "Expiry vs decision"), where reading expiry before
     /// the decision is justified on the ground that answering `continue` **authorizes
@@ -833,8 +861,13 @@ pub enum JournalEvent {
     /// `not_confirmed` refusal; `note` is journaled for the audit and is NOT shown to the
     /// model.
     ///
-    /// `actor` is ATTRIBUTION, NOT AUTHENTICATION, as on `GateDecided`: who may answer is the
-    /// operator surface's concern (`torii`), not the engine's.
+    /// `actor` is the authenticated answerer when the decision came through
+    /// `Executor::answer_tool_confirm` (#193): the engine authorized the
+    /// principal against the agent node's approver list and the run's issuer
+    /// BEFORE appending this row, and recorded the principal's id. A raw
+    /// journal append is still free text — anyone who can reach the journal
+    /// can write any `actor` — so the guarantee is scoped to the answer API,
+    /// not to this field.
     ToolConfirmDecided {
         node: NodeId,
         effect_id: EffectId,
@@ -1136,6 +1169,7 @@ mod tests {
                 total_tokens: 50_000,
             }),
             money_budget: None,
+            issuer: None,
         };
         let s = serde_json::to_string(&e).expect("serializes");
         let back: JournalEvent = serde_json::from_str(&s).expect("round-trips");
@@ -1162,6 +1196,7 @@ mod tests {
                 total_tokens: 50_000,
             }),
             money_budget: None,
+            issuer: None,
         };
         assert_eq!(
             serde_json::to_string(&started).unwrap(),
@@ -1218,6 +1253,7 @@ mod tests {
             money_budget: Some(crate::budget::MoneyBudget {
                 total_micro_usd: 2_500_000,
             }),
+            issuer: None,
         };
         let back: JournalEvent =
             serde_json::from_str(&serde_json::to_string(&started).unwrap()).unwrap();
@@ -2014,6 +2050,7 @@ mod tests {
                     version: "v1".into(),
                     budget: None,
                     money_budget: None,
+                    issuer: None,
                 },
             ),
             ev(3, "later", Some(999)),

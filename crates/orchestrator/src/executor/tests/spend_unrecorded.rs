@@ -231,6 +231,7 @@ async fn a_paid_react_turn_whose_spend_was_not_journaled_is_never_redispatched_b
                 agent: AgentRef("a".into()),
                 input: serde_json::json!("hi"),
                 phase: None,
+                approvers: None,
             },
             deps: vec![],
         }],
@@ -778,6 +779,7 @@ async fn a_selectors_later_fault_does_not_overwrite_its_unrecorded_spend() {
                 money_budget: Some(MoneyBudget {
                     total_micro_usd: CAP,
                 }),
+                issuer: None,
             },
         )
         .await

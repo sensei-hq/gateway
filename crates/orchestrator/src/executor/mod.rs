@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::tools::{ReconcileRegistry, ToolRegistry};
 
 mod agent;
+mod answer;
 mod branch;
 mod content;
 mod dispatch;
@@ -128,6 +129,18 @@ pub struct Executor {
     /// `start_inner` exactly like the expansion seed; read by the Loop-`Expand`
     /// arm to decide whether the resume tier applies.
     resumed: bool,
+    /// #193: who submits runs started by THIS executor, journaled onto
+    /// `RunStarted.issuer` at submit, so the answer APIs can honor "the issuer
+    /// may always answer" from the journal rather than from whichever executor
+    /// happens to be answering. `None` (the default) ⇒ runs are submitted
+    /// with no issuer — the approver lists then stand alone. Set via
+    /// [`with_issuer`](Self::with_issuer).
+    issuer: Option<orchestrator_core::Principal>,
+    /// #193: the identity validator the answer APIs consult before journaling
+    /// a human answer. `None` (the default) ⇒ identity is taken on trust and
+    /// only the approver-list / issuer match runs. Set via
+    /// [`with_authorizer`](Self::with_authorizer).
+    authorizer: Option<Arc<dyn orchestrator_core::Authorizer>>,
 }
 
 /// The terminal outcome of a run: the nodes that completed, the first failure,
@@ -567,7 +580,9 @@ struct ContextBudget {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct AgentAnswer {
     text: String,
-    /// ATTRIBUTION, NOT AUTHENTICATION — see `JournalEvent::AgentAnswered`.
+    /// Whether this was an authenticated answer or a raw append — see
+    /// `JournalEvent::AgentAnswered` (the engine's `answer_*` APIs authenticate;
+    /// a raw journal append does not).
     actor: String,
 }
 
@@ -585,7 +600,9 @@ enum DecisionContent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct ToolConfirmDecision {
     approved: bool,
-    /// ATTRIBUTION, NOT AUTHENTICATION — see `JournalEvent::ToolConfirmDecided`.
+    /// Whether this was an authenticated answer or a raw append — see
+    /// `JournalEvent::ToolConfirmDecided` (the engine's `answer_*` APIs authenticate;
+    /// a raw journal append does not).
     actor: String,
     note: Option<String>,
 }
@@ -594,7 +611,9 @@ struct ToolConfirmDecision {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct GateDecision {
     option: String,
-    /// ATTRIBUTION, NOT AUTHENTICATION — see `JournalEvent::GateDecided`.
+    /// Whether this was an authenticated answer or a raw append — see
+    /// `JournalEvent::GateDecided` (the engine's `answer_*` APIs authenticate;
+    /// a raw journal append does not).
     actor: String,
     note: Option<String>,
 }
@@ -603,7 +622,9 @@ struct GateDecision {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct LoopGateDecision {
     option: String,
-    /// ATTRIBUTION, NOT AUTHENTICATION — see `JournalEvent::LoopGateDecided`.
+    /// Whether this was an authenticated answer or a raw append — see
+    /// `JournalEvent::LoopGateDecided` (the engine's `answer_*` APIs authenticate;
+    /// a raw journal append does not).
     ///
     /// A required `String`, the SAME shape as [`GateDecision::actor`] and
     /// [`AgentAnswer::actor`], because a loop gate's decision is an approval on exactly
@@ -1092,6 +1113,8 @@ impl Executor {
             expansion_counters: Arc::new(ExpansionCounters::default()),
             resume_chain: None,
             resumed: false,
+            issuer: None,
+            authorizer: None,
         }
     }
 
@@ -1332,6 +1355,27 @@ impl Executor {
         self
     }
 
+    /// Name the principal that submits runs started by THIS executor (#193).
+    /// Stamped onto `RunStarted.issuer` at submit (both `run` and the fresh
+    /// branch of `start` funnel through the same append), so the answer APIs
+    /// honor the issuer from the journal — not from whichever executor happens
+    /// to answer later. Default none ⇒ runs carry no issuer and the approver
+    /// lists stand alone.
+    pub fn with_issuer(mut self, issuer: orchestrator_core::Principal) -> Self {
+        self.issuer = Some(issuer);
+        self
+    }
+
+    /// Wire the identity validator the answer APIs (`answer_gate`,
+    /// `answer_signal`, `answer_agent`, `answer_loop_gate`,
+    /// `answer_loop_once`, `answer_tool_confirm`) consult before journaling a
+    /// human answer (#193). Default none ⇒ identity is taken on trust; the
+    /// approver-list / issuer match still runs.
+    pub fn with_authorizer(mut self, authorizer: Arc<dyn orchestrator_core::Authorizer>) -> Self {
+        self.authorizer = Some(authorizer);
+        self
+    }
+
     /// Mark this per-drive clone as a journal continuation (AG-8 #146) — set in
     /// `start_inner` on the non-empty-journal branch only. `run()` never sets it.
     fn with_resumed(mut self) -> Self {
@@ -1428,6 +1472,7 @@ impl Executor {
                 version: this.version.clone(),
                 budget: budget.tokens,
                 money_budget: budget.money,
+                issuer: this.issuer.clone(),
             },
         )
         .await?;
@@ -1515,6 +1560,7 @@ impl Executor {
                 version,
                 budget: _,
                 money_budget: _,
+                issuer: _,
             } => Some(version.clone()),
             _ => None,
         });
@@ -2187,6 +2233,7 @@ impl Executor {
                 agent,
                 input,
                 phase,
+                ..
             } => {
                 let context = self.resolve_context(run, node).await?;
                 match self
@@ -2227,7 +2274,7 @@ impl Executor {
             NodeKind::Subgraph { .. } => self.run_subgraph(run, node, fold).await,
             NodeKind::Branch { .. } => self.run_branch(run, node, prior_outputs, fold).await,
             NodeKind::Expand { .. } => self.run_expand(run, node, fold).await,
-            NodeKind::AwaitSignal { timeout, key } => {
+            NodeKind::AwaitSignal { timeout, key, .. } => {
                 self.run_await_signal(run, node, *timeout, key.as_deref(), fold)
                     .await
             }
@@ -2238,7 +2285,9 @@ impl Executor {
             // already claimed a batch of runs and taken their leases, leaving
             // `(Waking, next_wake: None)` rows that every later `tick()` reclaims and
             // dies on again.
-            NodeKind::HumanGate { options, timeout } => {
+            NodeKind::HumanGate {
+                options, timeout, ..
+            } => {
                 self.run_human_gate(run, node, options, *timeout, fold)
                     .await
             }
