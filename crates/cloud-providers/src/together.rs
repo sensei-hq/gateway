@@ -45,8 +45,6 @@ struct ImageData {
 // ---------------------------------------------------------------------------
 
 const BASE_URL: &str = "https://api.together.xyz";
-const DEFAULT_CHAT_MODEL: &str = "meta-llama/Llama-3.3-70B-Instruct-Turbo";
-const DEFAULT_IMAGE_MODEL: &str = "black-forest-labs/FLUX.1-schnell-Free";
 
 fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
     resolve_api_key(config).ok_or_else(|| GatewayError::Authentication {
@@ -107,14 +105,7 @@ impl kernel::adapters::capability::ChatModel for TogetherAdapter {
         // core treats the key as optional (local providers need none), so
         // the contract is enforced here, mirroring the OpenAI adapter.
         require_api_key(config)?;
-        openai_compat::chat(
-            &self.client,
-            base_url(config),
-            DEFAULT_CHAT_MODEL,
-            config,
-            req,
-        )
-        .await
+        openai_compat::chat(&self.client, base_url(config), "together", config, req).await
     }
 
     async fn chat_stream(
@@ -124,7 +115,7 @@ impl kernel::adapters::capability::ChatModel for TogetherAdapter {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, GatewayError>> + Send>>, GatewayError>
     {
         require_api_key(config)?;
-        openai_compat::chat_stream(base_url(config), DEFAULT_CHAT_MODEL, config, req).await
+        openai_compat::chat_stream(base_url(config), "together", config, req).await
     }
 }
 
@@ -140,7 +131,7 @@ impl kernel::adapters::capability::ImageModel for TogetherAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_IMAGE_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error("together", "image"))?;
 
         let body = ImageGenerateRequest {
             model,
@@ -230,7 +221,7 @@ mod tests {
     #[test]
     fn build_image_request() {
         let body = ImageGenerateRequest {
-            model: DEFAULT_IMAGE_MODEL.to_string(),
+            model: "black-forest-labs/FLUX.1-schnell-Free".to_string(),
             prompt: "A sunset over mountains".to_string(),
             n: 1,
             size: Some("1024x1024".to_string()),
@@ -238,7 +229,7 @@ mod tests {
 
         let json = serde_json::to_value(&body).unwrap();
 
-        assert_eq!(json["model"], DEFAULT_IMAGE_MODEL);
+        assert_eq!(json["model"], "black-forest-labs/FLUX.1-schnell-Free");
         assert_eq!(json["prompt"], "A sunset over mountains");
         assert_eq!(json["n"], 1);
         assert_eq!(json["size"], "1024x1024");
@@ -299,5 +290,91 @@ mod tests {
             matches!(err, GatewayError::Authentication { .. }),
             "expected Authentication error, got: {err:?}",
         );
+    }
+
+    // gh#207: no baked-in fallback models — a call with no `model` is a
+    // clear `InvalidRequest` (chat/image classes are distinct). The keyed
+    // config passes the auth check so the model check fires pre-network.
+
+    fn keyed_config() -> RouterConfig {
+        RouterConfig {
+            adapter: None,
+            url: "http://127.0.0.1:9".into(),
+            api_key_env: None,
+            api_key: Some("test-key".into()),
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: Some(1000),
+            headers: std::collections::HashMap::new(),
+        }
+    }
+
+    fn assert_missing_model(err: &GatewayError) {
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(message.contains("together"), "names the adapter: {message}");
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
+
+    fn none_chat() -> ChatRequest {
+        ChatRequest {
+            model: None,
+            messages: vec![Message::text(MessageRole::User, "Hello".to_string())],
+            system: None,
+            max_tokens: Some(64),
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let adapter = TogetherAdapter::new().unwrap();
+        let err = adapter
+            .chat(&keyed_config(), &none_chat())
+            .await
+            .unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let adapter = TogetherAdapter::new().unwrap();
+        let err = match adapter.chat_stream(&keyed_config(), &none_chat()).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected InvalidRequest, got Ok"),
+        };
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn image_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ImageModel;
+        let adapter = TogetherAdapter::new().unwrap();
+        let req = ImageRequest {
+            model: None,
+            prompt: "A cat".into(),
+            size: None,
+            quality: None,
+            style: None,
+            n: 1,
+        };
+        let err = adapter
+            .generate_image(&keyed_config(), &req)
+            .await
+            .unwrap_err();
+        assert_missing_model(&err);
     }
 }

@@ -25,7 +25,7 @@ mod common;
 
 fn chat_request() -> ChatRequest {
     ChatRequest {
-        model: None,
+        model: Some("gemini-2.0-flash".into()),
         messages: vec![Message::text(MessageRole::User, "Hello, world!")],
         system: None,
         max_tokens: Some(128),

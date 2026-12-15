@@ -104,7 +104,7 @@ delegate to the shared `adapters::openai_compat` core, exactly like the built-in
 
 ```rust
 async fn chat(&self, config: &RouterConfig, req: &ChatRequest) -> Result<ChatResponse, GatewayError> {
-    openai_compat::chat(&self.client, base_url(config), DEFAULT_MODEL, config, req).await
+    openai_compat::chat(&self.client, base_url(config), "my-provider", config, req).await
 }
 ```
 
@@ -115,6 +115,7 @@ That gives you chat + tools + multimodal + streaming + embeddings for free. Read
 
 - `id()` is fixed and must match the router key — that's how the engine finds you.
 - Don't bake in models/endpoints/versions; read them from `RouterConfig` (`url`,
-  `headers`) and the request. Constants are fallback-only.
+  `headers`) and the request. There is no default model: a call with no `model` is
+  `GatewayError::InvalidRequest`, so the caller must pin one.
 - Fail fast: return `GatewayError::Authentication` before any network I/O when a
   required key is missing.

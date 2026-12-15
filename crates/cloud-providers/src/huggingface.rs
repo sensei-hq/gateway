@@ -16,13 +16,6 @@ use kernel::types::request::StreamChunk;
 /// to target a dedicated HF **Inference Endpoint** (same wire format).
 const BASE_URL: &str = "https://router.huggingface.co/v1";
 
-/// Fallback model only. The gateway injects the resolved model per request
-/// (from config/chain or a caller pin), so this is essentially never used —
-/// HF hosts thousands of models and has no meaningful universal default. Kept
-/// so a bare, model-less direct call still resolves to something rather than
-/// panicking; operators drive the real model through config.
-const DEFAULT_MODEL: &str = "meta-llama/Llama-3.3-70B-Instruct";
-
 /// Adapter for the Hugging Face Inference router (`router.huggingface.co/v1`) —
 /// an OpenAI-compatible endpoint authenticated with a bearer HF token and
 /// metered pay-as-you-go. Chat, streaming, tool-calling, and embeddings all
@@ -73,7 +66,7 @@ impl kernel::adapters::capability::ChatModel for HuggingFaceAdapter {
         req: &ChatRequest,
     ) -> Result<ChatResponse, GatewayError> {
         require_api_key(config)?;
-        openai_compat::chat(&self.client, base_url(config), DEFAULT_MODEL, config, req).await
+        openai_compat::chat(&self.client, base_url(config), "huggingface", config, req).await
     }
 
     async fn chat_stream(
@@ -83,7 +76,7 @@ impl kernel::adapters::capability::ChatModel for HuggingFaceAdapter {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, GatewayError>> + Send>>, GatewayError>
     {
         require_api_key(config)?;
-        openai_compat::chat_stream(base_url(config), DEFAULT_MODEL, config, req).await
+        openai_compat::chat_stream(base_url(config), "huggingface", config, req).await
     }
 }
 
@@ -95,7 +88,7 @@ impl kernel::adapters::capability::EmbedModel for HuggingFaceAdapter {
         req: &EmbedRequest,
     ) -> Result<EmbedResponse, GatewayError> {
         require_api_key(config)?;
-        openai_compat::embed(&self.client, base_url(config), DEFAULT_MODEL, config, req).await
+        openai_compat::embed(&self.client, base_url(config), "huggingface", config, req).await
     }
 }
 
@@ -179,5 +172,75 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, GatewayError::Authentication { .. }));
+    }
+
+    // gh#207: no baked-in fallback model (HF has no universal default —
+    // thousands of models) — a call with no `model` is a clear
+    // `InvalidRequest`. A wrong-class default here was the Llama chat id.
+
+    fn keyed_cfg() -> RouterConfig {
+        cfg("http://127.0.0.1:9", Some("test-key"))
+    }
+
+    fn assert_missing_model(err: &GatewayError) {
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(
+                    message.contains("huggingface"),
+                    "names the adapter: {message}"
+                );
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
+
+    fn none_chat() -> ChatRequest {
+        ChatRequest {
+            model: None,
+            messages: Vec::new(),
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let a = HuggingFaceAdapter::new().unwrap();
+        let err = a.chat(&keyed_cfg(), &none_chat()).await.unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let a = HuggingFaceAdapter::new().unwrap();
+        let err = match a.chat_stream(&keyed_cfg(), &none_chat()).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected InvalidRequest, got Ok"),
+        };
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn embed_without_model_is_invalid_request() {
+        use kernel::adapters::capability::EmbedModel;
+        let a = HuggingFaceAdapter::new().unwrap();
+        let req = EmbedRequest {
+            model: None,
+            texts: vec!["hi".into()],
+        };
+        let err = a.embed(&keyed_cfg(), &req).await.unwrap_err();
+        assert_missing_model(&err);
     }
 }

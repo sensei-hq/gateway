@@ -767,10 +767,9 @@ mod tests {
             thinking: None,
         };
 
-        let model = req
-            .model
-            .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        // gh#207: the request pins the model explicitly — there is no
+        // adapter-level fallback to mirror here.
+        let model = req.model.clone().expect("test sets an explicit model");
         let body = AnthropicRequest {
             model: model.clone(),
             messages: build_messages(&req.messages, false),

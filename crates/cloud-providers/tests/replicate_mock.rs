@@ -131,8 +131,8 @@ async fn replicate_video_succeeds_with_string_output() {
 
     let adapter = ReplicateAdapter::new().unwrap();
     let config = router_config(&server.uri());
-    // No model on the request -> DEFAULT_MODEL is used.
-    let request = video_request(None);
+    // Explicit model (gh#207: the adapter no longer supplies one).
+    let request = video_request(Some("tencent/hunyuan-video"));
 
     let response = adapter.generate_video(&config, &request).await.unwrap();
     let videos = response.videos;
@@ -173,8 +173,8 @@ async fn replicate_image_succeeds() {
 
     let adapter = ReplicateAdapter::new().unwrap();
     let config = router_config(&server.uri());
-    // No model -> image branch default "black-forest-labs/flux-schnell".
-    let request = image_request(None);
+    // Explicit model (gh#207: the adapter no longer supplies one).
+    let request = image_request(Some("black-forest-labs/flux-schnell"));
 
     let response = adapter.generate_image(&config, &request).await.unwrap();
     let images = response.images;

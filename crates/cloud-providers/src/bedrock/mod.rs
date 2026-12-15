@@ -51,14 +51,6 @@ use convert::{
 };
 
 const ADAPTER_ID: &str = "bedrock";
-/// Sensible default model id when callers don't specify one. Anthropic's
-/// Claude Sonnet 3.5 v2 is the most broadly available Bedrock chat
-/// model at the time of writing.
-const DEFAULT_MODEL: &str = "anthropic.claude-3-5-sonnet-20241022-v2:0";
-/// Default embedding model when callers don't specify one. Titan v2
-/// is the highest-quality first-party embedding model on Bedrock and
-/// has the broadest regional availability.
-const DEFAULT_EMBED_MODEL: &str = "amazon.titan-embed-text-v2:0";
 const DEFAULT_MAX_TOKENS: i32 = 1024;
 
 pub struct BedrockAdapter {
@@ -212,7 +204,7 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
         let model_id = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error(ADAPTER_ID, "chat"))?;
         let bedrock_messages = build_messages(&req.messages)?;
         let system_blocks = build_system(&req.messages, &req.system);
 
@@ -306,7 +298,7 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
         let model_id = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error(ADAPTER_ID, "chat"))?;
         let bedrock_messages = build_messages(&req.messages)?;
         let system_blocks = build_system(&req.messages, &req.system);
 
@@ -373,7 +365,7 @@ impl kernel::adapters::capability::EmbedModel for BedrockAdapter {
         let model_id = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_EMBED_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error(ADAPTER_ID, "embed"))?;
         let family = embed_family(&model_id).ok_or_else(|| {
             Self::err(
                 format!("model id '{model_id}' is not a recognised Bedrock embedding model"),
@@ -762,5 +754,82 @@ mod tests {
         // Reference `Model::id` by full path
         // and the capability `Model` trait.
         assert_eq!(kernel::adapters::capability::Model::id(&adapter), "bedrock");
+    }
+
+    // gh#207: no baked-in fallback models — a call with no `model` is a
+    // clear `InvalidRequest` (chat and embed classes are distinct).
+    fn assert_missing_model(err: &GatewayError) {
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(message.contains("bedrock"), "names the adapter: {message}");
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
+
+    fn none_chat() -> ChatRequest {
+        ChatRequest {
+            model: None,
+            messages: vec![kernel::types::request::Message::text(
+                kernel::types::request::MessageRole::User,
+                "Hello".to_string(),
+            )],
+            system: None,
+            max_tokens: Some(64),
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        }
+    }
+
+    fn blank_cfg() -> RouterConfig {
+        RouterConfig {
+            adapter: None,
+            url: String::new(),
+            api_key_env: None,
+            api_key: None,
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: None,
+            headers: std::collections::HashMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let adapter = BedrockAdapter::with_region("us-east-1").await.unwrap();
+        let err = adapter.chat(&blank_cfg(), &none_chat()).await.unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let adapter = BedrockAdapter::with_region("us-east-1").await.unwrap();
+        let err = match adapter.chat_stream(&blank_cfg(), &none_chat()).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected InvalidRequest, got Ok"),
+        };
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn embed_without_model_is_invalid_request() {
+        use kernel::adapters::capability::EmbedModel;
+        let adapter = BedrockAdapter::with_region("us-east-1").await.unwrap();
+        let req = EmbedRequest {
+            model: None,
+            texts: vec!["hi".into()],
+        };
+        let err = adapter.embed(&blank_cfg(), &req).await.unwrap_err();
+        assert_missing_model(&err);
     }
 }

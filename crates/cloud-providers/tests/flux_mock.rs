@@ -1,7 +1,7 @@
 //! Integration tests for the FLUX image-generation adapter using wiremock.
 //!
 //! FLUX is an async job adapter: `generate_image()` first POSTs a submit request
-//! to `{base}/{model}` (default model `flux-pro-1.1`) authenticated with the
+//! to `{base}/{model}` (explicit model `flux-pro-1.1`, gh#207) authenticated with the
 //! `x-key` header, then polls `GET {base}/get_result?id={id}` until the
 //! returned `status` is `"Ready"`. Because `JobConfig::default()` uses a
 //! 3-second poll interval and `poll_until_complete` only sleeps when a poll
@@ -29,7 +29,7 @@ const DEFAULT_MODEL: &str = "flux-pro-1.1";
 
 fn image_request() -> ImageRequest {
     ImageRequest {
-        model: None,
+        model: Some("flux-pro-1.1".into()),
         prompt: "a red fox in a snowy forest".to_string(),
         size: Some("512x512".to_string()),
         quality: None,

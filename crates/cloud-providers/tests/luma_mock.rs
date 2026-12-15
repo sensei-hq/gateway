@@ -2,7 +2,7 @@
 //! using wiremock.
 //!
 //! Luma is an async job adapter: `generate_video()` first POSTs a submit request
-//! to `{base}/generations` (default model `ray-2`) authenticated with a bearer
+//! to `{base}/generations` (explicit model `ray-2`, gh#207) authenticated with a bearer
 //! `Authorization: Bearer <key>` header, then polls
 //! `GET {base}/generations/{id}` until the returned `state` is `"completed"`.
 //! Because `JobConfig::default()` uses a 3-second poll interval and
@@ -37,7 +37,7 @@ const SAMPLE_URL: &str = "https://storage.lumalabs.ai/dream-machine/video1.mp4";
 
 fn video_request() -> VideoRequest {
     VideoRequest {
-        model: None,
+        model: Some("ray-2".into()),
         prompt: "A timelapse of a city skyline at dusk".to_string(),
         duration_secs: Some(5),
         resolution: Some("1080p".to_string()),

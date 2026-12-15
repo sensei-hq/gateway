@@ -37,7 +37,7 @@ const SUBMIT_PATH: &str = "/videos/text2video";
 
 fn video_request() -> VideoRequest {
     VideoRequest {
-        model: None,
+        model: Some("kling-v2".into()),
         prompt: "a timelapse of a blooming flower".to_string(),
         duration_secs: Some(5),
         resolution: Some("1080p".to_string()),

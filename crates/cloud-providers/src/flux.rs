@@ -41,7 +41,6 @@ struct FluxResult {
 // ---------------------------------------------------------------------------
 
 const BASE_URL: &str = "https://api.bfl.ai/v1";
-const DEFAULT_MODEL: &str = "flux-pro-1.1";
 
 fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
     crate::base::require_api_key(config, "flux")
@@ -115,7 +114,7 @@ impl kernel::adapters::capability::ImageModel for FluxAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error("flux", "image"))?;
         let url_base = base_url(config);
         let (width, height) = parse_size(&req.size);
 
@@ -254,5 +253,41 @@ mod tests {
         assert_eq!(resp.status, "Ready");
         let result = resp.result.unwrap();
         assert_eq!(result.sample, "https://bfl.ai/output/image.png");
+    }
+
+    // gh#207: no baked-in fallback model — a call with no `model` is a
+    // clear `InvalidRequest`. The keyed config passes the auth check so
+    // the model check fires pre-network.
+
+    #[tokio::test]
+    async fn image_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ImageModel;
+        let adapter = FluxAdapter::new().unwrap();
+        let config = RouterConfig {
+            adapter: None,
+            url: "http://127.0.0.1:9".into(),
+            api_key_env: None,
+            api_key: Some("test-key".into()),
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: Some(1000),
+            headers: std::collections::HashMap::new(),
+        };
+        let req = ImageRequest {
+            model: None,
+            prompt: "A cat".into(),
+            size: None,
+            quality: None,
+            style: None,
+            n: 1,
+        };
+        let err = adapter.generate_image(&config, &req).await.unwrap_err();
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(message.contains("flux"), "names the adapter: {message}");
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
     }
 }

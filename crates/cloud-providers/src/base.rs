@@ -208,6 +208,27 @@ pub fn require_api_key(config: &RouterConfig, adapter: &str) -> Result<String, G
     })
 }
 
+/// The clear error for a capability call that pins no `model` (gh#207).
+///
+/// Adapters carry no baked-in fallback model — the gateway injects the
+/// resolved model from config/chain, so a missing model means a direct
+/// adapter caller did not choose one. `InvalidRequest` (not a fallback
+/// trigger, never retryable: every adapter rejects it identically, and
+/// adding the model is the fix) matches the decision adapters'
+/// "a decision call to 'X' needs a model" precedent. Shared here so every
+/// adapter reports the same message, naming the capability.
+///
+/// `capability` is the short noun (`chat` / `embed` / `stt` / `tts` /
+/// `image` / `video` / `decision`) since the model ids for different
+/// classes are not interchangeable — the wrong-class default was the bug.
+pub(crate) fn missing_model_error(adapter: &str, capability: &str) -> GatewayError {
+    GatewayError::InvalidRequest {
+        message: format!(
+            "a {capability} call to '{adapter}' needs a model (set `model` on the request)"
+        ),
+    }
+}
+
 /// `config.url` with a trailing slash trimmed, falling back to `default`
 /// when the operator left `url` empty (e.g. the zero-value `RouterConfig`
 /// adapters build in `new()`/tests). Shared by every adapter that targets a
