@@ -19,6 +19,7 @@ pub struct GatewayConfig {
 
 ```rust
 RouterConfig {
+    adapter: None,                              // adapter kind; None = the router id
     url: "https://api.openai.com/v1".into(),
     api_key_env: Some("OPENAI_API_KEY".into()), // env var name to read at call time
     api_key: None,                              // OR a literal key (takes precedence)
@@ -32,6 +33,17 @@ RouterConfig {
 daemon pattern is to resolve a secret (e.g. from the OS keychain) and inject it into
 `api_key` before handing the config to the gateway — the library never reaches for a
 secret itself. `Debug` on `RouterConfig` redacts the key.
+
+**Adapter kind:** `adapter` names the wire implementation the facade builds for
+this router. `None` — and an absent key in a config file — means "the router's
+own id", so existing configs wire exactly as before. Set it to share one kind
+across several routers: `groq` and `azure` both with `adapter: Some("openai")`
+register separately (each with its own `url` and key) while speaking the OpenAI
+wire. Only the OpenAI-compatible and System One families can register under a
+router id other than the kind; every other kind requires the router id to equal
+the kind. The facade picks the adapter by kind, and a router whose kind matches
+nothing is recorded in `Facade::skipped` (and fails `strict` `try_build`) rather
+than passing silently.
 
 ## ModelConfig — a callable model
 

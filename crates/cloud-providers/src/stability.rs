@@ -207,6 +207,7 @@ mod tests {
     async fn generate_image_missing_api_key_returns_auth_error() {
         let adapter = StabilityAdapter::new().unwrap();
         let config = RouterConfig {
+            adapter: None,
             url: "https://api.stability.ai/v2beta".to_string(),
             api_key_env: Some("__NONEXISTENT_STABILITY_KEY_FOR_TEST__".to_string()),
             api_key: None,

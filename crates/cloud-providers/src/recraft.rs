@@ -219,6 +219,7 @@ mod tests {
     async fn generate_image_missing_api_key_returns_auth_error() {
         let adapter = RecraftAdapter::new().unwrap();
         let config = RouterConfig {
+            adapter: None,
             url: "https://external.api.recraft.ai/v1".to_string(),
             api_key_env: Some("__NONEXISTENT_RECRAFT_KEY_FOR_TEST__".to_string()),
             api_key: None,

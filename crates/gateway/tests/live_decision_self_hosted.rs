@@ -26,6 +26,7 @@ use serde_json::json;
 
 fn router(url: &str) -> RouterConfig {
     RouterConfig {
+        adapter: None,
         url: url.into(),
         api_key_env: None,
         api_key: None,

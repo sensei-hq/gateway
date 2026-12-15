@@ -258,6 +258,7 @@ mod tests {
         });
 
         let config = RouterConfig {
+            adapter: None,
             url: format!("http://{}", addr),
             api_key_env: None,
             api_key: None,
@@ -294,6 +295,7 @@ mod tests {
         use kernel::adapters::capability::ChatModel;
         let adapter = OllamaAdapter::new().unwrap();
         let config = RouterConfig {
+            adapter: None,
             url: "http://localhost:11434".to_string(),
             api_key_env: None,
             api_key: None,
@@ -343,6 +345,7 @@ mod tests {
         });
 
         let config = RouterConfig {
+            adapter: None,
             url: format!("http://{}", addr),
             api_key_env: None,
             api_key: None,

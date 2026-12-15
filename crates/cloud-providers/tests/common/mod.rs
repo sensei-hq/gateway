@@ -29,6 +29,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 /// for every provider mock test.
 pub fn router_config(url: &str) -> RouterConfig {
     RouterConfig {
+        adapter: None,
         url: url.to_string(),
         api_key: Some("test-key".into()),
         bearer_token: None,
@@ -44,6 +45,7 @@ pub fn router_config(url: &str) -> RouterConfig {
 /// `GatewayError::Authentication` before any HTTP call is made.
 pub fn router_config_missing_key(url: &str) -> RouterConfig {
     RouterConfig {
+        adapter: None,
         url: url.to_string(),
         api_key: None,
         bearer_token: None,

@@ -925,6 +925,7 @@ mod tests {
 
     fn router() -> crate::types::config::RouterConfig {
         crate::types::config::RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,

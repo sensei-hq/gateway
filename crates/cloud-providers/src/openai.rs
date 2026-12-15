@@ -400,6 +400,7 @@ mod tests {
             std::collections::HashMap::new();
         cfg_headers.insert("X-Test".into(), "true".into());
         let cfg = kernel::types::config::RouterConfig {
+            adapter: None,
             url: "https://example.com".into(),
             api_key_env: None,
             api_key: None,
@@ -507,6 +508,7 @@ mod tests {
         // Requires OPENAI_API_KEY env var
         let adapter = OpenAIAdapter::new().unwrap();
         let config = RouterConfig {
+            adapter: None,
             url: "https://api.openai.com".to_string(),
             api_key_env: Some("OPENAI_API_KEY".to_string()),
             api_key: None,
@@ -561,6 +563,7 @@ mod tests {
         // touched — the missing key short-circuits before any request.
         let adapter = OpenAIAdapter::new().unwrap();
         let config = RouterConfig {
+            adapter: None,
             url: "https://api.openai.com".to_string(),
             api_key_env: Some("__NONEXISTENT_OPENAI_KEY_FOR_TEST__".to_string()),
             api_key: None,

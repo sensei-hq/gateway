@@ -232,6 +232,7 @@ fn single_chain_config_with_output_limit(max_output_tokens: u32) -> GatewayConfi
     routers.insert(
         "r".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -354,6 +355,7 @@ pub fn two_window_chain_config() -> GatewayConfig {
     routers.insert(
         "r".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -728,6 +730,7 @@ fn single_decision_chain_config() -> GatewayConfig {
     routers.insert(
         "d".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,

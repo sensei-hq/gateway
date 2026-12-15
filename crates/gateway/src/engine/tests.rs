@@ -20,6 +20,7 @@ fn test_config_with_noop() -> GatewayConfig {
     routers.insert(
         "noop".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -115,6 +116,7 @@ fn priced_gateway_config() -> GatewayConfig {
     routers.insert(
         "priced".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -257,6 +259,7 @@ async fn chain_selection_injects_resolved_api_model_id() {
     routers.insert(
         "noop".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -851,6 +854,7 @@ async fn reserved_capability_returns_unsupported_not_no_adapter() {
     routers.insert(
         "r".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -1524,6 +1528,7 @@ fn test_config_with_failing_and_noop() -> GatewayConfig {
     routers.insert(
         "failing".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -1536,6 +1541,7 @@ fn test_config_with_failing_and_noop() -> GatewayConfig {
     routers.insert(
         "noop".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -2304,6 +2310,7 @@ fn a_fail_a2_b_chain_gateway(triggers: Vec<FallbackTrigger>) -> Gateway {
         routers.insert(
             r.to_string(),
             RouterConfig {
+                adapter: None,
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -2392,6 +2399,7 @@ fn same_router_only_chain_gateway(triggers: Vec<FallbackTrigger>) -> Gateway {
     routers.insert(
         "failing".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -2668,6 +2676,7 @@ fn cap_config() -> GatewayConfig {
     routers.insert(
         "cap".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -2883,6 +2892,7 @@ async fn execute_all_fail_returns_error() {
     routers.insert(
         "failing".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -2967,6 +2977,7 @@ async fn execute_adapter_not_found() {
     routers.insert(
         "ghost".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -2979,6 +2990,7 @@ async fn execute_adapter_not_found() {
     routers.insert(
         "noop".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -3088,6 +3100,7 @@ async fn execute_all_fail_populates_attempts_detail() {
         routers.insert(
             id.to_string(),
             RouterConfig {
+                adapter: None,
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -3749,6 +3762,7 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
     routers.insert(
         "priced".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -3863,6 +3877,7 @@ async fn execute_stream_falls_back_before_first_byte() {
         routers.insert(
             id.to_string(),
             RouterConfig {
+                adapter: None,
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -4515,6 +4530,7 @@ async fn execute_stream_terminal_credits_on_one_router_exhausts_all_gated() {
 
 fn router(enabled: bool) -> RouterConfig {
     RouterConfig {
+        adapter: None,
         url: "http://localhost".to_string(),
         api_key_env: None,
         api_key: None,
@@ -5976,6 +5992,7 @@ fn ab_chain_config_priced(
         routers.insert(
             id.to_string(),
             RouterConfig {
+                adapter: None,
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -6293,6 +6310,7 @@ async fn all_structural_selection_stays_no_candidates() {
     routers.insert(
         "A".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -6603,6 +6621,7 @@ fn window_chain_config(big: u32, small: u32) -> GatewayConfig {
     routers.insert(
         "noop".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -7080,6 +7099,7 @@ async fn a_mid_stream_failure_is_recorded_as_a_failure() {
     routers.insert(
         "mid".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -7181,6 +7201,7 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
     routers.insert(
         "priced".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -7353,6 +7374,7 @@ fn single_endpoint_config(id: &str) -> GatewayConfig {
     routers.insert(
         id.to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -7674,6 +7696,7 @@ fn mid_gateway_config() -> GatewayConfig {
     routers.insert(
         "mid".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,

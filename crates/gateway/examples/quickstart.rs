@@ -25,6 +25,7 @@ fn routers() -> HashMap<String, RouterConfig> {
     routers.insert(
         "noop".to_string(),
         RouterConfig {
+            adapter: None,
             url: "https://example.com".to_string(),
             api_key_env: None,
             api_key: None,

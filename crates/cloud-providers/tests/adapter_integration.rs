@@ -30,6 +30,7 @@ use common::{
 
 fn router_config(url: &str) -> RouterConfig {
     RouterConfig {
+        adapter: None,
         url: url.to_string(),
         api_key_env: None,
         api_key: None,
@@ -42,6 +43,7 @@ fn router_config(url: &str) -> RouterConfig {
 
 fn router_config_with_key(url: &str, env_var: &str) -> RouterConfig {
     RouterConfig {
+        adapter: None,
         url: url.to_string(),
         api_key_env: Some(env_var.to_string()),
         api_key: None,
@@ -356,6 +358,7 @@ async fn anthropic_chat_429_rate_limit() {
 async fn ollama_embed_integration() {
     let adapter = OllamaAdapter::new().unwrap();
     let config = RouterConfig {
+        adapter: None,
         url: "http://localhost:11434".to_string(),
         api_key_env: None,
         api_key: None,
@@ -383,6 +386,7 @@ async fn ollama_chat_streaming_integration() {
 
     let adapter = OllamaAdapter::new().unwrap();
     let config = RouterConfig {
+        adapter: None,
         url: "http://localhost:11434".to_string(),
         api_key_env: None,
         api_key: None,

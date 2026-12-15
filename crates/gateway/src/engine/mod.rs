@@ -1329,6 +1329,7 @@ mod min_window_tests {
         routers.insert(
             "r".into(),
             RouterConfig {
+                adapter: None,
                 url: "http://x".into(),
                 api_key_env: None,
                 api_key: None,

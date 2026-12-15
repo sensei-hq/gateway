@@ -620,6 +620,7 @@ mod tests {
 
     fn cfg(url: &str) -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: url.into(),
             api_key: None,
             bearer_token: None,

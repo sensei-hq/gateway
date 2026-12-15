@@ -295,6 +295,7 @@ async fn together_missing_api_key_returns_authentication() {
 
     // No literal key and an env var that does not exist.
     let config = RouterConfig {
+        adapter: None,
         url: server.uri(),
         api_key: None,
         bearer_token: None,
@@ -437,6 +438,7 @@ fn long_stream_parts() -> Vec<(Duration, String)> {
 
 fn stream_config(url: String, timeout_ms: u64) -> RouterConfig {
     RouterConfig {
+        adapter: None,
         url,
         api_key: Some("test-key".into()),
         bearer_token: None,
