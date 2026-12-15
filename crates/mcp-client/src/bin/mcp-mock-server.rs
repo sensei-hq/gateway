@@ -1,7 +1,7 @@
 //! Mock MCP server for tests (gh#109, gh#195): implements `initialize`,
 //! `tools/list`, and `tools/call` (echo) over stdio.
 //!
-//! Scenarios are selected by argv[1] (default `echo`):
+//! Scenarios are selected by argv\[1\] (default `echo`):
 //! - `echo`: one `echo` tool; `tools/call` with name `fail` returns `isError: true`.
 //! - `notifications`: like `echo`, but every response is preceded by a plain-text
 //!   log line and a JSON-RPC notification the client must skip.
