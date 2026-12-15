@@ -1,5 +1,6 @@
 //! Minimal MCP client (stdio transport) for the sensei orchestrator
-//! (gh#109): spawn a server, `initialize`, `tools/list`, `tools/call`.
+//! (gh#109, gh#195): spawn a server, `initialize` (+ `notifications/initialized`),
+//! `tools/list` (paginated), `tools/call`.
 //!
 //! Wire format is newline-delimited JSON-RPC 2.0 (the stdio transport
 //! contract). No external MCP crate: the protocol surface used here
@@ -7,7 +8,8 @@
 //! dependency footprint at zero new crates.
 //!
 //! [`McpTool`] adapts one remote tool to orchestrator-core's [`ToolSpec`]
-//! (for discovery/registration); [`McpClient::call`] executes it.
+//! (for discovery/registration) under its operator-assigned [`McpToolConfig`]
+//! (Mutation with confirmation by default); [`McpClient::call`] executes it.
 
 use std::collections::HashMap;
 use std::process::Stdio;
