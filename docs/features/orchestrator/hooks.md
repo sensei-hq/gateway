@@ -16,7 +16,8 @@ source: crates/orchestrator*
 > method a no-op default**) is wired via `Executor::with_hooks(Arc<dyn
 > OrchestratorHooks>)`. Implemented callbacks: **run** (`on_run_started`/
 > `completed`/`paused`), **node** (`on_node_started`/`completed`/`failed`/
-> `skipped`), **agent** (`on_agent_started{agent,chain}`/`turn`/`tool_call`),
+> `skipped`), **agent** (`on_agent_started{agent,chain}`/`turn`/`tool_call`,
+> and — #205 — `stream_chunk{turn,delta}` / `model_attempt{turn,attempt}`;
 > **context** (`on_context_write{scope,key}`), **planner** (`on_plan_expanded`,
 > `on_planner_selected`) and — AG-2 (#86) — **human-in-the-loop** (`on_signal_awaited`/
 > `received`, `on_gate_awaited`/`decided`, `on_agent_awaited`/`answered`,
@@ -31,9 +32,7 @@ source: crates/orchestrator*
 > wired ⇒ zero firing and a byte-identical journal (the event is cloned for the
 > match only when hooks are wired).
 >
-> **Deferred:** `on_agent_stream_chunk` (no
-> execute_stream), `on_agent_model_attempt` (needs the gateway attempts trail),
-> `usage`/`cost` on completion (budget dormant), `on_run_resumed`,
+> **Deferred:** `usage`/`cost` on completion (budget dormant), `on_run_resumed`,
 > `on_agent_tool_result`, `on_node_started{kind}`, fold-time `replay: true` firing
 > (+ the `replay` arg), and the **non-silent hook-error channel** (`HookError`
 > event / diagnostics) + panic isolation (§11.1.3) — this slice's hooks return
@@ -179,6 +178,60 @@ Guarded by `crates/orchestrator/src/executor/tests/confirm_hooks.rs`.
     When the decision is redelivered with identical content and the node re-attempts the call
     Then the call runs and on_tool_confirm_decided does not fire again
     And two calls on one node decided identically each fire their own decided hook
+```
+
+## Agent streaming and model-attempt hooks (#205)
+
+Agent model calls can stream. The executor opts in per-instance via
+`Executor::with_agent_streaming(true)` (**default off** — every turn
+dispatches unary exactly as before). When on, each live ReAct turn
+dispatches over `Gateway::execute_stream` instead of `Gateway::execute`
+through the same metered chokepoint (`dispatch_metered_stream` beside
+`dispatch_metered`: same budget gate, same clamp, same charge), and the
+assembled turn journals in the **identical shape** a unary turn journals —
+`{model, text, tool_calls, finish_reason}` plus usage. Streaming is
+**observable only**: chunks are never journaled, so replay/resume is
+unchanged. Only the agent turn path streams; `ModelCall`, `Map`,
+`Consolidate` and the planner selector never do, regardless of the flag.
+
+| Hook | Fires when | Notes |
+|---|---|---|
+| `on_agent_stream_chunk(node, turn, delta)` | per non-empty content chunk, LIVE while the turn streams | `delta` is the chunk's text, redacted at dispatch. A tool-call turn's terminal chunk carries no text delta and fires nothing here; its calls still arrive as `on_agent_tool_call` when they execute. Nothing fires on a unary turn or a memoized replay |
+| `on_agent_model_attempt(node, turn, attempt)` | once per gateway attempt: on the unary path after the call (from `InferenceResponse.attempts`), on the streamed path live (a failed attempt per `ProviderSwitch`, the success on `Done`) | `attempt` is the core-local `orchestrator_core::ModelAttempt { sequence, adapter, model, succeeded, error, fallback_triggered }` (`sequence` starts at 1), so a hook sees "tried fable → rate_limit → opus succeeded". Nothing fires on a memoized replay |
+
+Guards: `crates/orchestrator/src/executor/tests/agent_streaming.rs` pins
+stream-on == stream-off journals byte for byte (including the fallover
+shape), chunk concatenation to the journaled text, both attempts reported
+on both dispatch shapes, and no re-firing on a memoized replay.
+
+**Limits.** A chain whose adapters cannot stream surfaces as a turn
+failure through the same gateway-error classification as a unary failure —
+there is no silent downgrade to unary. A turn that exhausts the chain
+bubbles no attempts (the gateway error carries no per-attempt detail), and
+the streamed path's terminal-failure attempt for the LAST candidate is
+likewise not bubbled (the stream `Error` carries code + message only) —
+failed attempts before it still fire. A timed all-gated stream exhaustion
+still pauses with its deadline; an UNTAMED (human-action) one fails where
+the unary path pauses, because the stream event carries no action to
+rebuild — the message is preserved. The streamed success attempt's
+`adapter` comes from the last `ProviderSwitch` (or the routing order's
+first entry when no switch happened) and is `""` when the gateway names
+neither. Per-delta redaction can miss a secret split across chunk
+boundaries — the journaled text is still scrubbed whole at the
+`model_output` chokepoint.
+
+```gherkin
+  Scenario: Streaming is observable only
+    Given a two-turn agent run over a scripted gateway
+    When the run is driven once streamed and once unary over the same script
+    Then the journals are byte-identical
+    And the streamed run fired one chunk hook per content chunk, concatenating to the journaled text
+    And both runs fired one model-attempt hook per turn
+
+  Scenario: The gateway fallover trail is bubbled live
+    Given a model call tried fable then succeeded on opus (streamed)
+    Then on_agent_model_attempt reports both attempts
+    And the fallover journal is identical to the unary one
 ```
 
 ## Notes
