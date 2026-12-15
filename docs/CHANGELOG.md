@@ -45,6 +45,12 @@ carries its own copy, so bump both together.
   request used to send the registry id from `request.model`. Nothing changes for a model
   whose `api_model_id` is unset or equal to its id, and `InferenceResponse.model` still
   reports the registry id.
+- Cost helpers, additive, no behaviour change. `Cost::flat(fee)` is a cost that is the fee
+  alone, `Cost::request_fee()` reads the flat part back out of a cost (rounded to the
+  nano-dollar, never negative), and `Cost::from_pricing(&usage, &pricing)` prices usage from
+  a `ModelPricing` with the same arithmetic as `Cost::from_usage_with_fee_and_cached`.
+  `ModelPricing::is_flat()` is true when every token rate is zero, so the cost is the
+  `per_request` fee and needs no usage.
 
 ## 0.16.0 (2026-12-14) — AG-8 (#135–#166), #199, #200
 

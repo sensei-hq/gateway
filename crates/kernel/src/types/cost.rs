@@ -40,6 +40,10 @@ pub struct TokenUsage {
     pub reasoning_tokens: u32,
 }
 
+/// Nano-dollars in a dollar: the grain below which a float difference is
+/// representation noise, not money.
+const NANOS_PER_USD: f64 = 1e9;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cost {
     pub input_tokens: u32,
@@ -129,15 +133,19 @@ impl Cost {
     /// A cost that is the flat fee alone (zero tokens). `Cost::flat(0.0)`
     /// equals [`Cost::zero`].
     pub fn flat(request_fee: f64) -> Self {
-        let _ = request_fee;
-        Self::zero()
+        Self {
+            total_cost: request_fee,
+            ..Self::zero()
+        }
     }
 
     /// The flat per-request part: `total_cost - input_cost - output_cost`,
     /// rounded to the nano-dollar so float noise reads as `0.0`, never
     /// negative.
     pub fn request_fee(&self) -> f64 {
-        self.total_cost - self.input_cost - self.output_cost
+        let left = self.total_cost - self.input_cost - self.output_cost;
+        let fee = (left * NANOS_PER_USD).round() / NANOS_PER_USD;
+        if fee > 0.0 { fee } else { 0.0 }
     }
 
     /// The one costing formula: usage priced by an operator's
@@ -147,7 +155,13 @@ impl Cost {
     /// `output_cost` covers `output_tokens`, and `per_request` (else `0.0`)
     /// is the fee.
     pub fn from_pricing(usage: &TokenUsage, pricing: &ModelPricing) -> Self {
-        Self::from_usage(usage, pricing.input_per_1k, pricing.output_per_1k)
+        Self::from_usage_with_fee_and_cached(
+            usage,
+            pricing.input_per_1k,
+            pricing.output_per_1k,
+            pricing.cached_input_per_1k,
+            pricing.per_request.unwrap_or(0.0),
+        )
     }
 }
 

@@ -204,7 +204,9 @@ impl ModelPricing {
     /// `output_per_1k`, and `cached_input_per_1k` when set). The cost is then
     /// the flat `per_request` fee and needs no usage.
     pub fn is_flat(&self) -> bool {
-        false
+        self.input_per_1k == 0.0
+            && self.output_per_1k == 0.0
+            && self.cached_input_per_1k.is_none_or(|rate| rate == 0.0)
     }
 }
 
