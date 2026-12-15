@@ -708,6 +708,330 @@ async fn a_direct_stream_sends_the_resolved_api_model_id() {
     );
 }
 
+// --- The request checks, at every entry point ---
+//
+// What each entry point does with a request that is wrong before any candidate
+// is looked at: a malformed decision payload, two orderings, a chain beside a
+// model. `execute` and `execute_stream` refuse it themselves; a panel and a
+// consensus never judge the request they are handed, only the requests they
+// build for their legs.
+
+/// Both orderings at once, the pair `engine::util::validate_routing` refuses.
+fn two_orderings() -> crate::types::request::RoutingPreferences {
+    use crate::types::request::{CandidateRef, Ranking, RoutingPreferences};
+    let noop = vec![CandidateRef {
+        router: None,
+        model: Some("noop".to_string()),
+    }];
+    RoutingPreferences {
+        order: Some(noop.clone()),
+        ranking: Some(Ranking {
+            category: "test".to_string(),
+            preferred: noop,
+            source: None,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A decision payload with no questions, which `validate_decision` refuses.
+fn decision_without_questions() -> Payload {
+    Payload::Decision {
+        state: serde_json::json!("a ticket"),
+        questions: Default::default(),
+        images: Vec::new(),
+        keep_alive: None,
+    }
+}
+
+fn refuses_the_decision(err: &GatewayError) -> bool {
+    matches!(
+        err,
+        GatewayError::InvalidRequest { message } if message.contains("decision `questions`")
+    )
+}
+
+fn refuses_two_orderings(err: &GatewayError) -> bool {
+    matches!(
+        err,
+        GatewayError::InvalidRequest { message }
+            if message.contains("`order`") && message.contains("`ranking`")
+    )
+}
+
+/// The setup error `execute_stream` returns for `request`; panics if a stream
+/// opens instead.
+async fn stream_refusal(gw: &Gateway, request: &InferenceRequest) -> GatewayError {
+    match gw.execute_stream(request).await {
+        Ok(_) => panic!("execute_stream opened a stream for a request it must refuse"),
+        Err(err) => err,
+    }
+}
+
+/// `config` served by one chat adapter on the `noop` router that counts every
+/// provider call it receives.
+async fn counting_gateway(config: GatewayConfig) -> (Gateway, Arc<std::sync::atomic::AtomicUsize>) {
+    let gw = gw_from(config);
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "noop".to_string(),
+            hits: hits.clone(),
+        }))
+        .await;
+    (gw, hits)
+}
+
+/// [`quorum_config`] with its debate panel registered as `board` and a
+/// judge-less consensus over that panel registered as `debate`.
+fn workflow_config() -> GatewayConfig {
+    use crate::types::config::{ConsensusConfig, RoleSpec};
+
+    let mut config = quorum_config(&[]);
+    config.panels.insert("board".to_string(), debate_panel());
+    config.consensus.insert(
+        "debate".to_string(),
+        ConsensusConfig {
+            id: "debate".to_string(),
+            capability: Capability::TextChat,
+            panel: debate_panel(),
+            synthesizer: RoleSpec {
+                chain: "c-synth".to_string(),
+                system_prompt: None,
+            },
+            judge: None,
+            judge_quorum: None,
+        },
+    );
+    config
+}
+
+#[tokio::test]
+async fn two_orderings_are_refused_at_both_call_entry_points() {
+    use std::sync::atomic::Ordering;
+
+    let (gw, hits) = counting_gateway(test_config_with_noop()).await;
+    let mut request = chat_request();
+    request.routing = Some(two_orderings());
+
+    let err = gw
+        .execute(&request)
+        .await
+        .expect_err("execute must refuse two orderings");
+    assert!(refuses_two_orderings(&err), "execute: {err:?}");
+
+    let err = stream_refusal(&gw, &request).await;
+    assert!(refuses_two_orderings(&err), "execute_stream: {err:?}");
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "a refused request must never reach a provider"
+    );
+}
+
+/// A request wrong in more than one way reports ONE of its faults, and which
+/// one is part of the contract: the decision payload, then the orderings, then
+/// the chain beside a model.
+#[tokio::test]
+async fn a_request_wrong_in_several_ways_reports_the_earliest_check() {
+    let (gw, _hits) = counting_gateway(test_config_with_noop()).await;
+
+    let mut request = chat_request();
+    request.chain = Some("chat_chain".to_string());
+    request.model = Some("noop".to_string());
+    request.routing = Some(two_orderings());
+
+    let err = gw
+        .execute(&request)
+        .await
+        .expect_err("execute must refuse the request");
+    assert!(
+        refuses_two_orderings(&err),
+        "execute reports the orderings ahead of chain + model: {err:?}"
+    );
+    let err = stream_refusal(&gw, &request).await;
+    assert!(
+        refuses_two_orderings(&err),
+        "execute_stream reports the orderings ahead of chain + model: {err:?}"
+    );
+
+    request.payload = decision_without_questions();
+    let err = gw
+        .execute(&request)
+        .await
+        .expect_err("execute must refuse the request");
+    assert!(
+        refuses_the_decision(&err),
+        "execute reports the decision payload ahead of the orderings: {err:?}"
+    );
+}
+
+/// An unconfigured gateway says so, whatever else is wrong with the request.
+#[tokio::test]
+async fn an_empty_config_is_reported_ahead_of_every_request_check() {
+    let gw = gw_from(GatewayConfig::default());
+
+    let mut request = chat_request();
+    request.payload = decision_without_questions();
+    request.chain = Some("chat_chain".to_string());
+    request.model = Some("noop".to_string());
+    request.routing = Some(two_orderings());
+
+    let err = gw
+        .execute(&request)
+        .await
+        .expect_err("nothing is configured");
+    assert!(
+        matches!(err, GatewayError::NotConfigured),
+        "execute: {err:?}"
+    );
+    let err = stream_refusal(&gw, &request).await;
+    assert!(
+        matches!(err, GatewayError::NotConfigured),
+        "execute_stream: {err:?}"
+    );
+}
+
+/// `execute_stream` settles whether the capability streams at all before it
+/// reads the rest of the request.
+#[tokio::test]
+async fn a_capability_that_cannot_stream_is_reported_ahead_of_the_request_checks() {
+    let (gw, _hits) = counting_gateway(test_config_with_noop()).await;
+
+    let mut request = chat_request();
+    request.capability = Capability::TextEmbed;
+    request.chain = Some("chat_chain".to_string());
+    request.model = Some("noop".to_string());
+    request.routing = Some(two_orderings());
+
+    let err = stream_refusal(&gw, &request).await;
+    assert!(
+        matches!(err, GatewayError::Unsupported { .. }),
+        "execute_stream: {err:?}"
+    );
+}
+
+/// A panel does not judge the request it is handed. Each slot runs `execute`
+/// on its own copy, so a fault every slot shares comes back once per slot,
+/// inside an `Ok` panel, and not as the panel's own error.
+#[tokio::test]
+async fn a_panel_reports_a_request_fault_in_each_slot_not_as_a_whole() {
+    use std::sync::atomic::Ordering;
+
+    type Refusal = fn(&GatewayError) -> bool;
+
+    let (gw, hits) = counting_gateway(workflow_config()).await;
+
+    let mut two_orders = chat_request();
+    two_orders.routing = Some(two_orderings());
+    let mut malformed = chat_request();
+    malformed.payload = decision_without_questions();
+
+    let faults: [(&str, InferenceRequest, Refusal); 2] = [
+        ("two orderings", two_orders, refuses_two_orderings),
+        ("malformed decision", malformed, refuses_the_decision),
+    ];
+    for (fault, mut request, refuses) in faults {
+        request.panel = Some("board".to_string());
+
+        let panel = gw
+            .execute_panel_addressed(&request)
+            .await
+            .unwrap_or_else(|err| panic!("{fault}: the panel itself must not fail: {err:?}"));
+
+        assert_eq!(panel.slots.len(), 2, "{fault}");
+        for slot in &panel.slots {
+            match &slot.result {
+                Err(err) if refuses(err) => {}
+                other => panic!(
+                    "{fault}: slot '{}' must carry the refusal, got {other:?}",
+                    slot.chain
+                ),
+            }
+        }
+    }
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "a refused slot must never reach a provider"
+    );
+}
+
+/// A panel overwrites `chain`, `model` and `router` on every slot's request,
+/// so the chain-or-model rule has nothing to refuse: a request naming both is
+/// served by the panel's own chains.
+#[tokio::test]
+async fn a_panel_serves_a_request_that_names_a_chain_and_a_model() {
+    use std::sync::atomic::Ordering;
+
+    let (gw, hits) = counting_gateway(workflow_config()).await;
+
+    let mut request = chat_request();
+    request.panel = Some("board".to_string());
+    request.chain = Some("c-synth".to_string());
+    request.model = Some("m-gemma".to_string());
+
+    let panel = gw
+        .execute_panel_addressed(&request)
+        .await
+        .expect("the panel runs");
+
+    for slot in &panel.slots {
+        assert!(
+            slot.result.is_ok(),
+            "slot '{}' must be served: {:?}",
+            slot.chain,
+            slot.result
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "one provider call per slot");
+}
+
+/// An addressed consensus takes the prompt text from its request and nothing
+/// else: the legs are built fresh, so the request's routing, chain and model
+/// are never read, and never checked.
+#[tokio::test]
+async fn an_addressed_consensus_reads_only_the_prompt_of_its_request() {
+    use std::sync::atomic::Ordering;
+
+    let (gw, hits) = counting_gateway(workflow_config()).await;
+
+    let mut request = chat_request();
+    request.consensus = Some("debate".to_string());
+    request.chain = Some("c-synth".to_string());
+    request.model = Some("m-gemma".to_string());
+    request.routing = Some(two_orderings());
+
+    let result = gw
+        .execute_consensus_addressed(&request)
+        .await
+        .expect("the consensus runs");
+
+    assert!(
+        result.debate.iter().all(|slot| slot.result.is_ok()),
+        "every debater is served"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        3,
+        "two debaters and the synthesizer"
+    );
+
+    // A decision payload has no prompt text. That is what the consensus
+    // reports, without ever reading the payload as a decision.
+    request.payload = decision_without_questions();
+    let err = gw
+        .execute_consensus_addressed(&request)
+        .await
+        .expect_err("a decision payload carries no prompt");
+    assert!(
+        matches!(&err, GatewayError::InvalidConfig(message) if message.contains("no text input")),
+        "got {err:?}"
+    );
+}
+
 #[tokio::test]
 async fn execute_fills_actual_cost_from_usage_and_pricing() {
     let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
