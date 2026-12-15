@@ -1656,14 +1656,19 @@ async fn a_401_on_a_byok_router_still_locks_out() {
     .await;
     register_noop(&gw).await;
 
-    // Authentication never falls back: the first call errors (the 401 is
-    // terminal for the chain).
-    let err = gw.execute(&chat_request()).await.unwrap_err();
-    assert!(
-        format!("{err:?}").contains("authentication failed"),
-        "BYOK 401 keeps surfacing as Authentication: {err:?}"
-    );
-    // The terminal lockout skips "failing" on the next call: noop serves.
+    // gh#196: the failed attempt still locks its endpoint terminally, but the
+    // walk is scoped to the failing router — the other-router noop serves the
+    // same call rather than the 401 failing the whole chain.
+    let response = gw.execute(&chat_request()).await.unwrap();
+    assert_eq!(response.model, Some("noop".to_string()));
+    let entry = gw
+        .model_lockout
+        .get("failing:fail-model")
+        .expect("the BYOK 401 still records its terminal lockout");
+    assert_eq!(entry.reason, crate::gates::lockout::LockReason::Auth);
+    assert!(entry.until.is_none());
+    // The terminal lockout skips "failing" on the next call: noop serves with
+    // a single attempt (the locked endpoint is never dispatched).
     let response2 = gw.execute(&chat_request()).await.unwrap();
     assert_eq!(response2.model, Some("noop".to_string()));
     assert_eq!(response2.attempts.len(), 1);
@@ -1957,12 +1962,14 @@ async fn recoverable_quota_403_falls_over_without_trigger() {
     assert!(response.attempts[0].fallback_triggered);
 }
 
-/// A terminal 403-credits body does NOT fall over — even WITH `ProviderError`
-/// configured as a trigger, a terminal limit stops the walk (the ready noop is
-/// never tried).
+/// A terminal 403-credits body stops ITS ROUTER even WITH `ProviderError`
+/// configured as a trigger: the same-router second candidate is skipped
+/// un-attempted (its shared credential is dead), and every candidate being
+/// gated, exhaustion is `AllGated` with the top-up remedy (gh#196).
 #[tokio::test]
 async fn terminal_credits_403_stops_even_with_trigger() {
-    let gw = gateway_with_triggers(vec![FallbackTrigger::ProviderError]);
+    use crate::types::error::HumanAction;
+    let gw = same_router_only_chain_gateway(vec![FallbackTrigger::ProviderError]);
     register_failing(
         &gw,
         GatewayError::ProviderError {
@@ -1972,15 +1979,264 @@ async fn terminal_credits_403_stops_even_with_trigger() {
         },
     )
     .await;
-    register_noop(&gw).await;
 
     match gw.execute(&chat_request()).await.unwrap_err() {
-        GatewayError::AllAttemptsFailed { attempts, .. } => assert_eq!(
-            attempts, 1,
-            "a terminal credits limit stops; the ready noop is never tried"
-        ),
-        other => panic!("expected AllAttemptsFailed, got: {other}"),
+        GatewayError::AllGated {
+            resume_after,
+            human_action,
+            ..
+        } => {
+            assert!(
+                resume_after.is_none(),
+                "a terminal credits gate has no wake-up deadline"
+            );
+            assert_eq!(
+                human_action,
+                Some(HumanAction::TopUpCredits),
+                "a terminal credits limit stops its router; the remedy is top-up"
+            );
+        }
+        other => panic!("expected AllGated, got: {other}"),
     }
+}
+
+/// A 3-candidate chain for gh#196's per-router scoping tests:
+/// `[fail-model@failing, fail-model-2@failing, noop@noop]`. The first two
+/// entries share one router (and therefore one credential — dispatch and the
+/// per-request credential override are both keyed by router name); the third
+/// entry runs on another router with its own credential.
+fn a_fail_a2_b_chain_gateway(triggers: Vec<FallbackTrigger>) -> Gateway {
+    let mut routers = HashMap::new();
+    for r in ["failing", "noop"] {
+        routers.insert(
+            r.to_string(),
+            RouterConfig {
+                url: "http://localhost".to_string(),
+                api_key_env: None,
+                api_key: None,
+                bearer_token: None,
+                enabled: true,
+                timeout_ms: None,
+                headers: HashMap::new(),
+            },
+        );
+    }
+    let mut models = HashMap::new();
+    for (id, provider) in [
+        ("fail-model", "failing"),
+        ("fail-model-2", "failing"),
+        ("noop", "noop"),
+    ] {
+        models.insert(
+            id.to_string(),
+            ModelConfig {
+                id: id.to_string(),
+                api_model_id: None,
+                provider: provider.to_string(),
+                family: None,
+                capabilities: vec![Capability::TextChat],
+                context_window: 4096,
+                max_output_tokens: 1024,
+                pricing: None,
+                catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
+            },
+        );
+    }
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chat_chain".to_string(),
+        FallbackChainConfig {
+            id: "chat_chain".to_string(),
+            capability: Capability::TextChat,
+            models: vec![
+                ChainEntry {
+                    model: "fail-model".to_string(),
+                    router: Some("failing".to_string()),
+                    api_model_id: None,
+                    priority: 1,
+                    plane: Default::default(),
+                },
+                ChainEntry {
+                    model: "fail-model-2".to_string(),
+                    router: Some("failing".to_string()),
+                    api_model_id: None,
+                    priority: 2,
+                    plane: Default::default(),
+                },
+                ChainEntry {
+                    model: "noop".to_string(),
+                    router: Some("noop".to_string()),
+                    api_model_id: None,
+                    priority: 3,
+                    plane: Default::default(),
+                },
+            ],
+            fallback_triggers: triggers,
+        },
+    );
+    let config = GatewayConfig {
+        routers,
+        models,
+        chains,
+        constraints: Default::default(),
+        panels: Default::default(),
+        consensus: Default::default(),
+    };
+    let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
+    Gateway::new(config, AdapterRegistry::new(), cb)
+}
+
+/// A same-router-only chain for gh#196's exhaustion tests:
+/// `[fail-model@failing, fail-model-2@failing]`. After a terminal failure on
+/// `failing`, the second entry is dead-router-skipped, the walk exhausts, and
+/// every candidate is gated — so exhaustion is `AllGated`, not
+/// `AllAttemptsFailed`.
+fn same_router_only_chain_gateway(triggers: Vec<FallbackTrigger>) -> Gateway {
+    let mut routers = HashMap::new();
+    routers.insert(
+        "failing".to_string(),
+        RouterConfig {
+            url: "http://localhost".to_string(),
+            api_key_env: None,
+            api_key: None,
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: None,
+            headers: HashMap::new(),
+        },
+    );
+    let mut models = HashMap::new();
+    for id in ["fail-model", "fail-model-2"] {
+        models.insert(
+            id.to_string(),
+            ModelConfig {
+                id: id.to_string(),
+                api_model_id: None,
+                provider: "failing".to_string(),
+                family: None,
+                capabilities: vec![Capability::TextChat],
+                context_window: 4096,
+                max_output_tokens: 1024,
+                pricing: None,
+                catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
+            },
+        );
+    }
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chat_chain".to_string(),
+        FallbackChainConfig {
+            id: "chat_chain".to_string(),
+            capability: Capability::TextChat,
+            models: vec![
+                ChainEntry {
+                    model: "fail-model".to_string(),
+                    router: Some("failing".to_string()),
+                    api_model_id: None,
+                    priority: 1,
+                    plane: Default::default(),
+                },
+                ChainEntry {
+                    model: "fail-model-2".to_string(),
+                    router: Some("failing".to_string()),
+                    api_model_id: None,
+                    priority: 2,
+                    plane: Default::default(),
+                },
+            ],
+            fallback_triggers: triggers,
+        },
+    );
+    let config = GatewayConfig {
+        routers,
+        models,
+        chains,
+        constraints: Default::default(),
+        panels: Default::default(),
+        consensus: Default::default(),
+    };
+    let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
+    Gateway::new(config, AdapterRegistry::new(), cb)
+}
+
+/// gh#196: a terminal 401 on one router/credential falls over to a candidate
+/// on ANOTHER router — it no longer stops the whole chain — and the failed
+/// router's lockout is still recorded exactly as before.
+#[tokio::test]
+async fn terminal_401_falls_over_to_other_router_and_records_lockout() {
+    let gw = gateway_with_triggers(vec![]);
+    register_failing(
+        &gw,
+        GatewayError::Authentication {
+            adapter: "failing".into(),
+            message: "bad key".into(),
+        },
+    )
+    .await;
+    register_noop(&gw).await;
+
+    let response = gw.execute(&chat_request()).await.unwrap();
+    assert_eq!(
+        response.model,
+        Some("noop".to_string()),
+        "a terminal 401 on the failing router must fall over to the other router"
+    );
+    assert_eq!(response.attempts.len(), 2);
+    assert_eq!(response.attempts[0].adapter, "failing");
+    assert_eq!(response.attempts[1].adapter, "noop");
+    let entry = gw
+        .model_lockout
+        .get("failing:fail-model")
+        .expect("the terminal 401 still records its per-endpoint lockout");
+    assert_eq!(entry.reason, crate::gates::lockout::LockReason::Auth);
+    assert!(
+        entry.until.is_none(),
+        "an auth lockout is terminal (until = None)"
+    );
+}
+
+/// gh#196 second half: a same-router candidate after a terminal failure is
+/// skipped WITHOUT being attempted (the dead credential would fail it too),
+/// while a later other-router candidate still serves. The `ProviderError`
+/// trigger is configured to prove the skip is not merely "the trigger did
+/// not match": a terminal classification keeps the same-router candidate
+/// un-attempted even when fallback for errors is on.
+#[tokio::test]
+async fn terminal_401_skips_same_router_candidate_but_serves_other_router() {
+    let gw = a_fail_a2_b_chain_gateway(vec![FallbackTrigger::ProviderError]);
+    register_failing(
+        &gw,
+        GatewayError::Authentication {
+            adapter: "failing".into(),
+            message: "bad key".into(),
+        },
+    )
+    .await;
+    register_noop(&gw).await;
+
+    let response = gw.execute(&chat_request()).await.unwrap();
+    assert_eq!(
+        response.model,
+        Some("noop".to_string()),
+        "the other-router candidate must serve after the same-router skip"
+    );
+    assert_eq!(
+        response.attempts.len(),
+        2,
+        "A2 on the dead router is skipped un-attempted, not retried"
+    );
+    assert_eq!(response.attempts[0].model, "fail-model");
+    assert_eq!(response.attempts[1].model, "noop");
+    assert!(
+        response.attempts.iter().all(|a| a.model != "fail-model-2"),
+        "no attempt row may name the skipped same-router candidate"
+    );
 }
 
 /// **SP-OPS-1.3 — `AllAttemptsFailed.retryable` discriminates the two ways exhaustion
@@ -1989,14 +2245,20 @@ async fn terminal_credits_403_stops_even_with_trigger() {
 /// discard that, leaving a caller to string-match provider prose in `errors`. These pin
 /// the typed answer instead.
 ///
-/// Both cases raise the SAME variant with the SAME attempt count, which is exactly why
-/// the flag is needed — nothing else in the error tells them apart.
+/// The two cases raise different variants — `AllGated` when every candidate is
+/// gated (`Timed`/`Terminal` only), `AllAttemptsFailed { retryable }` when a
+/// hard fault vetoes — which is exactly why the typed answer is needed rather
+/// than string-matching provider prose in `errors`.
 ///
-/// Terminal credits: a 403-credits `Stop`s the walk with no hard fault, so exhaustion is
-/// reached via `attempted_all == false`. Waiting cannot fix it.
+/// Terminal credits: a same-router chain gated entirely by a 403-credits
+/// failure exhausts into `AllGated` with a top-up remedy. Waiting cannot fix
+/// it — the remedy is human action, never a wake-up deadline (gh#196: the
+/// failure dead-routers its router instead of `Stop`ping, and the same-router
+/// remainder is skipped, so every candidate is gated).
 #[tokio::test]
 async fn a_terminal_credits_exhaustion_is_not_retryable() {
-    let gw = gateway_with_triggers(vec![FallbackTrigger::ProviderError]);
+    use crate::types::error::HumanAction;
+    let gw = same_router_only_chain_gateway(vec![FallbackTrigger::ProviderError]);
     register_failing(
         &gw,
         GatewayError::ProviderError {
@@ -2006,14 +2268,24 @@ async fn a_terminal_credits_exhaustion_is_not_retryable() {
         },
     )
     .await;
-    register_noop(&gw).await;
 
     match gw.execute(&chat_request()).await.unwrap_err() {
-        GatewayError::AllAttemptsFailed { retryable, .. } => assert!(
-            !retryable,
-            "a terminal credits limit never clears on its own — retrying only burns money"
-        ),
-        other => panic!("expected AllAttemptsFailed, got: {other}"),
+        GatewayError::AllGated {
+            resume_after,
+            human_action,
+            ..
+        } => {
+            assert!(
+                resume_after.is_none(),
+                "a terminal credits limit never clears on its own — retrying only burns money"
+            );
+            assert_eq!(
+                human_action,
+                Some(HumanAction::TopUpCredits),
+                "the typed answer is a human-action remedy, not a retry"
+            );
+        }
+        other => panic!("expected AllGated, got: {other}"),
     }
 }
 
@@ -2275,8 +2547,13 @@ async fn per_call_credential_reaches_the_stream_adapter() {
 
 #[tokio::test]
 async fn execute_stops_on_auth_error() {
-    // Authentication error should NOT trigger fallback — it breaks the loop
-    let gw = test_gateway_with_chain();
+    // Authentication is terminal for ITS ROUTER (gh#196): the same-router
+    // second candidate is skipped un-attempted, so the whole chain exhausts
+    // into `AllGated` with a rotate-the-credential remedy. (On another
+    // router, the same 401 now falls over — see
+    // `terminal_401_falls_over_to_other_router_and_records_lockout`.)
+    use crate::types::error::HumanAction;
+    let gw = same_router_only_chain_gateway(vec![]);
     register_failing(
         &gw,
         GatewayError::Authentication {
@@ -2285,16 +2562,24 @@ async fn execute_stops_on_auth_error() {
         },
     )
     .await;
-    register_noop(&gw).await;
 
-    let result = gw.execute(&chat_request()).await;
-    // Should be AllAttemptsFailed because auth error is not a fallback trigger
-    assert!(result.is_err());
-    match result.unwrap_err() {
-        GatewayError::AllAttemptsFailed { attempts, .. } => {
-            assert_eq!(attempts, 1);
+    match gw.execute(&chat_request()).await.unwrap_err() {
+        GatewayError::AllGated {
+            resume_after,
+            human_action,
+            ..
+        } => {
+            assert!(
+                resume_after.is_none(),
+                "an auth gate has no wake-up deadline"
+            );
+            assert_eq!(
+                human_action,
+                Some(HumanAction::RotateCredential),
+                "the auth remedy is to rotate the credential"
+            );
         }
-        other => panic!("Expected AllAttemptsFailed, got: {other}"),
+        other => panic!("Expected AllGated, got: {other}"),
     }
 }
 

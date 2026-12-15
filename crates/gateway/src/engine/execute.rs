@@ -1,7 +1,9 @@
 use super::*;
+use crate::gates::lockout::LockReason;
 use crate::selection::{SelectedModel, SelectionResult};
 use crate::types::config::FallbackTrigger;
 use crate::types::cost::{Cost, CostEstimate};
+use crate::types::error::HumanAction;
 use crate::types::trace::{
     Attempt, CandidateInfo, ExecutionLocation, ExecutionTrace, RoutingDecision, SkippedInfo,
     TraceStatus,
@@ -24,6 +26,12 @@ pub(super) enum StepOutcome {
     /// adapter registered, or an error whose `should_trigger_fallback` is true);
     /// `execute` continues to the next candidate.
     FallBack,
+    /// The candidate failed with a terminal limit (401 / credits, gh#196): the
+    /// failure is scoped to `router` — the credential behind that router —
+    /// rather than to the whole chain. `execute` continues to the next
+    /// candidate, skipping the rest of `router`'s candidates without attempting
+    /// them and trying any candidate on another router with its own credential.
+    DeadRouter { router: String, reason: LockReason },
     /// The candidate failed and fallback is not allowed for this error;
     /// `execute` breaks and proceeds to exhaustion handling.
     Stop,
@@ -132,8 +140,33 @@ impl super::Gateway {
         // resume instant; a terminal one a human-action; a hard fault vetoes
         // all-gated). Kept alongside `attempts` and consumed only at exhaustion.
         let mut contributions: Vec<super::exhaustion::GateContribution> = Vec::new();
+        // Routers a terminal failure (401 / credits) has just shown to need a
+        // human — the credential behind each is dead (gh#196). A later
+        // candidate on one of these routers is skipped without being attempted
+        // (it would fail on the same credential): this is the selection-time
+        // model-lockout skip, applied to the walk, not a silent retry. A
+        // candidate on any OTHER router keeps going — its credential is
+        // untouched by the failure. Maps router → the remedy the terminal
+        // failure named, so each skip contributes the same gate as the failure
+        // behind it.
+        let mut dead_routers: std::collections::HashMap<String, HumanAction> =
+            std::collections::HashMap::new();
+        // How many candidates the walk skipped this way (they count as walked
+        // for the `attempted_all` guard below, like selection-time skips do).
+        let mut terminal_skips: usize = 0;
 
         for (sequence, candidate) in (1_u8..).zip(result.all_candidates.iter().take(max_attempts)) {
+            if let Some(action) = dead_routers.get(&candidate.router) {
+                tracing::debug!(
+                    sequence,
+                    router = %candidate.router,
+                    model = %candidate.model,
+                    "candidate on a terminally-failed router; skipping without attempting"
+                );
+                contributions.push(super::exhaustion::GateContribution::Terminal(*action));
+                terminal_skips += 1;
+                continue;
+            }
             match self
                 .attempt_candidate(
                     request,
@@ -179,6 +212,11 @@ impl super::Gateway {
                     return Ok(response);
                 }
                 StepOutcome::FallBack => continue,
+                StepOutcome::DeadRouter { router, reason } => {
+                    dead_routers
+                        .insert(router, super::exhaustion::human_action_for_terminal(reason));
+                    continue;
+                }
                 StepOutcome::Stop => break,
             }
         }
@@ -208,15 +246,18 @@ impl super::Gateway {
         // + `&contributions` (not `attempts`), so it can be computed before
         // `attempts` is moved into `AllAttemptsFailed` below.
         //
-        // Guard: only aggregate to `AllGated` when the walk actually attempted
-        // every candidate it was willing to try (`attempts.len() == max_attempts`).
-        // A terminal limit (401 / credits) `Stop`s the walk early and leaves the
-        // later, still-eligible candidates un-attempted (neither skipped nor
-        // contributed) — those are NOT gated, so the "every candidate gated"
-        // invariant fails and this stays `AllAttemptsFailed` (a `Stop` on the LAST
-        // candidate still counts as attempted-all, so `[A(429→over), B(auth→stop)]`
-        // is correctly all-gated).
-        let attempted_all = attempts.len() == max_attempts;
+        // Guard: only aggregate to `AllGated` when the walk actually reached
+        // every candidate it was willing to try (attempted or terminally
+        // skipped, `attempts.len() + terminal_skips == max_attempts`). A
+        // non-fallback `Stop` breaks early and can leave later, still-eligible
+        // candidates un-attempted (neither skipped nor contributed) — those are
+        // NOT gated, so the "every candidate gated" invariant fails and this
+        // stays `AllAttemptsFailed` (a `Stop` on the LAST candidate still counts
+        // as attempted-all, so `[A(429→over), B(auth→stop)]` is correctly
+        // all-gated when B is the only candidate left). A terminal failure no
+        // longer `Stop`s (gh#196): it skips its own router and walks on, so a
+        // same-router remainder is dead-router-skipped — walked, not un-attempted.
+        let attempted_all = attempts.len() + terminal_skips == max_attempts;
         let gated = if attempted_all {
             super::exhaustion::all_gated_error(&result.skipped, &contributions)
         } else {
@@ -291,9 +332,11 @@ impl super::Gateway {
         // SP-OPS-1.3: carry the retryability the walk already classified, instead of
         // discarding it. `HardFailure` is the non-limit class (5xx / network /
         // unclassified) — the one that may clear on its own. Without any, exhaustion was
-        // reached the OTHER way: a terminal limit `Stop`ped the walk early (so
-        // `attempted_all` is false and `gated` is None even though nothing hard-failed),
-        // and waiting cannot fix that. Computed from `contributions` rather than sniffed
+        // reached the OTHER way: every candidate is gated (a terminal limit
+        // dead-routers its router and the remainder is skipped, gh#196), so
+        // `gated` is `Some(AllGated)` here and `retryable` never reaches the
+        // `AllAttemptsFailed` below — and waiting cannot fix that. Computed from
+        // `contributions` rather than sniffed
         // from `errors`, so a provider rewording a message cannot change the verdict.
         // `InputRejected` contributions are not `HardFailure` (SP-DEC-3 D5): an
         // exhaustion made only of them is `retryable: false`.
@@ -541,12 +584,23 @@ impl super::Gateway {
 
                 // Classify drives the in-flight fallover so the walk and the next-request
                 // lockout agree (design §3.1): a recoverable provider limit (429 / 403-quota)
-                // falls over on THIS request; a terminal one (401 / credits) stops; a non-limit
-                // error keeps the configured trigger semantics.
-                let should_fallback = match crate::gates::lockout::classify(&err) {
+                // falls over on THIS request; a terminal one (401 / credits) is scoped to
+                // this candidate's router (gh#196) — same-router candidates are skipped and
+                // other-router candidates are tried; a non-limit error keeps the configured
+                // trigger semantics.
+                let classification = crate::gates::lockout::classify(&err);
+                let should_fallback = match classification {
                     Some(reason) => reason.is_recoverable(),
                     None => err.should_trigger_fallback(fallback_triggers),
                 };
+                // `Some` exactly when `classify` returned a terminal reason: the
+                // walk continues, but this router's remaining candidates are
+                // dead (the credential behind the router) and skipped un-attempted.
+                let terminal_reason = match classification {
+                    Some(reason) if reason.is_terminal() => Some(reason),
+                    _ => None,
+                };
+                let will_fall_back = should_fallback || terminal_reason.is_some();
 
                 tracing::warn!(
                     sequence,
@@ -554,7 +608,7 @@ impl super::Gateway {
                     model = %candidate.model,
                     duration_ms,
                     error = %err,
-                    will_fall_back = should_fallback,
+                    will_fall_back,
                     "inference attempt failed"
                 );
 
@@ -568,13 +622,18 @@ impl super::Gateway {
                     tokens: None,
                     cost: None,
                     error: Some(err.to_string()),
-                    fallback_triggered: should_fallback,
+                    fallback_triggered: will_fall_back,
                     location: Some(candidate_location(candidate)),
                 });
                 contributions.push(super::exhaustion::contribution_for(&err, written_until));
 
                 if should_fallback {
                     StepOutcome::FallBack
+                } else if let Some(reason) = terminal_reason {
+                    StepOutcome::DeadRouter {
+                        router: candidate.router.clone(),
+                        reason,
+                    }
                 } else {
                     StepOutcome::Stop
                 }
