@@ -220,6 +220,8 @@ fn decision_request(state: serde_json::Value, questions: DecisionQuestions) -> I
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     }
 }
 

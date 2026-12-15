@@ -383,6 +383,16 @@ pub enum Payload {
     Embed {
         texts: Vec<String>,
     },
+    /// Text reranking (gh#208): score candidate documents against a query
+    /// and return them best-first. The adapter answers with ranked input
+    /// indices + scores (see [`super::io::RerankResponse`]); `top_n` caps
+    /// the returned ranking when set.
+    Rerank {
+        query: String,
+        documents: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        top_n: Option<usize>,
+    },
     Stt {
         /// Raw audio bytes, base64-encoded for serde.
         #[serde(with = "base64_serde")]
@@ -761,6 +771,21 @@ pub struct InferenceRequest {
     /// router. Streaming attempts are not bounded by this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Attribution for the recorded inference-call ledger row (gh#208):
+    /// the session this call belongs to, when the caller groups calls into
+    /// one. The engine copies it onto every terminal row it records (success
+    /// or failure) and onto streamed rows, so
+    /// `GatewayStore::get_inference_calls_by_session` can return them. `None`
+    /// ⇒ unattributed; the row is recorded with `session_id: None` and the
+    /// session-keyed read never returns it. Absent on the wire ⇒ `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<Uuid>,
+    /// Attribution for the recorded ledger row (gh#208): the project this
+    /// call belongs to. Copied onto every terminal row like
+    /// [`Self::session_id`]; `None` ⇒ unattributed. Absent on the wire ⇒
+    /// `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<Uuid>,
 }
 
 /// Custom `Debug` that never prints credential secret values — `credentials`
@@ -781,6 +806,8 @@ impl std::fmt::Debug for InferenceRequest {
             .field("routing", &self.routing)
             .field("correlation_id", &self.correlation_id)
             .field("timeout_ms", &self.timeout_ms)
+            .field("session_id", &self.session_id)
+            .field("project_id", &self.project_id)
             .field("allow_fallback", &self.allow_fallback)
             .field(
                 "credentials",
@@ -816,6 +843,13 @@ pub struct InferenceResponse {
     /// Each answer's `confidence` is probability concentration, not correctness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decisions: Option<super::decision::DecisionAnswers>,
+    /// Reranked candidate documents, best first ([`Capability::TextRerank`],
+    /// gh#208). Each entry names the candidate by its input index with the
+    /// model's relevance score. `None` for every non-rerank capability;
+    /// absent from wire JSON written before the field existed (deserializes
+    /// defaulted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reranked: Option<Vec<super::io::RerankedDocument>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -860,9 +894,16 @@ pub struct InferenceResponse {
     /// `default` is belt-and-braces — serde already resolves a missing
     /// `Option<T>` field to `None`.
     ///
+    /// Boxed on purpose (gh#208): `RoutingDecision` is 168 B, and an
+    /// `InferenceResponse` rides nested futures (executor drive → loop →
+    /// node → dispatch → gateway) on the current-thread runtime, where every
+    /// byte per response lands on the 2-MiB test-thread stack at thousands
+    /// of nested frames. `Box` keeps the decision off the stack; wire JSON
+    /// is identical.
+    ///
     /// [`ExecutionTrace`]: super::trace::ExecutionTrace
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routing: Option<RoutingDecision>,
+    pub routing: Option<Box<RoutingDecision>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1008,6 +1049,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
         req.credentials
             .insert("openai".to_string(), "sk-super-secret-value".to_string());
@@ -1059,6 +1102,8 @@ mod tests {
             }),
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
         let dbg = format!("{req:?}");
         for field in [
@@ -1123,6 +1168,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1162,6 +1209,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1173,6 +1222,49 @@ mod tests {
             assert_eq!(texts[0], "hello world");
         } else {
             panic!("Expected Embed payload");
+        }
+    }
+
+    #[test]
+    fn rerank_request_serde() {
+        let request = InferenceRequest {
+            capability: Capability::TextRerank,
+            model: None,
+            router: None,
+            chain: None,
+            payload: Payload::Rerank {
+                query: "cats".to_string(),
+                documents: vec!["dogs".to_string(), "cats".to_string()],
+                top_n: Some(1),
+            },
+            budget: None,
+            auth: None,
+            panel: None,
+            consensus: None,
+            allow_fallback: true,
+            credentials: Default::default(),
+            routing: None,
+            correlation_id: None,
+            timeout_ms: None,
+            session_id: None,
+            project_id: None,
+        };
+
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains(r#""type":"rerank""#));
+
+        let deserialized: InferenceRequest = serde_json::from_str(&json).unwrap();
+        if let Payload::Rerank {
+            query,
+            documents,
+            top_n,
+        } = &deserialized.payload
+        {
+            assert_eq!(query, "cats");
+            assert_eq!(documents.len(), 2);
+            assert_eq!(*top_n, Some(1));
+        } else {
+            panic!("Expected Rerank payload");
         }
     }
 
@@ -1208,6 +1300,7 @@ mod tests {
             images: None,
             videos: None,
             decisions: None,
+            reranked: None,
             model: Some("claude-sonnet".to_string()),
             usage: Some(TokenUsage {
                 input_tokens: 10,
@@ -1274,6 +1367,7 @@ mod tests {
             images: None,
             videos: None,
             decisions: None,
+            reranked: None,
             model: None,
             usage: None,
             tool_calls: Vec::new(),
@@ -1281,14 +1375,14 @@ mod tests {
             actual_cost: None,
             finish_reason: None,
             attempts: vec![],
-            routing: Some(decision.clone()),
+            routing: Some(Box::new(decision.clone())),
         };
 
         let json = serde_json::to_string(&response).unwrap();
         let deserialized: InferenceResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(
-            deserialized.routing,
-            Some(decision),
+            deserialized.routing.as_deref(),
+            Some(&decision),
             "a whole-value comparison: a per-field check would let the two \
              `Option<f64>`s collapse into each other unnoticed"
         );
@@ -1623,6 +1717,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1665,6 +1761,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1717,6 +1815,7 @@ mod tests {
             images: None,
             videos: None,
             decisions: None,
+            reranked: None,
             model: Some("whisper-1".to_string()),
             usage: None,
             tool_calls: Vec::new(),
@@ -1747,6 +1846,7 @@ mod tests {
             images: None,
             videos: None,
             decisions: None,
+            reranked: None,
             model: Some("tts-1".to_string()),
             usage: None,
             tool_calls: Vec::new(),
@@ -1789,6 +1889,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1851,6 +1953,7 @@ mod tests {
             }]),
             videos: None,
             decisions: None,
+            reranked: None,
             model: Some("dall-e-3".to_string()),
             usage: None,
             tool_calls: Vec::new(),
@@ -1919,6 +2022,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1979,6 +2084,7 @@ mod tests {
                 duration_secs: Some(5.0),
             }]),
             decisions: None,
+            reranked: None,
             model: Some("video-gen-1".to_string()),
             usage: None,
             tool_calls: Vec::new(),
@@ -2282,6 +2388,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("\"auth\""));
@@ -2363,6 +2471,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("routing"), "absent ⇒ no key: {json}");

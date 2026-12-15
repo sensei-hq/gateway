@@ -42,18 +42,23 @@ modalities:
 | Video | `VideoGenerate`   | text/image → video |
 | Decision | `Decision`     | state + typed questions (+ images) → probabilities, not text (System One, gh#72) |
 
-Only **7** of these have a corresponding `Payload` variant today
-(`crates/kernel/src/types/request.rs`): `Chat`, `Embed`, `Stt`, `Tts`,
-`ImageGenerate`, `VideoGenerate`, `Decision`. The other **5** are **reserved / future**:
+**8** of these have a corresponding `Payload` variant today
+(`crates/kernel/src/types/request.rs`): `Chat`, `Embed`, `Rerank`, `Stt`, `Tts`,
+`ImageGenerate`, `VideoGenerate`, `Decision`. The other **4** have no `Payload`
+of their own:
 
 - `TextComplete` **folds into `ChatModel`** — a single prompt is a one-message
   chat, so no distinct completion path is built unless a provider ever needs one.
-- `TextRerank`, `TextModerate`, `ImageEdit`, `ImageAnalyze` have no `Payload`, no
-  typed request/response, and no capability trait yet. They are documented as
-  reserved future traits (`RerankModel`, `ModerateModel`, `ImageEditModel`,
-  `ImageAnalyzeModel`), not implemented.
+- `TextModerate`, `ImageEdit`, `ImageAnalyze` are **deprecated** (gh#208):
+  no `Payload`, no typed request/response, and no capability trait. They name
+  speculative schema choices without a provider (a moderation category/score
+  vocabulary, image-edit mask semantics, an analyze output shape beyond vision
+  chat) and no consumer asked for them; the engine answers `Unsupported` for
+  them, and a provider integration that owns the choice revives the variant it
+  needs. (They were the reserved set; `TextRerank` left it when it was
+  implemented.)
 
-So the model builds exactly **7 capability traits** — the ones backed by a
+So the model builds exactly **8 capability traits** — the ones backed by a
 real `Payload`.
 
 ---
@@ -90,12 +95,13 @@ trait ChatModel: Model {
 #[async_trait] trait ImageModel: Model { async fn generate_image(&self, cfg: &RouterConfig, req: &ImageRequest) -> Result<ImageResponse, GatewayError>; }
 #[async_trait] trait VideoModel: Model { async fn generate_video(&self, cfg: &RouterConfig, req: &VideoRequest) -> Result<VideoResponse, GatewayError>; }
 #[async_trait] trait DecisionModel: Model { async fn decide(&self, cfg: &RouterConfig, req: &DecisionRequest) -> Result<DecisionResponse, GatewayError>; }
+#[async_trait] trait RerankModel: Model { async fn rerank(&self, cfg: &RouterConfig, req: &RerankRequest) -> Result<RerankResponse, GatewayError>; }
 ```
 
 Notes:
 
-- `DecisionModel` is non-streaming by contract — there is no `decide_stream`, and
-  `execute_stream` refuses every non-chat capability with `Unsupported`.
+- `DecisionModel` and `RerankModel` are non-streaming by contract — there is no `decide_stream` /
+  `rerank_stream`, and `execute_stream` refuses every non-chat capability with `Unsupported`.
 - `chat_stream` is the only default method — a provider without streaming inherits
   a `GatewayError::Unsupported` instead of being forced to write a stub. (`Unsupported`
   is a new variant added by this refactor to the existing `GatewayError` in
@@ -121,6 +127,7 @@ more parallel-`Option` product type inside adapters.
 | `ImageGenerate`   | `ImageGenerate`   | `ImageModel` | `ImageRequest` | `ImageResponse` | `images` |
 | `VideoGenerate`   | `VideoGenerate`   | `VideoModel` | `VideoRequest` | `VideoResponse` | `videos` |
 | `Decision`        | `Decision`        | `DecisionModel` | `DecisionRequest` | `DecisionResponse` | `decisions`, `usage` |
+| `TextRerank`      | `Rerank`          | `RerankModel`   | `RerankRequest`   | `RerankResponse`   | `reranked`, `usage`  |
 
 The typed request/response structs mirror each `Payload` variant — e.g.
 `ChatRequest { model, messages, system, max_tokens, temperature, tools }` /
@@ -171,6 +178,7 @@ struct AdapterRegistry {
     image: HashMap<String, Arc<dyn ImageModel>>,
     video: HashMap<String, Arc<dyn VideoModel>>,
     decision: HashMap<String, Arc<dyn DecisionModel>>,
+    rerank: HashMap<String, Arc<dyn RerankModel>>,
 }
 
 impl AdapterRegistry {
@@ -238,8 +246,11 @@ match request.capability {
 
 The real match lives in `crates/gateway/src/engine/dispatch.rs` and is exhaustive
 (no `_` arm), so a new `Capability` variant is a compile error until it is routed.
-`TextComplete` dispatches through the same arm as `TextChat` (to `ChatModel`); the four
-reserved capabilities return `GatewayError::Unsupported`.
+`TextComplete` dispatches through the same arm as `TextChat` (to `ChatModel`); the three
+deprecated capabilities (`TextModerate`, `ImageEdit`, `ImageAnalyze`) return
+`GatewayError::Unsupported`. `TextRerank` dispatches through `RerankModel` like the
+other real capabilities — a router with no registered reranker is an ordinary
+no-adapter miss, not `Unsupported`.
 
 Fallback-chain walking, circuit-breaker record-success/failure, attempt tracing,
 and budget filtering are **unchanged** — they already key off `Capability`.
@@ -321,8 +332,11 @@ untouched; a *decision* adapter you register under `laya` is replaced by `build(
 as for every other auto-wired id).
 `llamacpp` (a self-hosted `llama-server`) is not the embedded `llama_cpp` engine.
 
-`noop` is the catch-all test/dev adapter — it claims all seven capabilities (its
-decision reply is an empty, `degraded` answer set).
+`noop` is the catch-all test/dev adapter — it claims all eight capabilities (its
+decision reply is an empty, `degraded` answer set). No cloud or embedded provider
+adapter implements `RerankModel` yet (gh#208): only `noop` and consumer-registered
+adapters carry rerank, and adding a provider reranker (e.g. Cohere, Together,
+Jina) is the follow-up that puts a real model behind the new trait.
 `base` and `async_job` under `crates/gateway/src/adapters/` are shared helpers, not
 providers, and implement no capability trait.
 

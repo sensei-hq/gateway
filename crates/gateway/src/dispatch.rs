@@ -6,8 +6,8 @@
 use crate::types::error::GatewayError;
 use crate::types::io::{
     ChatRequest, ChatResponse, DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse,
-    ImageRequest, ImageResponse, SttRequest, SttResponse, TtsRequest, TtsResponse, VideoRequest,
-    VideoResponse,
+    ImageRequest, ImageResponse, RerankRequest, RerankResponse, SttRequest, SttResponse,
+    TtsRequest, TtsResponse, VideoRequest, VideoResponse,
 };
 use crate::types::request::{InferenceRequest, InferenceResponse, Payload};
 
@@ -31,6 +31,7 @@ fn empty_response() -> InferenceResponse {
         images: None,
         videos: None,
         decisions: None,
+        reranked: None,
         model: None,
         usage: None,
         tool_calls: Vec::new(),
@@ -265,11 +266,43 @@ pub fn from_video_response(r: VideoResponse) -> InferenceResponse {
     }
 }
 
+pub fn to_rerank_request(
+    req: &InferenceRequest,
+    model: Option<String>,
+) -> Result<RerankRequest, GatewayError> {
+    let Payload::Rerank {
+        query,
+        documents,
+        top_n,
+    } = &req.payload
+    else {
+        return Err(wrong_payload("rerank"));
+    };
+    Ok(RerankRequest {
+        model: model.or_else(|| req.model.clone()),
+        query: query.clone(),
+        documents: documents.clone(),
+        top_n: *top_n,
+    })
+}
+
+pub fn from_rerank_response(r: RerankResponse) -> InferenceResponse {
+    InferenceResponse {
+        success: !r.degraded,
+        reranked: Some(r.ranked),
+        usage: r.usage,
+        ..empty_response()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::capability::Capability;
-    use crate::types::io::{ChatResponse, ImageResponse, SttResponse, TtsResponse, VideoResponse};
+    use crate::types::io::{
+        ChatResponse, ImageResponse, RerankResponse, RerankedDocument, SttResponse, TtsResponse,
+        VideoResponse,
+    };
     use crate::types::request::{AudioFormat, Message, MessageRole, Payload};
 
     fn chat_req(model: Option<&str>) -> InferenceRequest {
@@ -301,6 +334,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         }
     }
 
@@ -322,6 +357,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         }
     }
 
@@ -398,6 +435,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
         assert!(to_chat_request(&ir, None).is_err());
     }
@@ -570,5 +609,51 @@ mod tests {
         });
         assert!(ir.videos.is_some());
         assert!(ir.success);
+    }
+
+    #[test]
+    fn to_rerank_request_maps_query_documents_and_prefers_injected_model() {
+        let r = req_with(Payload::Rerank {
+            query: "cats".into(),
+            documents: vec!["a".into(), "cats".into()],
+            top_n: Some(1),
+        });
+        let rr = to_rerank_request(&r, Some("m".into())).unwrap();
+        assert_eq!(rr.model.as_deref(), Some("m"));
+        assert_eq!(rr.query, "cats");
+        assert_eq!(rr.documents, vec!["a".to_string(), "cats".to_string()]);
+        assert_eq!(rr.top_n, Some(1));
+        assert!(to_rerank_request(&chat_req(None), None).is_err());
+    }
+
+    #[test]
+    fn from_rerank_response_sets_ranked_and_degraded_maps_to_success() {
+        let ir = from_rerank_response(RerankResponse {
+            ranked: vec![
+                RerankedDocument {
+                    index: 1,
+                    score: 0.9,
+                },
+                RerankedDocument {
+                    index: 0,
+                    score: 0.2,
+                },
+            ],
+            usage: None,
+            degraded: false,
+        });
+        let ranked = ir.reranked.expect("reranked docs carried");
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].index, 1);
+        assert!((ranked[0].score - 0.9).abs() < 1e-9);
+        assert!(ir.success);
+        assert!(ir.content.is_none());
+
+        let degraded = from_rerank_response(RerankResponse {
+            ranked: Vec::new(),
+            usage: None,
+            degraded: true,
+        });
+        assert!(!degraded.success);
     }
 }

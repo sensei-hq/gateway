@@ -194,7 +194,7 @@ impl super::Gateway {
                     // whole of Task 11 is a field populated in `SelectionResult`
                     // and read by nobody. Pinned by
                     // `tests::the_routing_decision_reaches_the_inference_response`.
-                    response.routing = result.decision.clone();
+                    response.routing = result.decision.clone().map(Box::new);
                     // The trace, written here for the same reason the decision is
                     // attached here: it needs that decision AND the row the walk just
                     // recorded, and this is the only place both exist. Pinned by
@@ -211,7 +211,7 @@ impl super::Gateway {
                             attempts: &response.attempts,
                             estimated_cost: response.estimated_cost.clone(),
                             actual_cost: response.actual_cost.clone(),
-                            routing: response.routing.clone(),
+                            routing: response.routing.as_deref().cloned(),
                         },
                         request.correlation_id.as_deref(),
                     ))
@@ -304,8 +304,8 @@ impl super::Gateway {
         // response to read them from (see [`TraceOutcome`]).
         let failed_call = attempts.last().map(|last| InferenceCall {
             id: Uuid::new_v4(),
-            session_id: None,
-            project_id: None,
+            session_id: request.session_id,
+            project_id: request.project_id,
             capability: request.capability.clone(),
             chain_id: request.chain.clone(),
             adapter: last.adapter.clone(),
@@ -314,7 +314,15 @@ impl super::Gateway {
             input_tokens: last.tokens.as_ref().map(|u| u.input_tokens),
             output_tokens: last.tokens.as_ref().map(|u| u.output_tokens),
             cost_usd: last.cost.unwrap_or(0.0),
-            cost_estimated: None, // §D LN-4: embedded-plane estimate population deferred
+            // The selection-time estimate of the last attempted candidate
+            // (gh#208): found by router+model; `None` when it was not a
+            // selected candidate (e.g. no adapter) or carried no estimate.
+            cost_estimated: result
+                .all_candidates
+                .iter()
+                .find(|c| c.router == last.adapter && c.model == last.model)
+                .and_then(|c| c.cost_estimate.as_ref())
+                .map(|e| e.estimated),
             duration_ms: last.duration_ms,
             status: CallStatus::Failed,
             error_type: last.error.clone(),
@@ -571,8 +579,8 @@ impl super::Gateway {
                 let usage = response.usage.as_ref();
                 let call = InferenceCall {
                     id: Uuid::new_v4(),
-                    session_id: None,
-                    project_id: None,
+                    session_id: request.session_id,
+                    project_id: request.project_id,
                     capability: request.capability.clone(),
                     chain_id: request.chain.clone(),
                     adapter: candidate.router.clone(),
@@ -581,7 +589,10 @@ impl super::Gateway {
                     input_tokens: usage.map(|u| u.input_tokens),
                     output_tokens: usage.map(|u| u.output_tokens),
                     cost_usd: cost.unwrap_or(0.0),
-                    cost_estimated: None, // §D LN-4: embedded-plane estimate population deferred
+                    // The selection-time estimate, snapshotted beside the
+                    // actual for estimate-vs-actual reconciliation (§D LN-4,
+                    // gh#208). `response.estimated_cost` is this same value.
+                    cost_estimated: candidate.cost_estimate.as_ref().map(|e| e.estimated),
                     duration_ms,
                     status: CallStatus::Success,
                     error_type: None,

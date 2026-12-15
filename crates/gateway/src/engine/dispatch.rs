@@ -72,16 +72,22 @@ impl super::Gateway {
                 }),
                 None => None,
             },
-            // Reserved capabilities have no payload / trait / dispatch route
-            // yet — surface an honest "not yet supported" rather than the
-            // misleading "no adapter registered".
-            Capability::TextRerank
-            | Capability::TextModerate
-            | Capability::ImageEdit
-            | Capability::ImageAnalyze => Some(Err(GatewayError::Unsupported {
-                adapter: router.to_string(),
-                what: "capability not yet supported (reserved)".to_string(),
-            })),
+            Capability::TextRerank => match self.adapters.rerank(router).await {
+                Some(m) => Some(match to_rerank_request(request, model) {
+                    Ok(r) => m.rerank(cfg, &r).await.map(from_rerank_response),
+                    Err(e) => Err(e),
+                }),
+                None => None,
+            },
+            // Deprecated capabilities (gh#208, see `Capability`) have no
+            // payload / trait / dispatch route — surface an honest "not
+            // supported" rather than the misleading "no adapter registered".
+            Capability::TextModerate | Capability::ImageEdit | Capability::ImageAnalyze => {
+                Some(Err(GatewayError::Unsupported {
+                    adapter: router.to_string(),
+                    what: format!("{:?} (deprecated capability)", request.capability),
+                }))
+            }
         }
     }
 }

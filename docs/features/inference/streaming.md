@@ -232,6 +232,41 @@ All streaming adapters additionally reject non-`Chat` payloads up front with
 
 ---
 
+## Engine stream dispatch and redaction
+
+Above the adapter pipeline, `Gateway::execute_stream`
+(`crates/gateway/src/engine/stream.rs`) selects candidates like the
+unary `execute`, walks them pre-first-byte (a setup failure or a
+terminal limit scoped to its router steps the chain down; a
+`StreamEvent::ProviderSwitch` is emitted ahead of the next candidate),
+then forwards the winning adapter's `StreamChunk`s as
+`StreamEvent::Chunk`s. A mid-stream error is terminal — bytes are
+already sent, so no fallover exists past first byte — and a completed
+candidate ends with `StreamEvent::Done`.
+
+**Redaction at dispatch (gh#208).** When a `StreamRedactor`
+(`crates/gateway/src/engine/redact.rs`) is wired via
+`Gateway::with_stream_redactor`, the walker applies it to each yielded
+chunk's `content` immediately before the `StreamEvent::Chunk` yield —
+the same position and pure-string shape as the orchestrator executor's
+dispatch-time redaction (`redact_text` per chunk before hooks). Unwired
+(`None`) chunks pass through verbatim, so every existing gateway is
+byte-identical. Tool-call deltas are NOT scrubbed by this seam: they are
+structured fragments the journal redacts whole at its own redaction
+point, and scrubbing partial JSON text per fragment would corrupt the
+arguments.
+
+**The chunk-boundary limit.** Each chunk is judged on its own text, so
+a secret split across two provider chunks matches nothing in either
+chunk alone and survives. That is inherent to provider tokenization —
+chunk boundaries are the provider's arbitrary, not the text's. A
+consumer needing whole-text guarantees must reassemble the stream and
+redact once over the full text, exactly as the orchestrator does before
+journaling. The seam guarantees only that anything recognizable
+*inside* a single chunk never reaches the consumer in the clear.
+
+---
+
 ## Discrepancies and surprises
 
 - **Anthropic streaming silently drops tools.** `AnthropicAdapter::stream`

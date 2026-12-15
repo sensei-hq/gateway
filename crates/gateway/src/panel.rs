@@ -371,6 +371,8 @@ mod tests {
                 routing: None,
                 correlation_id: None,
                 timeout_ms: None,
+                session_id: None,
+                project_id: None,
             }
         }
         fn system_of(req: &InferenceRequest) -> Option<String> {

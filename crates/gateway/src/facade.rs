@@ -504,6 +504,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         }
     }
 
@@ -1183,6 +1185,8 @@ mod pricing_tests {
             }),
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         }
     }
 

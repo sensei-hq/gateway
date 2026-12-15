@@ -356,6 +356,8 @@ fn build_step_request(step: &PurposeStep, input_text: &str) -> InferenceRequest 
         routing,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     }
 }
 

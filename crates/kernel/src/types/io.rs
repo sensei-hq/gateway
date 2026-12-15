@@ -227,6 +227,31 @@ pub struct DecisionResponse {
     pub degraded: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct RerankRequest {
+    pub model: Option<String>,
+    pub query: String,
+    pub documents: Vec<String>,
+    pub top_n: Option<usize>,
+}
+
+/// One scored candidate in a rerank ranking (gh#208): `index` is the
+/// position in the request's `documents`, `score` the model's relevance
+/// score (higher = more relevant). The ranking is best-first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RerankedDocument {
+    pub index: usize,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RerankResponse {
+    pub ranked: Vec<RerankedDocument>,
+    pub usage: Option<TokenUsage>,
+    /// `true` = a placeholder/degraded reply (e.g. the no-provider fallback), not a real provider result.
+    pub degraded: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

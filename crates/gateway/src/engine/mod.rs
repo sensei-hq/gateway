@@ -10,9 +10,9 @@ use crate::adapters::AdapterRegistry;
 use crate::circuit_breaker::CircuitBreakerManager;
 use crate::dispatch::{
     from_chat_response, from_decision_response, from_embed_response, from_image_response,
-    from_stt_response, from_tts_response, from_video_response, to_chat_request,
-    to_decision_request, to_embed_request, to_image_request, to_stt_request, to_tts_request,
-    to_video_request,
+    from_rerank_response, from_stt_response, from_tts_response, from_video_response,
+    to_chat_request, to_decision_request, to_embed_request, to_image_request, to_rerank_request,
+    to_stt_request, to_tts_request, to_video_request,
 };
 use crate::pruning::{Availability, ChainWarning};
 use crate::selection::{ModelSelectionService, SelectionCriteria};
@@ -32,6 +32,7 @@ mod execute;
 pub(crate) mod exhaustion;
 pub mod observe;
 mod panel;
+pub mod redact;
 mod stream;
 pub(crate) mod util;
 /// The window estimator, re-exported out of the crate for the orchestrator's budget
@@ -113,6 +114,11 @@ pub struct Gateway {
     /// the store write in `record_trace` is unchanged. Sink/reporting
     /// surface for dashboards and alerts — see `ExecutionObserver`.
     trace_observers: Vec<std::sync::Arc<dyn crate::engine::observe::ExecutionObserver>>,
+    /// Chunk-level stream redactor (gh#208): applied to each yielded chunk's
+    /// content at dispatch on the streaming path. `None` ⇒ chunks pass
+    /// through verbatim (identity — today's behaviour for every unwired
+    /// gateway). See [`crate::engine::redact`] for the chunk-boundary limit.
+    stream_redactor: Option<std::sync::Arc<dyn crate::engine::redact::StreamRedactor>>,
     /// Randomness for weighted routing, handed to every selection via
     /// [`Self::selection_service`].
     ///
@@ -201,6 +207,7 @@ impl Gateway {
             rng: Arc::new(crate::random::SplitMix64::from_entropy()),
             resilience_min_samples: resilience.min_samples,
             trace_observers: Vec::new(),
+            stream_redactor: None,
         }
     }
 
@@ -312,6 +319,18 @@ impl Gateway {
 
     pub fn with_store(mut self, store: Arc<dyn GatewayStore>) -> Self {
         self.store = Some(store);
+        self
+    }
+
+    /// Wire a chunk-level stream redactor (gh#208): each chunk's content on
+    /// the streaming path passes through it at dispatch, immediately before
+    /// the event is yielded. Builder-style; without it chunks pass through
+    /// verbatim. See [`crate::engine::redact::StreamRedactor`].
+    pub fn with_stream_redactor(
+        mut self,
+        redactor: Arc<dyn crate::engine::redact::StreamRedactor>,
+    ) -> Self {
+        self.stream_redactor = Some(redactor);
         self
     }
 
@@ -1612,6 +1631,8 @@ mod min_window_tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         }
     }
 

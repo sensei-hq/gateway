@@ -16526,6 +16526,8 @@ fn straddling_chat_request(chain: &str) -> (kernel::types::request::InferenceReq
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     };
     let est = gateway::estimate_input_tokens_pessimistic(&request.payload);
     (request, est, est)
@@ -17120,6 +17122,8 @@ async fn dispatch_once_with(caller_max: Option<u32>, cap: u64) -> Option<u32> {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     };
     let _ = exec.dispatch_metered(&request, &meter).await;
 
@@ -17176,6 +17180,8 @@ fn embed_request() -> kernel::types::request::InferenceRequest {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     }
 }
 

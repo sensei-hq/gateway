@@ -11,8 +11,8 @@ use crate::types::config::RouterConfig;
 use crate::types::error::GatewayError;
 use crate::types::io::{
     ChatRequest, ChatResponse, DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse,
-    ImageRequest, ImageResponse, SttRequest, SttResponse, TtsRequest, TtsResponse, VideoRequest,
-    VideoResponse,
+    ImageRequest, ImageResponse, RerankRequest, RerankResponse, SttRequest, SttResponse,
+    TtsRequest, TtsResponse, VideoRequest, VideoResponse,
 };
 use crate::types::request::StreamChunk;
 
@@ -100,4 +100,17 @@ pub trait DecisionModel: Model {
         cfg: &RouterConfig,
         req: &DecisionRequest,
     ) -> Result<DecisionResponse, GatewayError>;
+}
+
+/// Text reranking models (gh#208): score candidate documents against a
+/// query, returned best-first as ranked input indices with relevance
+/// scores. Non-streaming by contract — there is no `rerank_stream`, and
+/// the engine's streaming path refuses this capability.
+#[async_trait]
+pub trait RerankModel: Model {
+    async fn rerank(
+        &self,
+        cfg: &RouterConfig,
+        req: &RerankRequest,
+    ) -> Result<RerankResponse, GatewayError>;
 }

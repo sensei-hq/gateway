@@ -141,6 +141,8 @@ async fn truncated_laya_falls_back(fallback_triggers: Vec<FallbackTrigger>) {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     };
 
     let resp = gw.execute(&req).await.expect("falls back to llamacpp");

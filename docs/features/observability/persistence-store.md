@@ -52,8 +52,8 @@ One accounting record per model invocation.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `id` | `Uuid` | Primary key for the call. |
-| `session_id` | `Option<Uuid>` | Owning session, if any (drives `get_inference_calls_by_session`). |
-| `project_id` | `Option<Uuid>` | Owning project, if any. |
+| `session_id` | `Option<Uuid>` | Owning session, copied from `InferenceRequest::session_id` by the engine (gh#208). `None` when the request sets none; drives `get_inference_calls_by_session`. |
+| `project_id` | `Option<Uuid>` | Owning project, copied from `InferenceRequest::project_id` by the engine (gh#208). `None` when the request sets none. |
 | `capability` | `Capability` | The capability requested (text chat, embed, etc.). |
 | `chain_id` | `Option<String>` | Fallback chain that produced the call, if selection went via a chain. |
 | `adapter` | `String` | Adapter / router id that served the call. |
@@ -62,6 +62,7 @@ One accounting record per model invocation.
 | `input_tokens` | `Option<u32>` | Input tokens (may be unknown). |
 | `output_tokens` | `Option<u32>` | Output tokens (may be unknown). |
 | `cost_usd` | `f64` | Cost of the call in USD. |
+| `cost_estimated` | `Option<f64>` | The selection-time USD estimate snapshotted alongside the actual, for estimate-vs-actual reconciliation (gh#208). `None` when no estimate was computed (unpriced model) or the path produced none. |
 | `duration_ms` | `u64` | Wall-clock duration of the **whole attempt** — from just before adapter dispatch to the point the result is complete. Identical in meaning on both paths: for a streamed call it covers acquisition *and* generation, not generation alone (see below). |
 | `status` | `CallStatus` | Success or failure. |
 | `error_type` | `Option<String>` | Error classification when failed. |
@@ -149,6 +150,8 @@ pub trait GatewayStore: Send + Sync {
     async fn get_inference_calls_by_session(&self, session_id: Uuid) -> Result<Vec<InferenceCall>, GatewayError>;
     async fn get_spend_since(&self, since: DateTime<Utc>) -> Result<f64, GatewayError>;
     async fn get_spend_by_model_since(&self, since: DateTime<Utc>) -> Result<Vec<(String, f64)>, GatewayError>;
+    async fn get_usage_by_model_since(&self, since: DateTime<Utc>) -> Result<Vec<(String, UsageTotals)>, GatewayError>; // defaulted: empty
+    async fn get_usage_since(&self, subject_id: Uuid, since: DateTime<Utc>) -> Result<UsageTotals, GatewayError>;
 
     async fn insert_execution_trace(&self, trace: &StoredTrace) -> Result<Uuid, GatewayError>;
     async fn get_execution_trace(&self, id: Uuid) -> Result<Option<StoredTrace>, GatewayError>;
@@ -174,6 +177,16 @@ crate's error type.
   grouped by `model` for calls with `recorded_at >= since`, as `(model, cost)`
   pairs. The reference impl sorts alphabetically by model name; the trait itself
   does not mandate an order.
+- **`get_usage_by_model_since(&self, since) -> Vec<(String, UsageTotals)>`** —
+  Per-model usage totals (requests, input/output/total tokens, milli-USD) for
+  calls with `recorded_at >= since`; a model with none is absent (readers
+  treat absent as zero). This is the usage-read port the dynamic intra-tier
+  strategies (`headroom` / `least-used`) order by (gh#208). Defaulted to
+  "no usage known" (empty), so pre-existing impls keep working: without an
+  override the two strategies degrade to `priority` order.
+- **`get_usage_since(&self, subject_id, since) -> UsageTotals`** — One
+  subject's aggregated usage since `since`, for quota enforcement; an unknown
+  subject yields zeroes.
 
 ### Execution-trace methods
 
@@ -200,19 +213,19 @@ There is, however, one concrete implementation shipped: `InMemoryStore`, a
   inaccurate: it ships `InMemoryStore`. What it does not ship is any *persistent*
   store; that remains the consumer's responsibility.
 
-## Wiring note (surprise)
+## Wiring note (surprise, corrected)
 
-The store module is **decoupled from the engine**. `Gateway`
-(`crates/gateway/src/engine.rs`) holds only `config`, `adapters`, and
-`circuit_breaker` — it has no `GatewayStore` field and never calls the trait. A
-grep for store usage across `crates/gateway/src` finds references only in
-`store.rs` and its `pub mod store;` export in `lib.rs`.
-
-In other words, the gateway does not record calls or traces itself. It produces
-the `ExecutionTrace` (returned to the caller) and the accounting data; the
-consumer is responsible for constructing `InferenceCall` / `StoredTrace` values
-and calling `insert_*` on its own store. `GatewayStore` defines the shape of that
-persistence layer but is not invoked from inside the crate.
+The store module is **wired into the engine**. `Gateway`
+(`crates/gateway/src/engine/`) holds an `Option<Arc<dyn GatewayStore>>` set via
+`Gateway::with_store(...)` (or the checked `try_new_with_store`): on `execute`
+and `execute_stream` the engine itself constructs one `InferenceCall` per
+terminal call (success, failure, stream exhaustion — see above) and one
+`StoredTrace` per recorded call, and persists both through the attached store.
+`session_id` / `project_id` are copied from the request's attribution fields
+(gh#208); unattributed requests record `None` and match no session read.
+Without a store attached nothing is recorded, and quota limits configured
+without one fail closed rather than never engaging (see
+[subscription-quota](../governance/subscription-quota.md)).
 
 ## Scenarios
 
