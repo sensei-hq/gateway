@@ -105,7 +105,7 @@ Notes:
 - `chat_stream` is the only default method — a provider without streaming inherits
   a `GatewayError::Unsupported` instead of being forced to write a stub. (`Unsupported`
   is a new variant added by this refactor to the existing `GatewayError` in
-  `crates/gateway/src/types/error.rs`.)
+  `crates/kernel/src/types/error.rs`.)
 - The naming convention is `*Model` (chat capability = `ChatModel`), chosen over
   `*Adapter` for readability as capability interfaces. The registry keeps the
   `Adapter` name.
@@ -151,7 +151,7 @@ are documented in [Budget & Cost](../governance/budget-and-cost.md).
 **Boundary translation lives in the engine**, not in adapters or consumers:
 
 - **In:** `InferenceRequest` → extract `Payload` → build the typed request,
-  injecting the chain-resolved `model` exactly as `engine.rs` does today.
+  injecting the chain-resolved `model` exactly as `engine/mod.rs` does today.
 - **Out:** typed response → assemble the unified `InferenceResponse`, filling only
   the relevant fields and attaching engine-owned cost/attempts.
 

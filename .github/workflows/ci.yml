@@ -259,6 +259,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # gh#209: live docs cite `crates/...` source paths (engine/mod.rs, kernel
+      # types, cloud-providers adapters); a split or move silently leaves the
+      # citations pointing at paths that no longer exist. The script fails the
+      # job on any citation that does not resolve against this tree.
+      - name: Docs source paths
+        run: python3 scripts/docs-paths-check.py
+
       # Rustdoc warnings are invisible to `build`, `test`, `clippy` and `fmt` alike, so
       # nothing caught 32 broken intra-doc links accumulating across 15 files. Worse than
       # the count: SP-7a.1 silently rebound a `pub` function's entire 194-line doc to a

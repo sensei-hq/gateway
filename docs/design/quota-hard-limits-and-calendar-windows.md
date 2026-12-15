@@ -14,7 +14,7 @@ source: crates/gateway/src/engine/mod.rs, crates/gateway/src/store.rs
 - **Status:** Part A **shipped** (gh#198); Part B still sketch, not scheduled
 - **Crate:** `gateway`
 - **Builds on:** the shipped AUTH stream (`docs/design/subscription-quota-auth.md`,
-  `src/engine.rs::check_quota`, `src/store.rs`). v1 chose **rolling windows (D2)**
+  `src/engine/mod.rs::check_quota`, `src/store.rs`). v1 chose **rolling windows (D2)**
   and **soft limits (D3)**; this covers the two deferred hardenings. Both are
   **additive** — v1 behaviour is the default (and remains the default for store
   impls that don't override, see Part A).
@@ -106,7 +106,7 @@ pub enum WindowKind { Rolling, Calendar }          // add to QuotaLimit (default
 - **Timezone matters** (a "day" boundary is tz-relative). Add an optional
   `tz: Option<String>` (IANA, default `UTC`) to `ConstraintsConfig` or per
   `TierConstraints`; billing periods are often per-tenant.
-- Only `window_start` (in `engine.rs`) changes — a few lines + a `chrono-tz` dep
+- Only `window_start` (in `engine/mod.rs`) changes — a few lines + a `chrono-tz` dep
   for named zones. `Month` uses real calendar month length (28–31), not 30 days.
 
 **Rollout:** `WindowKind` defaults to `Rolling`, `tz` defaults to `UTC`, so

@@ -3,18 +3,18 @@ title: Fallback Chains
 doctype: feature
 module: routing
 status: implemented
-source: crates/gateway/src/engine.rs, crates/kernel/src/types/config.rs
+source: crates/gateway/src/engine/mod.rs, crates/kernel/src/types/config.rs
 ---
 
 # Feature: Fallback Chains
 
 - **Crate:** `gateway`
 - **Primary source:**
-  - `crates/gateway/src/types/config.rs` — `FallbackChainConfig`, `ChainEntry`, `FallbackTrigger`
-  - `crates/gateway/src/types/error.rs` — `GatewayError::should_trigger_fallback`
-  - `crates/gateway/src/engine.rs` — `Gateway::execute` (the candidate walk)
+  - `crates/kernel/src/types/config.rs` — `FallbackChainConfig`, `ChainEntry`, `FallbackTrigger`
+  - `crates/kernel/src/types/error.rs` — `GatewayError::should_trigger_fallback`
+  - `crates/gateway/src/engine/mod.rs` — `Gateway::execute` (the candidate walk)
   - `crates/gateway/src/selection.rs` — candidate resolution / ordering
-  - `crates/gateway/src/types/trace.rs` — `Attempt`
+  - `crates/kernel/src/types/trace.rs` — `Attempt`
 
 ---
 
@@ -208,7 +208,7 @@ Two guards to keep in mind:
 
 ## 4. How the engine walks candidates
 
-`Gateway::execute` (`engine.rs`) is the orchestrator. In order:
+`Gateway::execute` (`engine/mod.rs`) is the orchestrator. In order:
 
 1. **Guard.** Clone the config; if `routers`, `models`, and `chains` are all
    empty, return `GatewayError::NotConfigured`.

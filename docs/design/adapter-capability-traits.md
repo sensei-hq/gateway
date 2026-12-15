@@ -177,7 +177,7 @@ them. Typed responses carry only provider-native results + `usage`.
 
 **Boundary translation lives in the engine** (not in adapters or consumers):
 - On the way in: `InferenceRequest` → extract `Payload` → build the typed request,
-  injecting the chain-resolved `model` exactly as `engine.rs` does today.
+  injecting the chain-resolved `model` exactly as `engine/mod.rs` does today.
 - On the way out: typed response → assemble the unified `InferenceResponse`,
   filling only the relevant fields and attaching engine-owned cost/attempts.
 

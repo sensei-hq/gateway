@@ -3,7 +3,7 @@ title: Subscription Quota
 doctype: feature
 module: governance
 status: implemented
-source: crates/gateway/src/engine.rs, crates/kernel/src/types/config.rs
+source: crates/gateway/src/engine/mod.rs, crates/kernel/src/types/config.rs
 ---
 
 # Feature: Subscription / Quota Metering (AUTH)
@@ -11,7 +11,7 @@ source: crates/gateway/src/engine.rs, crates/kernel/src/types/config.rs
 - **Status:** Reference (reflects code as of gh#198)
 - **Crate:** `gateway`
 - **Primary sources:** `src/types/config.rs`, `src/types/request.rs`, `src/store.rs`, `src/types/error.rs`
-- **Live wiring:** `src/engine.rs` (`Gateway::reserve_quota`, `record_call`)
+- **Live wiring:** `src/engine/mod.rs` (`Gateway::reserve_quota`, `record_call`)
 - **Design:** `docs/design/subscription-quota-auth.md`
 
 ---
@@ -84,7 +84,7 @@ pub struct AuthContext {
 Opaque ids only — no tokens. `None` ⇒ the call is recorded without a subject and no
 quota is enforced.
 
-## 5. Enforcement — `Gateway::reserve_quota` (`src/engine.rs`)
+## 5. Enforcement — `Gateway::reserve_quota` (`src/engine/mod.rs`)
 
 In both `execute` and `execute_stream`, after candidate selection but **before the
 candidate walk / any provider call**:

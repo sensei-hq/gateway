@@ -2,14 +2,14 @@
 title: Selection Policy Pipeline & Health Gates (SP-0)
 doctype: design
 module: routing
-status: planned
+status: implemented
 phase: 1
 spec: SP-0
 feature:
   - ../features/routing/connection-cooldown.md
   - ../features/routing/model-lockout.md
   - ../features/routing/quota-demote-to-tier.md
-source: crates/gateway/src/selection.rs, crates/gateway/src/circuit_breaker.rs, crates/gateway/src/engine.rs, crates/cloud-providers/src/base.rs, crates/kernel/src/types/error.rs
+source: crates/gateway/src/selection.rs, crates/gateway/src/circuit_breaker.rs, crates/gateway/src/engine/mod.rs, crates/cloud-providers/src/base.rs, crates/kernel/src/types/error.rs
 review: 4 parallel design reviews (coverage · SRP/consistency · adversarial correctness · sequencing) — resolutions in §0
 ---
 
@@ -29,7 +29,7 @@ reactive `401 → auth-lock` signal from expiration tracking.
 
 **Coordination.** Land **issue #39 (engine split) first** (or on a shared
 branch). SP-0 migration steps 1–4 are `selection.rs`/`circuit_breaker.rs`/new
-files (parallel-safe); step 5 edits the exact `engine.rs` outcome/exhaustion
+files (parallel-safe); step 5 edits the exact `engine/mod.rs` outcome/exhaustion
 sites #39 relocates.
 
 ---
@@ -105,7 +105,7 @@ three arms, including a `TopUpCredits` remedy, so the rule is not read as window
 `validate_chain_entry` and its near-duplicate `validate_direct` run a fixed
 inline sequence (model → router → capability → breaker → budget) with a
 stringly-typed reason. `select_all` resolves the candidate list **once**;
-`engine.rs` walks that frozen list and decides fallover via
+`engine/mod.rs` walks that frozen list and decides fallover via
 `GatewayError::should_trigger_fallback`. The write side is
 `circuit_breaker.record_*` at four engine sites (2 in `execute`, 2 in
 `execute_stream`). Adapters collapse 401 **and** 403 to

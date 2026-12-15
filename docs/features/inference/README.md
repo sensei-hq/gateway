@@ -16,7 +16,7 @@ they implement, streaming, and tool-calling.
 |---|---|---|---|
 | [Providers](providers.md) | Implemented | `crates/cloud-providers/src` | ~18 cloud adapters + async media |
 | [Capabilities & adapters](capabilities-and-adapters.md) | Implemented | `crates/kernel/src/adapters/capability.rs` | per-capability traits + registry |
-| [Streaming](streaming.md) | Implemented | `crates/gateway/src/engine.rs` | `execute_stream`; pre-first-byte fallover only |
+| [Streaming](streaming.md) | Implemented | `crates/gateway/src/engine/mod.rs` | `execute_stream`; pre-first-byte fallover only |
 | [Tool calling](tool-calling.md) | Implemented | `crates/kernel/src/types/request.rs` | gateway returns `tool_calls`; does not execute |
 
 ## Notes

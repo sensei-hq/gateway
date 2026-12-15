@@ -16,9 +16,9 @@ request can be routed.
 
 Sources:
 
-- `crates/gateway/src/engine.rs` — the `Gateway` orchestrator (`execute`).
+- `crates/gateway/src/engine/mod.rs` — the `Gateway` orchestrator (`execute`).
 - `crates/gateway/src/selection.rs` — `ModelSelectionService`, `SelectionCriteria`.
-- `crates/gateway/src/types/config.rs` — `RouterConfig`, `ModelConfig`, `ChainEntry`, `FallbackChainConfig`, `GatewayConfig`.
+- `crates/kernel/src/types/config.rs` — `RouterConfig`, `ModelConfig`, `ChainEntry`, `FallbackChainConfig`, `GatewayConfig`.
 
 ---
 

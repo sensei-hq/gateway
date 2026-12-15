@@ -15,10 +15,10 @@ answer. This doc describes the `Attempt` record, how the engine builds one per
 candidate, what survives to the caller on success versus total failure, and the
 `StreamEvent` streaming trace surface `execute_stream` emits.
 
-Source: `crates/gateway/src/types/trace.rs`,
-`crates/gateway/src/engine.rs`,
-`crates/gateway/src/types/request.rs`,
-`crates/gateway/src/types/cost.rs`.
+Source: `crates/kernel/src/types/trace.rs`,
+`crates/gateway/src/engine/mod.rs`,
+`crates/kernel/src/types/request.rs`,
+`crates/kernel/src/types/cost.rs`.
 
 ## `AttemptStatus`
 
@@ -61,7 +61,7 @@ the remaining fields are always serialized. `Attempt` derives `Clone` but not
 
 ## How the engine builds the attempt list
 
-All construction happens in `Gateway::execute` (`engine.rs`). Selection first
+All construction happens in `Gateway::execute` (`engine/mod.rs`). Selection first
 produces `result.all_candidates` (ordered) plus, if a chain was chosen, its
 `fallback_triggers`:
 

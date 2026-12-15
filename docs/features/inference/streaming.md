@@ -3,7 +3,7 @@ title: Streaming
 doctype: feature
 module: inference
 status: implemented
-source: crates/gateway/src/engine.rs
+source: crates/gateway/src/engine/mod.rs
 ---
 
 # Streaming
@@ -14,11 +14,11 @@ are reassembled along the way.
 
 Source of truth:
 
-- `crates/gateway/src/types/request.rs` — `StreamChunk`, `StreamingToolCall`, `StreamEvent`
+- `crates/kernel/src/types/request.rs` — `StreamChunk`, `StreamingToolCall`, `StreamEvent`
 - `crates/gateway/src/adapters/mod.rs` — the `InferenceAdapter::stream` trait method
-- `crates/gateway/src/adapters/anthropic.rs` — `AnthropicStreamState`, `process_stream_bytes`, `process_sse_line`
-- `crates/gateway/src/adapters/openai.rs` — `OpenAiStreamState`, its `process_sse_line`
-- `crates/gateway/src/adapters/ollama.rs` — the simpler `bytes_stream` variant
+- `crates/cloud-providers/src/anthropic/mod.rs` — `AnthropicStreamState`, `process_stream_bytes`, `process_sse_line`
+- `crates/cloud-providers/src/openai.rs` — `OpenAiStreamState`, its `process_sse_line`
+- `crates/cloud-providers/src/ollama.rs` — the simpler `bytes_stream` variant
 
 ---
 

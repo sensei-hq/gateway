@@ -57,9 +57,9 @@ fastembed   # DEFERRED (gh#7): inert placeholder — will not build as documente
 Pin a tagged release via a git dependency:
 
 ```toml
-gateway         = { package = "sensei-gateway", git = "https://github.com/sensei-hq/gateway", tag = "v0.14.0" }
-local-providers = { package = "sensei-local-providers", git = "https://github.com/sensei-hq/gateway", tag = "v0.14.0", features = ["ort"] }
-local-engine    = { package = "sensei-local-engine", git = "https://github.com/sensei-hq/gateway", tag = "v0.14.0" }
+gateway         = { package = "sensei-gateway", git = "https://github.com/sensei-hq/gateway", tag = "v0.16.0" }
+local-providers = { package = "sensei-local-providers", git = "https://github.com/sensei-hq/gateway", tag = "v0.16.0", features = ["ort"] }
+local-engine    = { package = "sensei-local-engine", git = "https://github.com/sensei-hq/gateway", tag = "v0.16.0" }
 ```
 
 `Cargo.lock` in the consuming binary pins the exact commit, so there's no silent drift.

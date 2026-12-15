@@ -14,9 +14,9 @@ chains** the engine can use. Config is plain data — `Serialize`/`Deserialize`
 structs — so it can be authored as JSON, built programmatically, or resolved by
 the daemon and handed to the engine.
 
-Sources: `crates/gateway/src/types/config.rs`,
-`crates/gateway/src/adapters/base.rs`, `crates/gateway/src/config.rs`,
-`crates/gateway/src/engine.rs`.
+Sources: `crates/kernel/src/types/config.rs`,
+`crates/cloud-providers/src/base.rs`, `crates/gateway/src/config.rs`,
+`crates/gateway/src/engine/mod.rs`.
 
 ## `GatewayConfig`
 
@@ -55,7 +55,7 @@ A provider endpoint plus how to authenticate and call it.
 
 ### API key resolution (`resolve_api_key`)
 
-From `crates/gateway/src/adapters/base.rs`, the adapter resolves the key for a
+From `crates/cloud-providers/src/base.rs`, the adapter resolves the key for a
 request with this precedence:
 
 1. `config.api_key` — the literal key, if set. Returned directly.
@@ -196,7 +196,7 @@ validates before producing a `GatewayConfig`:
 ## Loading and updating at runtime
 
 The engine holds config behind an `Arc<RwLock<GatewayConfig>>` (see
-`Gateway` in `crates/gateway/src/engine.rs`), so it can be swapped live without
+`Gateway` in `crates/gateway/src/engine/mod.rs`), so it can be swapped live without
 rebuilding the `Gateway`.
 
 ### `Gateway::update_config`

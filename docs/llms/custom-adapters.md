@@ -110,7 +110,7 @@ async fn chat(&self, config: &RouterConfig, req: &ChatRequest) -> Result<ChatRes
 ```
 
 That gives you chat + tools + multimodal + streaming + embeddings for free. Read
-`crates/gateway/src/adapters/huggingface.rs` as a ~100-line template.
+`crates/cloud-providers/src/huggingface.rs` as a ~100-line template.
 
 ## Rules
 
