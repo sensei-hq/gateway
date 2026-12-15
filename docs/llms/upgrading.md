@@ -6,11 +6,23 @@ routing call path (build a request, `gateway.execute(&req).await`, read
 `InferenceResponse`) stays source-compatible across every step below; each section
 lists only what you must touch.
 
-## develop (unreleased) — System One decisions in the executor
+## 0.16.x → 0.17.0 (unreleased)
+
+Not tagged yet. gh#239, gh#240 and gh#241 ship together as one release, so this is the
+only section for all three: each issue lists what you must touch under its own heading.
+
+### gh#239 — structured output
+
+### gh#240 — BYOK caller credentials
+
+### gh#241 — cost attribution and caller caps
+
+## 0.12.x → 0.14.0 (System One decisions in the executor)
 
 The routing call path is unchanged. This is an orchestrator-crate addition plus one
 **breaking** trait method, and one additive routing field that is source-breaking only for
-exhaustive struct literals.
+exhaustive struct literals. Everything here shipped in 0.13.0 except `ChoiceOrder.kind` and
+`ChoiceOrderKind`, which arrived in 0.14.0.
 
 | Area | Change | Action |
 |---|---|---|

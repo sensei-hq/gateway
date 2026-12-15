@@ -28,6 +28,12 @@ carries its own copy, so bump both together.
   signals. Old journals without the field load as `None`; `FORMAT_VERSION`
   stays 1.
 
+### Structured output (#239)
+
+### BYOK caller credentials (#240)
+
+### Cost attribution and caller caps (#241)
+
 ## 0.16.0 (2026-12-14) — AG-8 (#135–#166), #199, #200
 
 ### Breaking for store implementors
