@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::types::config::{
     ConstraintsConfig, FallbackChainConfig, GatewayConfig, ModelConfig, RouterConfig,
+    TierConstraints,
 };
 use crate::types::error::GatewayError;
 
@@ -157,6 +158,40 @@ pub(crate) fn validate_config(config: &GatewayConfig) -> Result<(), GatewayError
     } else {
         Err(GatewayError::InvalidConfig(errors.join("; ")))
     }
+}
+
+/// Does this constraint catalog actually declare any limits? A tier that is
+/// present but empty (no `quota`, no per-capability entries) enforces
+/// nothing, so it must not force a store.
+fn constraints_have_limits(constraints: &ConstraintsConfig) -> bool {
+    fn tier_has_limits(tier: &TierConstraints) -> bool {
+        !tier.quota.is_empty() || tier.per_capability.values().any(|v| !v.is_empty())
+    }
+    constraints.tiers.values().any(tier_has_limits)
+        || constraints.default.as_ref().is_some_and(tier_has_limits)
+}
+
+/// The quota/store tie (gh#198): quota limits WITHOUT a store fail open —
+/// the declared hard cap never engages — so the checked construction paths
+/// refuse the pairing. No limits at all stays legal without a store (the
+/// common store-less configuration). Checked ONLY where the store is known:
+/// [`Gateway::try_new_with_store`](crate::engine::Gateway::try_new_with_store).
+/// `Gateway::new` / `try_new` / `update_config` stay unchecked by documented
+/// design (they never see the store), and there `reserve_quota` fails
+/// closed at request time instead.
+pub(crate) fn validate_quota_store_pair(
+    constraints: &ConstraintsConfig,
+    has_store: bool,
+) -> Result<(), GatewayError> {
+    if !has_store && constraints_have_limits(constraints) {
+        return Err(GatewayError::InvalidConfig(
+            "quota constraints are configured but no GatewayStore will be attached — a hard \
+             limit with nothing to enforce it against fails open silently; attach a store \
+             (with_store / try_new_with_store) or remove the limits"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Fluent builder for constructing and validating a [`GatewayConfig`].

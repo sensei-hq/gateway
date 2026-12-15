@@ -61,7 +61,12 @@ pub(super) fn stream_error_code(err: &GatewayError) -> String {
 
 /// Rolling-window start for a [`Window`]: `now − period`. Week = 7 days,
 /// Month ≈ 30 days (rolling, not calendar-aligned — see the AUTH design D2).
-pub(super) fn window_start(now: DateTime<Utc>, w: Window) -> DateTime<Utc> {
+///
+/// `pub(crate)`, not `pub(super)`: the [`crate::store::GatewayStore`] quota
+/// reservation default (gh#198) computes window starts in `store.rs`. One
+/// derivation of the period table — a second would drift, which is how a
+/// "same" number quietly becomes two.
+pub(crate) fn window_start(now: DateTime<Utc>, w: Window) -> DateTime<Utc> {
     let period = match w {
         Window::Day => chrono::Duration::days(1),
         Window::Week => chrono::Duration::days(7),
@@ -71,7 +76,10 @@ pub(super) fn window_start(now: DateTime<Utc>, w: Window) -> DateTime<Utc> {
 }
 
 /// Read a subject's aggregated usage for a given meter unit.
-pub(super) fn usage_value(u: &UsageTotals, unit: MeterUnit) -> u64 {
+///
+/// `pub(crate)` for the same reason as [`window_start`]: the store's
+/// reservation default reads usage through this one function.
+pub(crate) fn usage_value(u: &UsageTotals, unit: MeterUnit) -> u64 {
     match unit {
         MeterUnit::Requests => u.requests,
         MeterUnit::InputTokens => u.input_tokens,
@@ -85,7 +93,10 @@ pub(super) fn usage_value(u: &UsageTotals, unit: MeterUnit) -> u64 {
 /// input/total tokens use the request estimate; output tokens and dollars are
 /// unknown before the call (0), so those caps are enforced against usage already
 /// on record (a deliberate soft guard — see the AUTH design D3).
-pub(super) fn call_estimate(unit: MeterUnit, input_tokens: u32) -> u64 {
+///
+/// `pub(crate)` for the same reason as [`window_start`]: the engine's quota
+/// reservation (gh#198) builds its deltas from this one function.
+pub(crate) fn call_estimate(unit: MeterUnit, input_tokens: u32) -> u64 {
     match unit {
         MeterUnit::Requests => 1,
         MeterUnit::InputTokens | MeterUnit::TotalTokens => input_tokens as u64,

@@ -114,9 +114,12 @@ impl super::Gateway {
             "selected candidates for request"
         );
 
-        // Quota pre-flight (AUTH): refuse an over-quota subject before any
-        // provider call. No-op without a store / auth / matching constraints.
-        self.check_quota(&config, request, input_tokens).await?;
+        // Quota pre-flight (AUTH): reserve this call's capacity, refusing
+        // an over-quota subject before any provider call. `None` without
+        // auth / matching constraints; the reservation is ended below —
+        // `commit_quota` once a terminal row is recorded, `release_quota`
+        // when none is.
+        let reservation = self.reserve_quota(&config, request, input_tokens).await?;
 
         // 5. Get fallback triggers from chain (or empty)
         let fallback_triggers = result
@@ -209,6 +212,11 @@ impl super::Gateway {
                         request.correlation_id.as_deref(),
                     ))
                     .await;
+                    // The row exists (`attempt_candidate` recorded it before
+                    // returning `Done`), so the hold converts to recorded
+                    // usage — end the reservation AFTER the record, never
+                    // before, or a concurrent reserve between would slip in.
+                    super::commit_quota(&self.store, &reservation, &call).await;
                     return Ok(response);
                 }
                 StepOutcome::FallBack => continue,
@@ -231,6 +239,9 @@ impl super::Gateway {
             for attempt in &attempts {
                 let phase = probe.phase(&attempt.model).await;
                 if phase.is_in_flight() {
+                    // No row is recorded on this path, so the hold rolls
+                    // back rather than converting to usage.
+                    super::release_quota(&self.store, &reservation).await;
                     return Err(GatewayError::ModelNotReady {
                         model: attempt.model.clone(),
                         phase,
@@ -287,32 +298,32 @@ impl super::Gateway {
         // withheld list is the only record of what the gates refused. Both lists
         // are the walk's own outcome, not a response's — an exhausted walk has no
         // response to read them from (see [`TraceOutcome`]).
-        if let Some(last) = attempts.last() {
-            let call = InferenceCall {
-                id: Uuid::new_v4(),
-                session_id: None,
-                project_id: None,
-                capability: request.capability.clone(),
-                chain_id: request.chain.clone(),
-                adapter: last.adapter.clone(),
-                model: last.model.clone(),
-                api_model_id: Some(last.api_model_id.clone()),
-                input_tokens: last.tokens.as_ref().map(|u| u.input_tokens),
-                output_tokens: last.tokens.as_ref().map(|u| u.output_tokens),
-                cost_usd: last.cost.unwrap_or(0.0),
-                cost_estimated: None, // §D LN-4: embedded-plane estimate population deferred
-                duration_ms: last.duration_ms,
-                status: CallStatus::Failed,
-                error_type: last.error.clone(),
-                fallback_sequence: last.sequence.saturating_sub(1),
-                recorded_at: Utc::now(),
-                subject_id: request.auth.as_ref().map(|a| a.subject_id),
-                tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
-                run_id: None,
-            };
-            self.record_call(&call).await;
+        let failed_call = attempts.last().map(|last| InferenceCall {
+            id: Uuid::new_v4(),
+            session_id: None,
+            project_id: None,
+            capability: request.capability.clone(),
+            chain_id: request.chain.clone(),
+            adapter: last.adapter.clone(),
+            model: last.model.clone(),
+            api_model_id: Some(last.api_model_id.clone()),
+            input_tokens: last.tokens.as_ref().map(|u| u.input_tokens),
+            output_tokens: last.tokens.as_ref().map(|u| u.output_tokens),
+            cost_usd: last.cost.unwrap_or(0.0),
+            cost_estimated: None, // §D LN-4: embedded-plane estimate population deferred
+            duration_ms: last.duration_ms,
+            status: CallStatus::Failed,
+            error_type: last.error.clone(),
+            fallback_sequence: last.sequence.saturating_sub(1),
+            recorded_at: Utc::now(),
+            subject_id: request.auth.as_ref().map(|a| a.subject_id),
+            tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
+            run_id: None,
+        });
+        if let Some(call) = &failed_call {
+            self.record_call(call).await;
             self.record_trace(build_trace(
-                &call,
+                call,
                 &result,
                 TraceOutcome {
                     status: TraceStatus::Failed,
@@ -327,6 +338,12 @@ impl super::Gateway {
                 request.correlation_id.as_deref(),
             ))
             .await;
+        }
+        // End the reservation: the failed row was recorded (converts to
+        // usage) or no attempt ever ran (nothing to convert — roll back).
+        match &failed_call {
+            Some(call) => super::commit_quota(&self.store, &reservation, call).await,
+            None => super::release_quota(&self.store, &reservation).await,
         }
 
         // SP-OPS-1.3: carry the retryability the walk already classified, instead of
