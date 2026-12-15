@@ -274,6 +274,16 @@ Notes and caveats:
   is the **gateway-level** event the engine assembles from those chunks;
   `StreamChunk` is the **adapter-level** unit underneath it.
 
+## Observers, spans & metrics
+
+The trace this page describes is also the wire for the other observability
+surfaces: `ExecutionObserver` sinks receive each `ExecutionTrace` from
+`record_trace`, the engine's `tracing` spans (`execute`, `attempt_candidate`)
+carry the caller's `correlation_id` — the same value the trace lands in
+`request_id` — and the `metrics` feature emits labelled series (attempts,
+latency histogram, tokens, cost, fallbacks, gate decisions) from the same
+trace. See [Metrics, spans & correlation](metrics-and-spans.md).
+
 ## Scenarios
 
 ```gherkin

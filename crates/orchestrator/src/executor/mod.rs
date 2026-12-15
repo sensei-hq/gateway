@@ -2082,6 +2082,19 @@ impl Executor {
         prior_outputs: &HashMap<NodeId, serde_json::Value>,
         nested: bool,
     ) -> Result<NodeExec, OrchestratorError> {
+        // The span is created by hand rather than with `#[tracing::instrument]`:
+        // this function sits on the subgraph recursion path (`drive` → `run_node` →
+        // `run_subgraph` → `drive`), and the attribute's `Instrumented` future
+        // wrapper per level overflows the test stack in
+        // `subgraph_nesting_beyond_max_depth_halts_loud`. A span + entered guard
+        // in the future state adds no per-poll frame, so nesting stays cheap.
+        let _span = tracing::span!(
+            tracing::Level::INFO,
+            "run_node",
+            correlation_id = %run.0,
+            node = %node.id.0
+        );
+        let _guard = _span.enter();
         match &node.kind {
             NodeKind::ModelCall { chain, payload } => {
                 let eid = effect_id(&node.id.0, 0, 0);

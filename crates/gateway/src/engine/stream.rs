@@ -39,7 +39,11 @@ impl super::Gateway {
     /// the fallback trail.
     #[tracing::instrument(
         skip(self, request),
-        fields(capability = ?request.capability, chain = ?request.chain)
+        fields(
+            capability = ?request.capability,
+            chain = ?request.chain,
+            correlation_id = request.correlation_id.as_deref().unwrap_or("")
+        )
     )]
     pub async fn execute_stream(
         &self,

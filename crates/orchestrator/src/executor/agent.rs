@@ -94,6 +94,10 @@ impl Executor {
     // each distinct and passed positionally at six call sites; bundling them behind a
     // struct would only relocate the plumbing, so the arity is allowed here.
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(
+        skip(self, node_id, agent_ref, input, context, fold),
+        fields(correlation_id = %run.0, node = %node_id.0)
+    )]
     pub(super) async fn drive_agent(
         &self,
         run: RunId,
