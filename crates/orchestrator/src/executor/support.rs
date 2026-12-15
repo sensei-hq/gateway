@@ -715,6 +715,8 @@ pub(crate) fn build_request(chain: &str, payload: &serde_json::Value) -> Inferen
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     }
 }
 
@@ -777,6 +779,8 @@ pub(crate) fn build_chat_request_with_correlation(
         routing: None,
         correlation_id,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     }
 }
 

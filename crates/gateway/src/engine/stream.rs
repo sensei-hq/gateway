@@ -417,8 +417,8 @@ impl super::Gateway {
                                 // BILLS. This row is accounting.
                                 let failed_call = store.as_ref().map(|_| InferenceCall {
                                     id: Uuid::new_v4(),
-                                    session_id: None,
-                                    project_id: None,
+                                    session_id: request.session_id,
+                                    project_id: request.project_id,
                                     capability: request.capability.clone(),
                                     chain_id: request.chain.clone(),
                                     adapter: candidate.router.clone(),
@@ -448,7 +448,10 @@ impl super::Gateway {
                                             .total_cost
                                         })
                                         .unwrap_or(0.0),
-                                    cost_estimated: None,
+                                    cost_estimated: candidate
+                                        .cost_estimate
+                                        .as_ref()
+                                        .map(|e| e.estimated),
                                     // The TOTAL attempt span, as AC3 requires of
                                     // every persisted row on both paths. (The
                                     // dispatch above uses `stream_start` for a
@@ -547,8 +550,8 @@ impl super::Gateway {
                     // Best-effort: a store error never surfaces.
                     let call = store.as_ref().map(|_| InferenceCall {
                         id: Uuid::new_v4(),
-                        session_id: None,
-                        project_id: None,
+                        session_id: request.session_id,
+                        project_id: request.project_id,
                         capability: request.capability.clone(),
                         chain_id: request.chain.clone(),
                         adapter: candidate.router.clone(),
@@ -557,7 +560,8 @@ impl super::Gateway {
                         input_tokens: Some(tokens.input_tokens),
                         output_tokens: Some(tokens.output_tokens),
                         cost_usd: cost,
-                        cost_estimated: None, // §D LN-4: embedded-plane estimate population deferred
+                        // The selection-time estimate (§D LN-4, gh#208).
+                        cost_estimated: candidate.cost_estimate.as_ref().map(|e| e.estimated),
                         // `attempt_start`, NOT `stream_start` — the same parity
                         // the completion dispatch above already restored, on the
                         // PERSISTED column. `execute` writes this very column
@@ -706,8 +710,8 @@ impl super::Gateway {
                 // the stream could be established.
                 let exhausted_call = store.as_ref().map(|_| InferenceCall {
                     id: Uuid::new_v4(),
-                    session_id: None,
-                    project_id: None,
+                    session_id: request.session_id,
+                    project_id: request.project_id,
                     capability: request.capability.clone(),
                     chain_id: request.chain.clone(),
                     adapter: candidate.router.clone(),
@@ -716,7 +720,7 @@ impl super::Gateway {
                     input_tokens: None,
                     output_tokens: None,
                     cost_usd: 0.0,
-                    cost_estimated: None,
+                    cost_estimated: candidate.cost_estimate.as_ref().map(|e| e.estimated),
                     duration_ms: attempt_start.elapsed().as_millis() as u64,
                     status: CallStatus::Failed,
                     error_type: Some(fail_message.clone()),

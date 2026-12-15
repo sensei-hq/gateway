@@ -2857,6 +2857,8 @@ impl orchestrator_core::ModelDispatch for SelectorDispatch<'_> {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let response = match self
@@ -2983,6 +2985,8 @@ impl orchestrator_core::ModelDispatch for SelectorDispatch<'_> {
             routing: order.map(routing_for),
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let response = match self

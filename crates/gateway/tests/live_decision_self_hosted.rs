@@ -138,6 +138,8 @@ async fn a_decide_chain_routes_to_a_live_llama_cpp_server() {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     };
 
     let resp = gw.execute(&req).await.expect("the decide chain answers");
@@ -251,6 +253,8 @@ async fn a_decide_chain_routes_to_a_live_laya_server() {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     };
     let resp = gw.execute(&req).await.expect("the decide chain answers");
     assert!(resp.success, "{resp:?}");

@@ -761,6 +761,21 @@ pub struct InferenceRequest {
     /// router. Streaming attempts are not bounded by this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Attribution for the recorded inference-call ledger row (gh#208):
+    /// the session this call belongs to, when the caller groups calls into
+    /// one. The engine copies it onto every terminal row it records (success
+    /// or failure) and onto streamed rows, so
+    /// `GatewayStore::get_inference_calls_by_session` can return them. `None`
+    /// ⇒ unattributed; the row is recorded with `session_id: None` and the
+    /// session-keyed read never returns it. Absent on the wire ⇒ `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<Uuid>,
+    /// Attribution for the recorded ledger row (gh#208): the project this
+    /// call belongs to. Copied onto every terminal row like
+    /// [`Self::session_id`]; `None` ⇒ unattributed. Absent on the wire ⇒
+    /// `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<Uuid>,
 }
 
 /// Custom `Debug` that never prints credential secret values — `credentials`
@@ -781,6 +796,8 @@ impl std::fmt::Debug for InferenceRequest {
             .field("routing", &self.routing)
             .field("correlation_id", &self.correlation_id)
             .field("timeout_ms", &self.timeout_ms)
+            .field("session_id", &self.session_id)
+            .field("project_id", &self.project_id)
             .field("allow_fallback", &self.allow_fallback)
             .field(
                 "credentials",
@@ -1008,6 +1025,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
         req.credentials
             .insert("openai".to_string(), "sk-super-secret-value".to_string());
@@ -1059,6 +1078,8 @@ mod tests {
             }),
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
         let dbg = format!("{req:?}");
         for field in [
@@ -1123,6 +1144,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1162,6 +1185,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1623,6 +1648,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1665,6 +1692,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1789,6 +1818,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1919,6 +1950,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -2282,6 +2315,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("\"auth\""));
@@ -2363,6 +2398,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("routing"), "absent ⇒ no key: {json}");

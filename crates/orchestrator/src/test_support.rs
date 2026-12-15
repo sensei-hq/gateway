@@ -2093,6 +2093,8 @@ pub async fn gated_gateway() -> Gateway {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         })
         .await;
     gw
@@ -2151,6 +2153,8 @@ mod tests {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         }
     }
 

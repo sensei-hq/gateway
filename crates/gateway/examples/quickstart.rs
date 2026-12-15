@@ -123,6 +123,8 @@ async fn main() {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     };
 
     let response = gateway.execute(&request).await;

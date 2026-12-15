@@ -107,6 +107,8 @@ fn chat_request() -> InferenceRequest {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     }
 }
 
@@ -191,6 +193,8 @@ fn priced_chat_request() -> InferenceRequest {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     }
 }
 
@@ -358,6 +362,8 @@ async fn chain_selection_injects_resolved_api_model_id() {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     };
     gw.execute(&request).await.unwrap();
 
@@ -488,6 +494,61 @@ async fn execute_without_store_is_unchanged() {
 }
 
 // --- AUTH quota enforcement ---
+
+/// gh#208 — the ledger row carries the request's session/project attribution
+/// and the pre-call estimate, so the session-keyed read returns it.
+/// `RecordingStore` cannot pin this (its `get_inference_calls_by_session` is
+/// deliberately `unimplemented!()`), so the test reads through
+/// `InMemoryStore` — the read that returns whole rows.
+#[tokio::test]
+async fn execute_populates_session_project_and_estimated_cost_on_the_recorded_row() {
+    use crate::store::{GatewayStore, InMemoryStore};
+
+    let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
+    let store = Arc::new(InMemoryStore::default());
+    let gw =
+        Gateway::new(priced_gateway_config(), AdapterRegistry::new(), cb).with_store(store.clone());
+    gw.adapters.register_chat(Arc::new(UsageAdapter)).await;
+
+    let session_id = Uuid::new_v4();
+    let project_id = Uuid::new_v4();
+    let mut request = priced_chat_request();
+    request.session_id = Some(session_id);
+    request.project_id = Some(project_id);
+
+    let response = gw.execute(&request).await.unwrap();
+    let expected_estimate = response
+        .estimated_cost
+        .as_ref()
+        .map(|e| e.estimated)
+        .expect("a priced model carries a pre-call estimate");
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("in-memory store never errors");
+    assert_eq!(
+        rows.len(),
+        1,
+        "a call with a session must be returned by get_inference_calls_by_session"
+    );
+    let row = &rows[0];
+    assert_eq!(row.session_id, Some(session_id));
+    assert_eq!(row.project_id, Some(project_id));
+    assert_eq!(
+        row.cost_estimated,
+        Some(expected_estimate),
+        "the row's estimate is the selection-time estimate the response carried"
+    );
+
+    // An unattributed request records no session and matches no session read.
+    let other = Uuid::new_v4();
+    let rows = store
+        .get_inference_calls_by_session(other)
+        .await
+        .expect("in-memory store never errors");
+    assert!(rows.is_empty(), "an unknown session matches nothing");
+}
 
 /// A noop gateway with a store and the given constraints attached.
 fn constrained_gateway(constraints: ConstraintsConfig, store: Arc<InMemoryStore>) -> Gateway {
@@ -991,6 +1052,8 @@ async fn reserved_capability_returns_unsupported_not_no_adapter() {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     };
     let msg = gw.execute(&request).await.unwrap_err().to_string();
     assert!(
@@ -1066,6 +1129,8 @@ async fn execute_no_candidates_errors() {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     };
 
     let result = gw.execute(&request).await;
@@ -1195,6 +1260,8 @@ async fn execute_with_direct_model() {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     };
 
     let response = gw.execute(&request).await.unwrap();
@@ -3932,6 +3999,8 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     };
 
     let events = collect_stream(&gw, &request).await;
@@ -4126,6 +4195,8 @@ async fn execute_stream_non_chat_capability_errors_up_front() {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     };
 
     match gw.execute_stream(&request).await {
@@ -7271,6 +7342,8 @@ async fn a_mid_stream_failure_is_recorded_as_a_failure() {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     };
 
     let events = collect_stream(&gw, &request).await;
@@ -7383,6 +7456,8 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     };
 
     let events = collect_stream(&gw, &request).await;
@@ -7609,8 +7684,9 @@ async fn the_same_generation_rate_reports_the_same_throughput_streaming_or_not()
 ///
 /// `InMemoryStore` cannot serve this: no `GatewayStore` READ exposes
 /// `duration_ms` at all. `get_inference_calls_by_session` — the only read that
-/// returns whole rows — filters on a `session_id` that neither entry point ever
-/// populates, and every other read is a dollar/token aggregate.
+/// returns whole rows — matches only calls attributed to that session (a
+/// request without one is recorded unattributed and matches nothing), and
+/// every other read is a dollar/token aggregate.
 ///
 /// The reads are `unimplemented!()` rather than empty so a future test that
 /// leans on one fails loudly instead of silently asserting over nothing.
@@ -7868,6 +7944,8 @@ fn mid_chat_request() -> InferenceRequest {
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     }
 }
 
@@ -8209,9 +8287,9 @@ async fn a_consumer_that_stops_at_done_still_sees_its_verdict_recorded() {
 /// passes whether the write is above or below the yield, which is exactly how
 /// this survived the review that caught the sibling dispatch beside it.
 ///
-/// Asserts through `get_usage_since`, not `get_inference_calls_by_session`: the
-/// streaming path writes `session_id: None`, so the session-keyed read can
-/// never return this row. `get_usage_since` is the only `InMemoryStore` read
+/// Asserts through `get_usage_since`, not `get_inference_calls_by_session`: this
+/// request sets no session, so its row is recorded unattributed and the
+/// session-keyed read cannot return it. `get_usage_since` is the only `InMemoryStore` read
 /// that yields an exact ROW COUNT (`requests`) — the two spend reads are dollar
 /// aggregates that read 0.0 on this unpriced config and could not tell one row
 /// from none.
