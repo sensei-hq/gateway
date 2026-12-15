@@ -8551,24 +8551,38 @@ impl crate::store::GatewayStore for RecordingStore {
     async fn reserve(
         &self,
         subject: Uuid,
-        _deltas: &[(MeterUnit, Window, u64)],
-        _limits: &[QuotaLimit],
+        deltas: &[(MeterUnit, Window, u64)],
+        limits: &[QuotaLimit],
     ) -> Result<crate::store::Reservation, GatewayError> {
-        Ok(crate::store::Reservation {
+        let reservation = crate::store::Reservation {
             id: Uuid::new_v4(),
             subject_id: subject,
-        })
+        };
+        self.quota.lock().unwrap().push(QuotaCall::Reserve {
+            subject,
+            deltas: deltas.to_vec(),
+            limits: limits.to_vec(),
+            reservation: reservation.clone(),
+        });
+        Ok(reservation)
     }
 
     async fn commit(
         &self,
-        _reservation: &crate::store::Reservation,
-        _actual: &crate::store::UsageTotals,
+        reservation: &crate::store::Reservation,
+        actual: &crate::store::UsageTotals,
     ) -> Result<(), GatewayError> {
+        self.quota.lock().unwrap().push(QuotaCall::Commit {
+            reservation: reservation.clone(),
+            actual: actual.clone(),
+        });
         Ok(())
     }
 
-    async fn release(&self, _reservation: &crate::store::Reservation) -> Result<(), GatewayError> {
+    async fn release(&self, reservation: &crate::store::Reservation) -> Result<(), GatewayError> {
+        self.quota.lock().unwrap().push(QuotaCall::Release {
+            reservation: reservation.clone(),
+        });
         Ok(())
     }
 
