@@ -6,9 +6,9 @@ use crate::test_support::{
     failing_after_gateway, final_response, metered_embed_gateway, metered_gateway,
     metered_latency_gateway, prompt_recording_gateway, recording_gateway, scripted_gateway,
     scripted_tool_watching_gateway, sub_floor_output_clamp_observing_gateway, tool_call_response,
-    two_window_chain_gateway, two_window_clamp_observing_gateway, two_window_scripted_gateway,
-    two_window_scripted_window_watching_gateway, wide_window_scripted_gateway,
-    window_watching_clamp_gateway,
+    truncated_response, two_window_chain_gateway, two_window_clamp_observing_gateway,
+    two_window_scripted_gateway, two_window_scripted_window_watching_gateway,
+    wide_window_scripted_gateway, window_watching_clamp_gateway,
 };
 use orchestrator_core::{
     Aggregation, ChildStatus, Dep, EdgeKind, GateSpec, Graph, JournalError, LoopBody, LoopGate,
@@ -236,6 +236,31 @@ async fn agent_react_loop_executes_a_pure_tool_and_feeds_the_result_back() {
             "RunCompleted",
         ]
     );
+}
+
+#[tokio::test]
+async fn agent_loop_does_not_finalise_a_length_terminated_turn_as_an_answer() {
+    // A turn cut off at the token cap is truncation, not a final answer:
+    // the node must fail, not complete with the partial text.
+    let (gateway, calls) = scripted_gateway(vec![truncated_response("the answer is 5 and")]).await;
+    let journal = InMemoryJournal::new();
+    let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+        .with_registry(tool_agent_registry())
+        .with_tools(calc_tools());
+
+    let n1 = NodeId("n1".into());
+    let graph = Graph {
+        nodes: vec![agent_node("n1", "a", "add 2 and 3")],
+    };
+    let outcome = exec
+        .run(RunId(uuid::Uuid::new_v4()), &graph)
+        .await
+        .expect("outcome");
+
+    assert!(!outcome.outputs.contains_key(&n1), "no final output");
+    let (_, msg) = outcome.failed.expect("length termination fails the node");
+    assert!(msg.contains("truncated"), "{msg}");
+    assert_eq!(calls.lock().unwrap().len(), 1, "one model turn");
 }
 
 #[tokio::test]

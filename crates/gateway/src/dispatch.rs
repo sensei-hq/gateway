@@ -379,6 +379,19 @@ mod tests {
         assert_eq!(ir.content.as_deref(), Some("hello"));
         assert!(ir.embeddings.is_none());
         assert!(ir.success);
+        assert_eq!(ir.finish_reason, None);
+    }
+
+    #[test]
+    fn from_chat_response_carries_finish_reason() {
+        use crate::types::io::FinishReason;
+        let resp = ChatResponse {
+            content: Some("cut off".into()),
+            finish_reason: Some(FinishReason::Length),
+            ..Default::default()
+        };
+        let ir = from_chat_response(resp);
+        assert_eq!(ir.finish_reason, Some(FinishReason::Length));
     }
 
     #[test]

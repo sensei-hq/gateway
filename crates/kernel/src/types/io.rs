@@ -144,6 +144,99 @@ mod tests {
         let r = ChatResponse::default();
         assert!(r.content.is_none());
         assert!(r.tool_calls.is_empty());
+        assert_eq!(r.finish_reason, None);
+    }
+
+    #[test]
+    fn finish_reason_maps_openai_vocabulary() {
+        use FinishReason::*;
+        assert_eq!(FinishReason::from_provider_token("stop"), Stop);
+        assert_eq!(FinishReason::from_provider_token("length"), Length);
+        assert_eq!(FinishReason::from_provider_token("tool_calls"), ToolCalls);
+        assert_eq!(
+            FinishReason::from_provider_token("content_filter"),
+            ContentFilter
+        );
+    }
+
+    #[test]
+    fn finish_reason_maps_anthropic_vocabulary() {
+        use FinishReason::*;
+        assert_eq!(FinishReason::from_provider_token("end_turn"), Stop);
+        assert_eq!(FinishReason::from_provider_token("stop_sequence"), Stop);
+        assert_eq!(FinishReason::from_provider_token("max_tokens"), Length);
+        assert_eq!(FinishReason::from_provider_token("tool_use"), ToolCalls);
+    }
+
+    #[test]
+    fn finish_reason_maps_gemini_vocabulary() {
+        use FinishReason::*;
+        assert_eq!(FinishReason::from_provider_token("STOP"), Stop);
+        assert_eq!(FinishReason::from_provider_token("MAX_TOKENS"), Length);
+        assert_eq!(FinishReason::from_provider_token("SAFETY"), ContentFilter);
+        assert_eq!(
+            FinishReason::from_provider_token("RECITATION"),
+            ContentFilter
+        );
+        assert_eq!(
+            FinishReason::from_provider_token("BLOCKLIST"),
+            ContentFilter
+        );
+        assert_eq!(
+            FinishReason::from_provider_token("PROHIBITED_CONTENT"),
+            ContentFilter
+        );
+        assert_eq!(FinishReason::from_provider_token("SPII"), ContentFilter);
+        assert_eq!(
+            FinishReason::from_provider_token("IMAGE_SAFETY"),
+            ContentFilter
+        );
+        assert_eq!(FinishReason::from_provider_token("OTHER"), Other);
+    }
+
+    #[test]
+    fn finish_reason_maps_bedrock_vocabulary() {
+        use FinishReason::*;
+        assert_eq!(FinishReason::from_provider_token("end_turn"), Stop);
+        assert_eq!(FinishReason::from_provider_token("stop_sequence"), Stop);
+        assert_eq!(FinishReason::from_provider_token("max_tokens"), Length);
+        assert_eq!(FinishReason::from_provider_token("tool_use"), ToolCalls);
+        assert_eq!(
+            FinishReason::from_provider_token("content_filtered"),
+            ContentFilter
+        );
+    }
+
+    #[test]
+    fn finish_reason_unknown_token_is_other_never_stop() {
+        // An unrecognised stop token must never collapse to `Stop`: that
+        // would present an unknown truncation/filter as a complete answer.
+        for token in [
+            "",
+            "pause_turn",
+            "refusal",
+            "guardrail_intervened",
+            "MALFORMED_FUNCTION_CALL",
+            "image_other",
+        ] {
+            assert_eq!(
+                FinishReason::from_provider_token(token),
+                FinishReason::Other,
+                "token {token:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn finish_reason_is_case_insensitive() {
+        assert_eq!(
+            FinishReason::from_provider_token("Stop"),
+            FinishReason::Stop
+        );
+        assert_eq!(
+            FinishReason::from_provider_token("stop"),
+            FinishReason::Stop
+        );
     }
 
     #[test]

@@ -1500,6 +1500,19 @@ pub fn final_response(text: &str) -> ChatResponse {
         tool_calls: Vec::new(),
         usage: None,
         model: Some("m".into()),
+        finish_reason: Some(kernel::types::io::FinishReason::Stop),
+        degraded: false,
+    }
+}
+
+/// Convenience: a `ChatResponse` truncated at the token cap (`length`).
+pub fn truncated_response(text: &str) -> ChatResponse {
+    ChatResponse {
+        content: Some(text.into()),
+        tool_calls: Vec::new(),
+        usage: None,
+        model: Some("m".into()),
+        finish_reason: Some(kernel::types::io::FinishReason::Length),
         degraded: false,
     }
 }

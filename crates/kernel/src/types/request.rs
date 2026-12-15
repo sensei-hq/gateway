@@ -1123,6 +1123,27 @@ mod tests {
     }
 
     #[test]
+    fn response_deserializes_without_finish_reason() {
+        // Wire JSON written before `finish_reason` existed must still
+        // deserialize, with the new field defaulted to `None`.
+        let json = r#"{"success":true,"content":"hi","attempts":[]}"#;
+        let deserialized: InferenceResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(deserialized.finish_reason, None);
+    }
+
+    #[test]
+    fn response_round_trips_finish_reason() {
+        let json = r#"{"success":true,"content":"hi","attempts":[],"finish_reason":"length"}"#;
+        let deserialized: InferenceResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            deserialized.finish_reason,
+            Some(crate::types::io::FinishReason::Length)
+        );
+        let reserialized = serde_json::to_string(&deserialized).unwrap();
+        assert!(reserialized.contains(r#""finish_reason":"length""#));
+    }
+
+    #[test]
     fn response_with_attempts() {
         let response = InferenceResponse {
             success: true,
