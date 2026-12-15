@@ -55,7 +55,7 @@ use futures::Stream;
 use kernel::registry::{ModelEntry, ModelSource};
 use kernel::types::config::RouterConfig;
 use kernel::types::error::GatewayError;
-use kernel::types::io::{ChatRequest, ChatResponse};
+use kernel::types::io::{ChatRequest, ChatResponse, FinishReason};
 use kernel::types::request::{Message, MessageRole, StreamChunk};
 use llama_cpp_2::{
     context::{
@@ -385,6 +385,20 @@ impl LlamaCppAdapter {
         max_tokens: Option<u32>,
         temperature: Option<f32>,
     ) -> Result<String, GatewayError> {
+        self.generate_with_finish(messages, system, max_tokens, temperature)
+            .map(|(content, _)| content)
+    }
+
+    /// Like [`Self::generate`], plus the normalised finish reason (gh#202):
+    /// [`FinishReason::Stop`] when the decode loop saw an end-of-sequence
+    /// token, [`FinishReason::Length`] when it ran out of `max_tokens`.
+    pub fn generate_with_finish(
+        &self,
+        messages: &[Message],
+        system: Option<&str>,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+    ) -> Result<(String, FinishReason), GatewayError> {
         let (default_max, default_temp, seed) = match self.config.mode {
             LlamaCppMode::Generation {
                 default_max_tokens,
@@ -457,6 +471,9 @@ impl LlamaCppAdapter {
         // codepoints that span two tokens (common in non-Latin scripts and
         // emoji) don't get split into invalid UTF-8 fragments.
         let mut generated_bytes: Vec<u8> = Vec::new();
+        // gh#202: `Length` unless the loop breaks on an end-of-sequence
+        // token, which is the `Stop` ending.
+        let mut finish_reason = FinishReason::Length;
         let start_pos = prompt_tokens.len() as i32;
         for (offset, _) in (0..max_new).enumerate() {
             let next_pos = start_pos + offset as i32;
@@ -465,6 +482,7 @@ impl LlamaCppAdapter {
             sampler.accept(token);
 
             if self.inner.model.vocab().is_eog(token) {
+                finish_reason = FinishReason::Stop;
                 break;
             }
 
@@ -480,7 +498,10 @@ impl LlamaCppAdapter {
                 .map_err(|e| self.err(format!("decode (step): {e}")))?;
         }
 
-        Ok(String::from_utf8_lossy(&generated_bytes).into_owned())
+        Ok((
+            String::from_utf8_lossy(&generated_bytes).into_owned(),
+            finish_reason,
+        ))
     }
 }
 
@@ -561,7 +582,7 @@ impl kernel::adapters::capability::ChatModel for LlamaCppAdapter {
             req.model.as_deref(),
         )?;
 
-        let content = self.generate(
+        let (content, finish_reason) = self.generate_with_finish(
             &req.messages,
             req.system.as_deref(),
             req.max_tokens,
@@ -575,6 +596,7 @@ impl kernel::adapters::capability::ChatModel for LlamaCppAdapter {
             tool_calls: Vec::new(),
             usage: None,
             model: Some(self.config.model_id.clone()),
+            finish_reason: Some(finish_reason),
             degraded: false,
         })
     }

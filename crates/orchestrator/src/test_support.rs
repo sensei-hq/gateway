@@ -82,6 +82,7 @@ impl ChatModel for PromptRecordingAdapter {
             tool_calls: Vec::new(),
             usage: None,
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -153,6 +154,7 @@ impl ChatModel for RecordingAdapter {
             tool_calls: Vec::new(),
             usage: None,
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -824,6 +826,7 @@ impl ChatModel for MeteredAdapter {
             tool_calls: Vec::new(),
             usage: self.usage.clone(),
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -895,6 +898,7 @@ impl ChatModel for LatencyMeteredAdapter {
             tool_calls: Vec::new(),
             usage: self.usage.clone(),
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -1098,6 +1102,7 @@ impl ChatModel for ClampObservingAdapter {
                 total_tokens: self.input_tokens.saturating_add(output_tokens),
             }),
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -1387,6 +1392,7 @@ impl ChatModel for ContentGatedAdapter {
             tool_calls: Vec::new(),
             usage: None,
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -1489,6 +1495,7 @@ pub fn tool_call_response(id: &str, name: &str, arguments: &str) -> ChatResponse
         }],
         usage: None,
         model: Some("m".into()),
+        finish_reason: Some(kernel::types::io::FinishReason::ToolCalls),
         degraded: false,
     }
 }
@@ -1500,6 +1507,19 @@ pub fn final_response(text: &str) -> ChatResponse {
         tool_calls: Vec::new(),
         usage: None,
         model: Some("m".into()),
+        finish_reason: Some(kernel::types::io::FinishReason::Stop),
+        degraded: false,
+    }
+}
+
+/// Convenience: a `ChatResponse` truncated at the token cap (`length`).
+pub fn truncated_response(text: &str) -> ChatResponse {
+    ChatResponse {
+        content: Some(text.into()),
+        tool_calls: Vec::new(),
+        usage: None,
+        model: Some("m".into()),
+        finish_reason: Some(kernel::types::io::FinishReason::Length),
         degraded: false,
     }
 }
@@ -1543,6 +1563,7 @@ impl ChatModel for LocalOllamaAdapter {
             // `None` ⇒ the engine records the selected candidate's id on the
             // response, which is the fallover proof the e2e asserts on.
             model: None,
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -1622,6 +1643,7 @@ impl ChatModel for ToolEmittingOllamaAdapter {
                     }],
                     usage: None,
                     model: None,
+                    finish_reason: Some(kernel::types::io::FinishReason::ToolCalls),
                     degraded: false,
                 })
             }
@@ -1630,6 +1652,7 @@ impl ChatModel for ToolEmittingOllamaAdapter {
                 tool_calls: Vec::new(),
                 usage: None,
                 model: None,
+                finish_reason: None,
                 degraded: false,
             }),
         }
@@ -1685,6 +1708,7 @@ impl ChatModel for EchoSystemAdapter {
             tool_calls: Vec::new(),
             usage: None,
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }

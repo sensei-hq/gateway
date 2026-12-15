@@ -114,6 +114,7 @@ mod tests {
             tool_calls: Vec::new(),
             estimated_cost: None,
             actual_cost: None,
+            finish_reason: None,
             attempts: Vec::new(),
             routing: None,
         }

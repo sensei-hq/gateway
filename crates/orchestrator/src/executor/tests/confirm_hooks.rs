@@ -69,6 +69,7 @@ fn calls_response(calls: &[(&str, &str, &str)]) -> kernel::types::io::ChatRespon
             .collect(),
         usage: None,
         model: Some("m".into()),
+        finish_reason: Some(kernel::types::io::FinishReason::ToolCalls),
         degraded: false,
     }
 }

@@ -679,6 +679,27 @@ impl Executor {
                     .unwrap_or(serde_json::json!([])),
             )?;
             if tool_calls.is_empty() {
+                // gh#202: a `length` turn is a token-cap truncation, not a
+                // final answer — fail the node rather than completing with
+                // the partial text. Reported through the turn output's
+                // `finish_reason` key so a journaled replay decides the same.
+                let truncated =
+                    turn_output.get("finish_reason").and_then(|v| v.as_str()) == Some("length");
+                if truncated {
+                    let message = OrchestratorError::AgentTruncated {
+                        node: node_id.clone(),
+                    }
+                    .to_string();
+                    self.append(
+                        run,
+                        JournalEvent::NodeFailed {
+                            node: node_id.clone(),
+                            error: message.clone(),
+                        },
+                    )
+                    .await?;
+                    return Ok(AgentStep::Failed(message));
+                }
                 return self.finish_agent(&ar, &turn_output).await;
             }
 
@@ -1814,6 +1835,11 @@ impl Executor {
                 // its tools correctly. Same `{model, text, tool_calls}` shape as before.
                 let mut output = self.model_output(&response);
                 output["tool_calls"] = serde_json::json!(response.tool_calls);
+                // gh#202: the turn's normalised finish reason, so the ReAct
+                // loop can tell a `length` truncation from a final answer —
+                // on both the live turn and a journaled replay alike.
+                output["finish_reason"] =
+                    serde_json::json!(response.finish_reason.map(|f| f.as_str()));
                 // AG-3 × AG-12: a failure to journal this PAID turn is
                 // `SpendUnrecorded`, never a retryable journal fault.
                 self.record_paid_effect(run, node_id, &output, |recorded| {

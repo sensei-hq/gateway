@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use super::capability::Capability;
 use super::cost::{Cost, CostEstimate, TokenUsage};
+use super::io::FinishReason;
 use super::trace::{Attempt, RoutingDecision};
 
 // ---------------------------------------------------------------------------
@@ -789,6 +790,13 @@ pub struct InferenceResponse {
     pub estimated_cost: Option<CostEstimate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actual_cost: Option<Cost>,
+    /// Normalised finish reason for chat turns (gh#202): lets a non-streaming
+    /// caller tell a complete answer (`stop`) from a token-cap truncation
+    /// (`length`) or a policy stop (`content_filter`). `None` when the
+    /// provider reported no stop token, and absent from wire JSON written
+    /// before the field existed (deserializes defaulted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<FinishReason>,
     pub attempts: Vec<Attempt>,
     /// Why the candidates were tried in the order they were (SP-ROUTE-1 AC10).
     ///
@@ -1123,6 +1131,27 @@ mod tests {
     }
 
     #[test]
+    fn response_deserializes_without_finish_reason() {
+        // Wire JSON written before `finish_reason` existed must still
+        // deserialize, with the new field defaulted to `None`.
+        let json = r#"{"success":true,"content":"hi","attempts":[]}"#;
+        let deserialized: InferenceResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(deserialized.finish_reason, None);
+    }
+
+    #[test]
+    fn response_round_trips_finish_reason() {
+        let json = r#"{"success":true,"content":"hi","attempts":[],"finish_reason":"length"}"#;
+        let deserialized: InferenceResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            deserialized.finish_reason,
+            Some(crate::types::io::FinishReason::Length)
+        );
+        let reserialized = serde_json::to_string(&deserialized).unwrap();
+        assert!(reserialized.contains(r#""finish_reason":"length""#));
+    }
+
+    #[test]
     fn response_with_attempts() {
         let response = InferenceResponse {
             success: true,
@@ -1142,6 +1171,7 @@ mod tests {
             tool_calls: Vec::new(),
             estimated_cost: None,
             actual_cost: None,
+            finish_reason: None,
             attempts: vec![],
             routing: None,
         };
@@ -1200,6 +1230,7 @@ mod tests {
             tool_calls: Vec::new(),
             estimated_cost: None,
             actual_cost: None,
+            finish_reason: None,
             attempts: vec![],
             routing: Some(decision.clone()),
         };
@@ -1541,6 +1572,7 @@ mod tests {
             tool_calls: Vec::new(),
             estimated_cost: None,
             actual_cost: None,
+            finish_reason: None,
             attempts: vec![],
             routing: None,
         };
@@ -1570,6 +1602,7 @@ mod tests {
             tool_calls: Vec::new(),
             estimated_cost: None,
             actual_cost: None,
+            finish_reason: None,
             attempts: vec![],
             routing: None,
         };
@@ -1673,6 +1706,7 @@ mod tests {
             tool_calls: Vec::new(),
             estimated_cost: None,
             actual_cost: None,
+            finish_reason: None,
             attempts: vec![],
             routing: None,
         };
@@ -1800,6 +1834,7 @@ mod tests {
             tool_calls: Vec::new(),
             estimated_cost: None,
             actual_cost: None,
+            finish_reason: None,
             attempts: vec![],
             routing: None,
         };

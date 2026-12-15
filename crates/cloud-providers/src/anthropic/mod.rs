@@ -12,7 +12,7 @@ use crate::base::{
 };
 use kernel::types::config::RouterConfig;
 use kernel::types::error::GatewayError;
-use kernel::types::io::{ChatRequest, ChatResponse};
+use kernel::types::io::{ChatRequest, ChatResponse, FinishReason};
 use kernel::types::request::{Message, MessageRole, StreamChunk};
 
 mod convert;
@@ -197,6 +197,12 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
         let content = extract_text(&anthropic_resp.content);
         let tool_calls = extract_tool_calls(&anthropic_resp.content);
         let usage = usage_from_anthropic(&anthropic_resp.usage);
+        // gh#202: normalise the wire `stop_reason` (`end_turn`/`max_tokens`/
+        // `tool_use`/…) so a token-cap truncation is visible non-streaming.
+        let finish_reason = FinishReason::classify(
+            anthropic_resp.stop_reason.as_deref(),
+            !tool_calls.is_empty(),
+        );
 
         Ok(ChatResponse {
             content: if content.is_empty() {
@@ -207,6 +213,7 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             tool_calls,
             usage: Some(usage),
             model: Some(model),
+            finish_reason,
             degraded: false,
         })
     }
