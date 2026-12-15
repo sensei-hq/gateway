@@ -385,6 +385,31 @@ mod tests {
     }
 
     #[test]
+    fn apply_request_headers_uses_bearer_for_a_bearer_kind_router() {
+        // A bearer-kind router (bearer_token set — e.g. a subscription
+        // credential the daemon resolved into the bearer slot) sends
+        // Authorization: Bearer + the oauth beta marker even though the
+        // token carries no oauth: marker, and never falls back to x-api-key.
+        let mut config = config_with_headers(std::collections::HashMap::new());
+        config.bearer_token = Some("tok-sub".to_string());
+        let credential = resolve_api_key(&config).expect("bearer resolves");
+        let req = apply_request_headers(
+            Client::new().post("https://api.anthropic.com/v1/messages"),
+            &credential,
+            &config,
+        )
+        .build()
+        .unwrap();
+        let h = req.headers();
+        assert!(
+            h.get("x-api-key").is_none(),
+            "bearer-kind must not send x-api-key"
+        );
+        assert_eq!(h.get("authorization").unwrap(), "Bearer [REDACTED]");
+        assert_eq!(h.get("anthropic-beta").unwrap(), ANTHROPIC_OAUTH_BETA);
+    }
+
+    #[test]
     fn apply_request_headers_lets_config_override_the_anthropic_version() {
         let headers = std::collections::HashMap::from([
             ("anthropic-version".to_string(), "2099-01-01".to_string()),
