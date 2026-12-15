@@ -29,13 +29,25 @@ pub(super) fn instant_to_utc(until: Instant) -> DateTime<Utc> {
     Utc::now() + chrono::Duration::from_std(remaining).unwrap_or_else(|_| chrono::Duration::zero())
 }
 
+/// The human action a terminal lock reason demands. The ONE mapping, shared by
+/// [`contribution_for`] (an attempted candidate's failure) and the walk's
+/// dead-router skip (a same-router candidate skipped after a terminal failure
+/// on its router, gh#196) — the skip must name the same remedy as the failure
+/// that caused it, never a second spelling of the same table.
+pub(super) fn human_action_for_terminal(reason: crate::gates::lockout::LockReason) -> HumanAction {
+    match reason {
+        crate::gates::lockout::LockReason::CreditsExhausted => HumanAction::TopUpCredits,
+        _ => HumanAction::RotateCredential, // Auth
+    }
+}
+
 /// A failed attempt's contribution, from its error + the `Instant` the recorder
 /// pipeline just wrote (for a recoverable limit that locked it).
 pub(super) fn contribution_for(
     err: &GatewayError,
     written_until: Option<Instant>,
 ) -> GateContribution {
-    use crate::gates::lockout::{LockReason, classify};
+    use crate::gates::lockout::classify;
     // SP-DEC-3 D5: decided before `classify`, which returns `None` for it and would
     // otherwise land it on `HardFailure` — a retryable fault it is not.
     if matches!(err, GatewayError::InputRejected { .. }) {
@@ -50,8 +62,7 @@ pub(super) fn contribution_for(
             // failure (the safe default) rather than a timed lock with no deadline.
             None => GateContribution::HardFailure,
         },
-        Some(LockReason::CreditsExhausted) => GateContribution::Terminal(HumanAction::TopUpCredits),
-        Some(_) => GateContribution::Terminal(HumanAction::RotateCredential), // Auth
+        Some(r) => GateContribution::Terminal(human_action_for_terminal(r)),
         None => GateContribution::HardFailure,
     }
 }
