@@ -1218,4 +1218,403 @@ mod tests {
             "unopenable workspace must refuse loud: {r:?}"
         );
     }
+
+    // ── AG-8 egress proxy (#156): precise Hosts allowlists ──
+    //
+    // `host_allowed` mirrors the `host_covers` grant semantics in orchestrator-core (private
+    // there, so duplicated here): exact match, `*.suffix` wildcard with a dot boundary, so a
+    // grant does not silently cover the bare domain, a suffix-attack sibling, or an attacker
+    // suffix. These cases keep the two in sync.
+
+    /// `host_allowed` matches the `host_covers` grant semantics (exact + wildcard, case-insensitive).
+    #[test]
+    fn host_allowed_matches_exact_and_wildcard_grants() {
+        let exact = vec!["api.example.com".to_string()];
+        assert!(host_allowed("api.example.com", &exact));
+        assert!(!host_allowed("sub.api.example.com", &exact)); // exact does not cover subdomains
+        assert!(host_allowed("API.EXAMPLE.COM", &exact)); // case-insensitive
+        let wild = vec!["*.example.com".to_string()];
+        assert!(host_allowed("sub.example.com", &wild));
+        assert!(host_allowed("deep.sub.example.com", &wild));
+        assert!(!host_allowed("example.com", &wild)); // wildcard does not cover the bare domain
+        assert!(!host_allowed("notexample.com", &wild)); // no dot boundary
+        assert!(!host_allowed("example.com.attacker.com", &wild));
+        assert!(!host_allowed("other.com", &wild));
+        assert!(!host_allowed("anything.example.com", &[])); // empty allowlist allows nothing
+        assert!(!host_allowed("", &wild));
+    }
+
+    /// Bind a local origin that answers any GET with a canned body, on a thread.
+    fn start_test_origin() -> std::net::TcpListener {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _ = std::thread::spawn({
+            let l = listener.try_clone().unwrap();
+            move || {
+                for stream in l.incoming() {
+                    let Ok(mut s) = stream else { break };
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf); // consume the request
+                    let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 8\r\n\r\nPROBE-OK");
+                }
+            }
+        });
+        listener
+    }
+
+    /// Read until the HTTP head terminator (`\r\n\r\n`) or EOF — a single `read` may return a
+    /// partial head, so never parse one read as the whole reply.
+    fn read_head(s: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut window = [0u8; 1024];
+        loop {
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            match s.read(&mut window) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&window[..n]),
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Speak one CONNECT through a live proxy and return the proxy's status code.
+    fn connect_via(proxy_port: u16, target: &str) -> u16 {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(s, "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").unwrap();
+        s.flush().unwrap();
+        let head = read_head(&mut s);
+        head.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    /// THE proxy proof: a CONNECT to an allowlisted host is tunneled (a plaintext GET inside the
+    /// tunnel reaches the origin and back), and a CONNECT to a host outside the allowlist is
+    /// refused (403) BEFORE any upstream connection is made.
+    #[test]
+    fn proxy_tunnels_allowlisted_hosts_and_refuses_others() {
+        use std::io::{Read, Write};
+        let origin = start_test_origin();
+        let origin_port = origin.local_addr().unwrap().port();
+        let proxy = EgressProxy::start(vec!["127.0.0.1".to_string()]).unwrap();
+        let status = connect_via(proxy.port(), &format!("127.0.0.1:{origin_port}"));
+        assert_eq!(status, 200, "allowlisted CONNECT must tunnel");
+        // Full tunnel: a GET inside the CONNECT stream reaches the origin and back.
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+        )
+        .unwrap();
+        s.flush().unwrap();
+        let head = read_head(&mut s);
+        assert!(
+            head.contains(" 200 "),
+            "CONNECT must be established: {head}"
+        );
+        write!(s, "GET / HTTP/1.0\r\n\r\n").unwrap();
+        s.flush().unwrap();
+        let mut body = String::new();
+        s.read_to_string(&mut body).unwrap();
+        assert!(
+            body.contains("PROBE-OK"),
+            "tunnel must reach the origin: {body}"
+        );
+        // A host outside the allowlist is refused.
+        let status = connect_via(proxy.port(), "example.com:443");
+        assert_eq!(status, 403, "non-allowlisted CONNECT must be refused");
+    }
+
+    /// The proxy's surface is CONNECT only: a plain-HTTP (absolute-URI) request is refused (405),
+    /// and an empty allowlist refuses every CONNECT (403) — no egress by default.
+    #[test]
+    fn proxy_refuses_plain_http_and_empty_allowlist_allows_nothing() {
+        use std::io::Write;
+        let origin = start_test_origin();
+        let origin_port = origin.local_addr().unwrap().port();
+        let proxy = EgressProxy::start(vec!["127.0.0.1".to_string()]).unwrap();
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "GET http://127.0.0.1:{origin_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+        )
+        .unwrap();
+        s.flush().unwrap();
+        let head = read_head(&mut s);
+        assert!(
+            head.contains(" 405 "),
+            "non-CONNECT must be refused: {head}"
+        );
+        let proxy = EgressProxy::start(vec![]).unwrap();
+        let status = connect_via(proxy.port(), &format!("127.0.0.1:{origin_port}"));
+        assert_eq!(status, 403, "empty allowlist must refuse every CONNECT");
+    }
+
+    /// The child is steered at the proxy via the standard proxy env vars, and any inherited bypass
+    /// list is cleared so nothing bypasses the proxy.
+    #[test]
+    fn proxy_env_steers_standard_vars_and_clears_bypass() {
+        let env = proxy_env(8080);
+        let get = |k: &str| env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("HTTP_PROXY"), Some("http://127.0.0.1:8080"));
+        assert_eq!(get("HTTPS_PROXY"), Some("http://127.0.0.1:8080"));
+        assert_eq!(get("http_proxy"), Some("http://127.0.0.1:8080"));
+        assert_eq!(get("https_proxy"), Some("http://127.0.0.1:8080"));
+        assert_eq!(get("NO_PROXY"), Some(""));
+        assert_eq!(get("no_proxy"), Some(""));
+    }
+
+    /// The child probe for the sandbox e2e tests: CONNECT through `$HTTPS_PROXY` to the target in
+    /// argv[1] (`host:port`), then a plaintext GET inside the tunnel. Exit 0 + "tunneled" on
+    /// success, 3 + "proxy-refused" when the proxy refuses, 4 otherwise. Single-quoted Python so
+    /// it can live in a Rust raw string.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const PROBE_CONNECT: &str = r#"import os, socket, sys
+target = sys.argv[1]
+proxy = os.environ['HTTPS_PROXY']
+port = int(proxy.rsplit(':', 1)[1])
+s = socket.create_connection(('127.0.0.1', port), timeout=5)
+s.sendall(('CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n' % (target, target)).encode())
+resp = b''
+while b'\r\n\r\n' not in resp:
+    resp += s.recv(4096)
+if b' 200 ' not in resp.split(b'\r\n')[0]:
+    print('proxy-refused')
+    sys.exit(3)
+s.sendall(b'GET / HTTP/1.0\r\n\r\n')
+data = b''
+while True:
+    c = s.recv(4096)
+    if not c:
+        break
+    data += c
+if b'PROBE-OK' in data:
+    print('tunneled')
+    sys.exit(0)
+sys.exit(4)
+"#;
+
+    /// macOS: a `Hosts` policy reaches an allowlisted host THROUGH the proxy (env-steered, the
+    /// child speaks CONNECT and gets a live tunnel), and the proxy refuses a non-allowlisted host.
+    /// HONEST GAP (named, not hidden): Seatbelt cannot restrict the child to the proxy — a child
+    /// that ignores the proxy env and dials direct is NOT blocked on macOS. Enforcement here is
+    /// the proxy allowlist for proxy users; the enforced deny-rest leg is Linux-only.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_hosts_policy_enforces_allowlist_through_proxy() {
+        let origin = start_test_origin();
+        let origin_port = origin.local_addr().unwrap().port();
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let hosts = orchestrator_core::NetworkPolicy::Hosts(vec!["127.0.0.1".to_string()]);
+        let a = argv(&[
+            "python3",
+            "-c",
+            PROBE_CONNECT,
+            &format!("127.0.0.1:{origin_port}"),
+        ]);
+        let out = MacosSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(15000), None),
+                network: &hosts,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            Some(0),
+            "allowlisted CONNECT through the proxy must succeed: {out:?}"
+        );
+        assert!(
+            out.stdout.contains("tunneled"),
+            "tunnel must reach the origin: {out:?}"
+        );
+        let a = argv(&["python3", "-c", PROBE_CONNECT, "example.com:443"]);
+        let out = MacosSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(15000), None),
+                network: &hosts,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            Some(3),
+            "non-allowlisted CONNECT must be refused by the proxy: {out:?}"
+        );
+        assert!(
+            out.stdout.contains("proxy-refused"),
+            "refusal must surface: {out:?}"
+        );
+    }
+
+    /// Linux: under `Hosts`, an allowlisted host is reachable THROUGH the proxy, and DIRECT egress
+    /// (raw socket to the origin, no proxy) is blocked — the deny-rest leg. The origin is live, so
+    /// a failure to connect can only be the enforcement (landlock `ConnectTcp` restricted to the
+    /// proxy port), never connection-refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hosts_policy_allows_proxy_and_blocks_direct_egress() {
+        let origin = start_test_origin();
+        let origin_port = origin.local_addr().unwrap().port();
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let hosts = orchestrator_core::NetworkPolicy::Hosts(vec!["127.0.0.1".to_string()]);
+        // Leg 1: allowlisted, through the proxy.
+        let a = argv(&[
+            "python3",
+            "-c",
+            PROBE_CONNECT,
+            &format!("127.0.0.1:{origin_port}"),
+        ]);
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(15000), None),
+                network: &hosts,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            Some(0),
+            "allowlisted CONNECT through the proxy must succeed: {out:?}"
+        );
+        assert!(
+            out.stdout.contains("tunneled"),
+            "tunnel must reach the origin: {out:?}"
+        );
+        // Leg 2: the SAME destination, dialed directly (no proxy) — must be blocked.
+        const DIRECT: &str = r#"import socket, sys
+try:
+    socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=5)
+    print('direct-ok')
+    sys.exit(0)
+except OSError:
+    print('direct-blocked')
+    sys.exit(2)
+"#;
+        let a = argv(&["python3", "-c", DIRECT, &origin_port.to_string()]);
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(15000), None),
+                network: &hosts,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            Some(2),
+            "direct egress must be blocked under Hosts: {out:?}"
+        );
+        assert!(
+            out.stdout.contains("direct-blocked") && !out.stdout.contains("direct-ok"),
+            "direct connect must fail: {out:?}"
+        );
+        // Leg 3: a non-allowlisted host through the proxy is refused.
+        let a = argv(&["python3", "-c", PROBE_CONNECT, "example.com:443"]);
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(15000), None),
+                network: &hosts,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            Some(3),
+            "non-allowlisted CONNECT must be refused by the proxy: {out:?}"
+        );
+        assert!(
+            out.stdout.contains("proxy-refused"),
+            "refusal must surface: {out:?}"
+        );
+    }
+
+    /// Linux: under `Hosts`, IP sockets are TCP-only — UDP socket creation is denied (seccomp), so
+    /// no UDP exfil/DNS bypass. Contrast against `Any` (positive control).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hosts_policy_blocks_udp_socket_creation() {
+        const UDP: &str = r#"import socket, sys
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.close()
+    print('udp-ok')
+    sys.exit(0)
+except OSError:
+    print('udp-blocked')
+    sys.exit(2)
+"#;
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let a = argv(&["python3", "-c", UDP]);
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(15000), None),
+                network: &orchestrator_core::NetworkPolicy::Hosts(vec!["127.0.0.1".to_string()]),
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            Some(2),
+            "UDP sockets must be denied under Hosts: {out:?}"
+        );
+        assert!(out.stdout.contains("udp-blocked"), "UDP must fail: {out:?}");
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(15000), None),
+                network: &orchestrator_core::NetworkPolicy::Any,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            Some(0),
+            "positive control: Any allows UDP: {out:?}"
+        );
+        assert!(out.stdout.contains("udp-ok"));
+    }
+
+    /// Linux AC3 fail-closed with a live egress policy: under `Hosts`, a confinement setup failure
+    /// (unopenable workspace ⇒ landlock build fails) refuses loud — never an unconfined run, and
+    /// never a proxy-less run that would bypass the allowlist.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hosts_policy_refuses_when_setup_fails() {
+        let a = argv(&["sh", "-c", "echo x"]);
+        let bogus = std::path::PathBuf::from("/nonexistent-workspace-xyz"); // unopenable
+        let r = LinuxSandbox.run(&SandboxSpec {
+            argv: &a,
+            workspace: &bogus,
+            caps: &caps(Some(5000), None),
+            network: &orchestrator_core::NetworkPolicy::Hosts(vec!["127.0.0.1".to_string()]),
+            stdin: None,
+        });
+        assert!(
+            matches!(r, Err(OrchestratorError::Tool { .. })),
+            "setup failure under Hosts must refuse loud: {r:?}"
+        );
+    }
 }
