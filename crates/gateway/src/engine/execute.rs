@@ -194,7 +194,7 @@ impl super::Gateway {
                     // whole of Task 11 is a field populated in `SelectionResult`
                     // and read by nobody. Pinned by
                     // `tests::the_routing_decision_reaches_the_inference_response`.
-                    response.routing = result.decision.clone();
+                    response.routing = result.decision.clone().map(Box::new);
                     // The trace, written here for the same reason the decision is
                     // attached here: it needs that decision AND the row the walk just
                     // recorded, and this is the only place both exist. Pinned by
@@ -211,7 +211,7 @@ impl super::Gateway {
                             attempts: &response.attempts,
                             estimated_cost: response.estimated_cost.clone(),
                             actual_cost: response.actual_cost.clone(),
-                            routing: response.routing.clone(),
+                            routing: response.routing.as_deref().cloned(),
                         },
                         request.correlation_id.as_deref(),
                     ))

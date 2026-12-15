@@ -9256,7 +9256,8 @@ async fn the_streamed_decision_matches_what_execute_reports() {
         .expect("execute_stream must carry the selection's routing decision on `Done`");
 
     assert_eq!(
-        streamed, unary,
+        &streamed,
+        unary.as_ref(),
         "the streamed decision must equal the one `execute` reports for the \
          same request and chain — strategy, degradation, and every candidate's \
          cost, reliability and weight"

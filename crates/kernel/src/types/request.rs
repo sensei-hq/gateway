@@ -894,9 +894,16 @@ pub struct InferenceResponse {
     /// `default` is belt-and-braces — serde already resolves a missing
     /// `Option<T>` field to `None`.
     ///
+    /// Boxed on purpose (gh#208): `RoutingDecision` is 168 B, and an
+    /// `InferenceResponse` rides nested futures (executor drive → loop →
+    /// node → dispatch → gateway) on the current-thread runtime, where every
+    /// byte per response lands on the 2-MiB test-thread stack at thousands
+    /// of nested frames. `Box` keeps the decision off the stack; wire JSON
+    /// is identical.
+    ///
     /// [`ExecutionTrace`]: super::trace::ExecutionTrace
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routing: Option<RoutingDecision>,
+    pub routing: Option<Box<RoutingDecision>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1368,14 +1375,14 @@ mod tests {
             actual_cost: None,
             finish_reason: None,
             attempts: vec![],
-            routing: Some(decision.clone()),
+            routing: Some(Box::new(decision.clone())),
         };
 
         let json = serde_json::to_string(&response).unwrap();
         let deserialized: InferenceResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(
-            deserialized.routing,
-            Some(decision),
+            deserialized.routing.as_deref(),
+            Some(&decision),
             "a whole-value comparison: a per-field check would let the two \
              `Option<f64>`s collapse into each other unnoticed"
         );

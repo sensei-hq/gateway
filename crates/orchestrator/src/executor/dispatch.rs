@@ -1619,7 +1619,7 @@ impl Executor {
             actual_cost,
             finish_reason,
             attempts: Vec::new(),
-            routing: done_routing,
+            routing: done_routing.map(Box::new),
         })
     }
 
