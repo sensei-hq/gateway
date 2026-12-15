@@ -35,7 +35,7 @@ pub use graph::{
     Aggregation, BranchCond, Dep, EdgeKind, GateOption, GateOutcome, GateSpec, Graph, LoopBody,
     LoopGate, LoopGateOption, MapBody, Node, NodeKind, PlannerRef,
 };
-pub use hooks::OrchestratorHooks;
+pub use hooks::{ModelAttempt, OrchestratorHooks};
 pub use ids::{NodeId, RunId, Seq};
 pub use journal::{
     ChildStatus, CompactChild, ExecutionJournal, FORMAT_VERSION, JournalEvent,

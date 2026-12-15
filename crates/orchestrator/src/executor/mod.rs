@@ -102,6 +102,16 @@ pub struct Executor {
     context: Option<Arc<dyn ContextStore>>,
     /// Best-effort observability hooks (§15). `None` ⇒ no firing (byte-identical).
     hooks: Option<Arc<dyn OrchestratorHooks>>,
+    /// #205: dispatch AGENT ReAct turns over `Gateway::execute_stream` instead
+    /// of `Gateway::execute`, forwarding each content chunk to
+    /// `on_agent_stream_chunk` and each fallover step to
+    /// `on_agent_model_attempt`. **Default false — behavior byte-identical:
+    /// every turn dispatches unary exactly as before.** Streaming is
+    /// OBSERVABLE ONLY: the completed turn is assembled from the stream and
+    /// journaled in the same shape a unary turn journals, so replay/resume
+    /// never reads chunks. Only the agent turn path is affected — no other
+    /// producer streams. Set via [`with_agent_streaming`](Self::with_agent_streaming).
+    streaming: bool,
     /// A hot-reload handle (SP-2 slice 5). When wired, each run pins the handle's
     /// current registry + config generation at entry. `None` ⇒ the fixed `registry`.
     handle: Option<RegistryHandle>,
@@ -1105,6 +1115,7 @@ impl Executor {
             reconcilers: Arc::new(ReconcileRegistry::default()),
             context: None,
             hooks: None,
+            streaming: false,
             handle: None,
             planner: None,
             selector: None,
@@ -1304,6 +1315,22 @@ impl Executor {
     /// do not double-count on resume. No hooks wired ⇒ zero firing (byte-identical).
     pub fn with_hooks(mut self, hooks: Arc<dyn OrchestratorHooks>) -> Self {
         self.hooks = Some(hooks);
+        self
+    }
+
+    /// Opt the AGENT ReAct turns into streaming mode (#205): each live turn
+    /// dispatches over `Gateway::execute_stream` and reports token deltas via
+    /// `on_agent_stream_chunk` and the fallover trail via
+    /// `on_agent_model_attempt`. Default `false` ⇒ every turn dispatches
+    /// unary (`Gateway::execute`) exactly as before; `true` changes only HOW
+    /// the turn's content reaches the journal — the journaled turn shape is
+    /// identical either way (streaming is observable only). Non-agent
+    /// producers (`ModelCall`, `Map`, `Consolidate`, planner selector) never
+    /// stream regardless. A chain whose adapters cannot stream surfaces as a
+    /// turn failure through the same gateway-error classification as a unary
+    /// failure — there is no silent downgrade to unary.
+    pub fn with_agent_streaming(mut self, streaming: bool) -> Self {
+        self.streaming = streaming;
         self
     }
 

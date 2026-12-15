@@ -19,21 +19,25 @@ struct StreamSpy {
 }
 
 impl StreamSpy {
-    fn new() -> (
-        Self,
-        Arc<std::sync::Mutex<Vec<(usize, String)>>>,
-        Arc<std::sync::Mutex<Vec<AttemptLog>>>,
-    ) {
-        let chunks = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
-        (
-            Self {
-                chunks: chunks.clone(),
-                attempts: attempts.clone(),
-            },
-            chunks,
-            attempts,
-        )
+    fn new() -> Self {
+        Self {
+            chunks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            attempts: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    fn chunks(&self) -> Vec<(usize, String)> {
+        self.chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn attempts(&self) -> Vec<AttemptLog> {
+        self.attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -78,11 +82,11 @@ async fn run_scripted_turn(streaming: bool) -> AgentTurnRun {
     ])
     .await;
     let journal = InMemoryJournal::new();
-    let (spy, chunks, attempts) = StreamSpy::new();
+    let spy = Arc::new(StreamSpy::new());
     let mut exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
         .with_registry(tool_agent_registry())
         .with_tools(calc_tools())
-        .with_hooks(Arc::new(spy));
+        .with_hooks(spy.clone());
     if streaming {
         exec = exec.with_agent_streaming(true);
     }
@@ -97,8 +101,8 @@ async fn run_scripted_turn(streaming: bool) -> AgentTurnRun {
     AgentTurnRun {
         journal: format!("{events:?}"),
         text: outcome.outputs[&n1]["text"].as_str().unwrap().to_string(),
-        chunks: chunks.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-        attempts: attempts.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        chunks: spy.chunks(),
+        attempts: spy.attempts(),
     }
 }
 
@@ -171,11 +175,11 @@ struct FalloverRun {
 async fn run_fallover_turn(streaming: bool) -> FalloverRun {
     let (gateway, calls) = fallover_gateway().await;
     let journal = InMemoryJournal::new();
-    let (spy, chunks, attempts) = StreamSpy::new();
+    let spy = Arc::new(StreamSpy::new());
     let registry = Arc::new(Registry::default().with_agent(agent_def("c")));
     let mut exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
         .with_registry(registry)
-        .with_hooks(Arc::new(spy));
+        .with_hooks(spy.clone());
     if streaming {
         exec = exec.with_agent_streaming(true);
     }
@@ -195,8 +199,8 @@ async fn run_fallover_turn(streaming: bool) -> FalloverRun {
     FalloverRun {
         journal: format!("{events:?}"),
         text: outcome.outputs[&n1]["text"].as_str().unwrap().to_string(),
-        chunks: chunks.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-        attempts: attempts.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        chunks: spy.chunks(),
+        attempts: spy.attempts(),
     }
 }
 
@@ -253,34 +257,31 @@ async fn streamed_turn_does_not_refire_chunk_or_attempt_hooks_on_replay() {
         nodes: vec![agent_node("n1", "a", "add 2 and 3")],
     };
     let gw = Arc::new(gateway);
-    let (spy, chunks, _attempts) = StreamSpy::new();
+    let spy = Arc::new(StreamSpy::new());
     let exec = Executor::new(gw.clone(), Arc::new(journal.clone()), "v1")
         .with_registry(tool_agent_registry())
         .with_tools(calc_tools())
-        .with_hooks(Arc::new(spy))
+        .with_hooks(spy.clone())
         .with_agent_streaming(true);
     let outcome = exec.run(run, &graph).await.expect("run");
     assert_eq!(outcome.outputs[&n1]["text"], "the answer is 5");
-    assert!(!chunks.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    assert!(!spy.chunks().is_empty());
     assert_eq!(calls.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
 
-    let (spy2, chunks2, attempts2) = StreamSpy::new();
+    let spy2 = Arc::new(StreamSpy::new());
     let exec2 = Executor::new(gw.clone(), Arc::new(journal.clone()), "v1")
         .with_registry(tool_agent_registry())
         .with_tools(calc_tools())
-        .with_hooks(Arc::new(spy2))
+        .with_hooks(spy2.clone())
         .with_agent_streaming(true);
     let outcome2 = exec2.start(run, &graph).await.expect("resume");
     assert_eq!(outcome2.outputs[&n1]["text"], "the answer is 5");
     assert!(
-        chunks2.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+        spy2.chunks().is_empty(),
         "a memoized replay streams nothing"
     );
     assert!(
-        attempts2
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty(),
+        spy2.attempts().is_empty(),
         "a memoized replay attempts nothing"
     );
     assert_eq!(

@@ -12,6 +12,24 @@ use crate::ids::{NodeId, RunId};
 use crate::plan::NodePlan;
 use crate::registry::AgentRef;
 
+/// One gateway attempt behind a model turn — the fallover trail, mirrored from
+/// the gateway's `InferenceResponse.attempts` (unary) or its `ProviderSwitch`
+/// stream events (streamed) so a hook sees "tried fable → rate_limit → opus
+/// succeeded" without depending on the kernel types.
+///
+/// `sequence` starts at 1. `fallback_triggered` is true when the walk fell
+/// over past this attempt (a failed attempt with a next candidate to try).
+/// `error` carries the failure's message for a failed attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelAttempt {
+    pub sequence: u8,
+    pub adapter: String,
+    pub model: String,
+    pub succeeded: bool,
+    pub error: Option<String>,
+    pub fallback_triggered: bool,
+}
+
 /// Observation callbacks fired by the executor at lifecycle points. Every method
 /// defaults to a no-op, so an impl overrides only what it cares about. Best-effort
 /// (§11.1.3): a hook must not depend on execution and should be fast (it is awaited
@@ -27,6 +45,29 @@ pub trait OrchestratorHooks: Send + Sync {
     async fn on_node_skipped(&self, _run: RunId, _node: &NodeId) {}
     async fn on_agent_started(&self, _run: RunId, _node: &NodeId, _agent: &str, _chain: &str) {}
     async fn on_agent_turn(&self, _run: RunId, _node: &NodeId, _turn: usize) {}
+    /// A live token delta of a STREAMED agent turn (#205): one firing per
+    /// non-empty content chunk, with the chunk's text (redacted at dispatch,
+    /// like every other string a hook receives). Fires only while the turn
+    /// streams — never on a unary turn, never on a memoized replay. The
+    /// chunks are observation only: the journal records the completed turn
+    /// exactly as a unary turn records it.
+    async fn on_agent_stream_chunk(&self, _run: RunId, _node: &NodeId, _turn: usize, _delta: &str) {
+    }
+    /// One candidate the gateway attempted behind this turn (#205): the
+    /// fallover trail. Fires once per attempt — after the call on the unary
+    /// path (from `InferenceResponse.attempts`), LIVE on the streamed path
+    /// (a failed attempt per `ProviderSwitch`, the success on `Done`). A
+    /// memoized replay attempts nothing and fires nothing, like
+    /// [`on_agent_turn`](Self::on_agent_turn). A turn that exhausts the chain
+    /// bubbles no attempts: the gateway error carries no per-attempt detail.
+    async fn on_agent_model_attempt(
+        &self,
+        _run: RunId,
+        _node: &NodeId,
+        _turn: usize,
+        _attempt: &ModelAttempt,
+    ) {
+    }
     async fn on_agent_tool_call(&self, _run: RunId, _node: &NodeId, _tool: &str) {}
     async fn on_context_write(&self, _run: RunId, _scope: &Scope, _key: &ContextKey) {}
     async fn on_plan_expanded(

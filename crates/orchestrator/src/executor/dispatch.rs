@@ -601,6 +601,56 @@ pub(super) fn most_severe_fatal(
     first
 }
 
+/// A metered call past its gate and clamp, ready to dispatch: the
+/// dispatch-ready request (owned — the caller's is never mutated), the clamp
+/// record the charge half reports against, and the budget run's serialisation
+/// guard held across dispatch + charge.
+struct Prepared<'a> {
+    request: InferenceRequest,
+    clamp: Option<ClampRecord>,
+    _serialised: Option<tokio::sync::MutexGuard<'a, ()>>,
+}
+
+/// Whether a usage is the gateway's "never reported" default (all-zero) rather
+/// than a reported figure. A streamed `Done` from chunks that carried no usage
+/// holds the default; treating it as unreported keeps the charge rules
+/// identical to the unary path, where `usage: None` marks the same thing.
+fn usage_is_default(u: &kernel::types::cost::TokenUsage) -> bool {
+    u.input_tokens == 0
+        && u.output_tokens == 0
+        && u.total_tokens == 0
+        && u.cached_read_tokens == 0
+        && u.cache_write_tokens == 0
+        && u.reasoning_tokens == 0
+}
+
+/// A streamed turn's terminal `Error` event back to a [`GatewayError`] for
+/// the caller's gateway-error classification. A timed all-gated exhaustion
+/// (`resume_after: Some`) still pauses with its deadline; anything else
+/// arrives as a provider error carrying the gateway's message, so it fails
+/// with the shipped diagnosis rather than a fabricated one. The untimed
+/// (human-action) all-gated exhaustion therefore fails where the unary path
+/// pauses — the stream event carries no action to rebuild, and the message
+/// is preserved for the operator. Known limitation (#205).
+fn stream_error_to_gateway(
+    code: String,
+    message: String,
+    resume_after: Option<chrono::DateTime<chrono::Utc>>,
+) -> GatewayError {
+    if code == "all_gated" {
+        return GatewayError::AllGated {
+            resume_after,
+            skipped: Vec::new(),
+            human_action: None,
+        };
+    }
+    GatewayError::ProviderError {
+        adapter: "stream".into(),
+        message,
+        status: None,
+    }
+}
+
 impl Executor {
     /// AG-3 × AG-12: make a PAID call's effect record durable — the CAS split of its
     /// output, then the `EffectRecorded` (built by `event` around the split output)
@@ -685,6 +735,250 @@ impl Executor {
         request: &InferenceRequest,
         meter: &Meter<'_>,
     ) -> Result<Result<InferenceResponse, Refusal>, GatewayError> {
+        let prepared = match self.prepare_metered(request, meter).await {
+            Ok(prepared) => prepared,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let Prepared {
+            request,
+            clamp,
+            _serialised,
+        } = prepared;
+        let response = self.gateway.execute(&request).await?;
+        match Self::charge_response(response, meter, clamp) {
+            Ok(response) => Ok(Ok(response)),
+            Err(refusal) => Ok(Err(refusal)),
+        }
+    }
+
+    /// #205: the streaming sibling of [`dispatch_metered`](Self::dispatch_metered).
+    /// Same gate, same clamp, same charge — the call goes over
+    /// `Gateway::execute_stream` and drains it, firing `on_agent_stream_chunk`
+    /// per content chunk and `on_agent_model_attempt` per fallover step LIVE
+    /// while the stream runs. Assembles an [`InferenceResponse`] from the
+    /// stream, so callers journal a streamed turn exactly like a unary one
+    /// (chunks are never journaled). Only the agent ReAct turn dispatches
+    /// here; no other producer streams.
+    pub(super) async fn dispatch_metered_stream(
+        &self,
+        run: RunId,
+        node: &NodeId,
+        turn: usize,
+        request: &InferenceRequest,
+        meter: &Meter<'_>,
+    ) -> Result<Result<InferenceResponse, Refusal>, GatewayError> {
+        let prepared = match self.prepare_metered(request, meter).await {
+            Ok(prepared) => prepared,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let Prepared {
+            request,
+            clamp,
+            _serialised,
+        } = prepared;
+        let response = self.drain_stream(run, node, turn, &request).await?;
+        match Self::charge_response(response, meter, clamp) {
+            Ok(response) => Ok(Ok(response)),
+            Err(refusal) => Ok(Err(refusal)),
+        }
+    }
+
+    /// Drain one streamed turn into an [`InferenceResponse`]: `Gateway::
+    /// execute_stream` → accumulate content/tool calls → `Done` assembles the
+    /// response the unary path returns (model, usage, cost, finish reason,
+    /// routing). `ProviderSwitch` steps fire `on_agent_model_attempt` as they
+    /// happen; the `Done` success fires its step after the stream ends.
+    ///
+    /// Usage mirrors the unary contract exactly: a stream whose chunks never
+    /// reported usage (the gateway's `Done` carries the default zero usage)
+    /// assembles `usage: None`, so the meter still sees an unmetered call
+    /// under a budget and refuses it, and an unbudgeted run journals no usage
+    /// — byte-identical to a unary turn over the same script. A terminal
+    /// `Error` event (setup exhaustion, or a mid-stream fault with bytes
+    /// already sent — no fallback past first byte) maps back to a
+    /// [`GatewayError`] for the caller's normal classification: a timed
+    /// all-gated exhaustion still pauses (`AllGated` with its deadline), any
+    /// other terminal stream error fails with its message. Chunks already
+    /// forwarded stay forwarded — observation only — and the turn journals
+    /// nothing, exactly like a unary gateway failure.
+    async fn drain_stream(
+        &self,
+        run: RunId,
+        node: &NodeId,
+        turn: usize,
+        request: &InferenceRequest,
+    ) -> Result<InferenceResponse, GatewayError> {
+        use futures::StreamExt;
+        let mut stream = self.gateway.execute_stream(request).await?;
+        let mut content = String::new();
+        let mut tool_calls = Vec::new();
+        let mut done_model: Option<String> = None;
+        let mut done_usage: Option<kernel::types::cost::TokenUsage> = None;
+        let mut done_cost = 0.0f64;
+        let mut done_routing = None;
+        let mut finish_token: Option<String> = None;
+        let mut sequence: u8 = 0;
+        let mut last_to_adapter: Option<String> = None;
+        let mut finished = false;
+        while let Some(event) = stream.next().await {
+            match event {
+                kernel::types::request::StreamEvent::Chunk {
+                    content: delta,
+                    tool_calls: calls,
+                    finish_reason,
+                } => {
+                    if !delta.is_empty() {
+                        if let Some(hooks) = &self.hooks {
+                            hooks
+                                .on_agent_stream_chunk(
+                                    run,
+                                    node,
+                                    turn,
+                                    &self.redact_text(delta.clone()),
+                                )
+                                .await;
+                        }
+                        content.push_str(&delta);
+                    }
+                    tool_calls.extend(calls);
+                    if finish_reason.is_some() {
+                        finish_token = finish_reason;
+                    }
+                }
+                kernel::types::request::StreamEvent::ProviderSwitch {
+                    from_adapter,
+                    from_model,
+                    to_adapter,
+                    to_model: _,
+                    reason,
+                } => {
+                    sequence = sequence.saturating_add(1);
+                    if let Some(hooks) = &self.hooks {
+                        hooks
+                            .on_agent_model_attempt(
+                                run,
+                                node,
+                                turn,
+                                &orchestrator_core::ModelAttempt {
+                                    sequence,
+                                    adapter: from_adapter,
+                                    model: from_model,
+                                    succeeded: false,
+                                    error: Some(reason),
+                                    fallback_triggered: true,
+                                },
+                            )
+                            .await;
+                    }
+                    last_to_adapter = Some(to_adapter);
+                }
+                kernel::types::request::StreamEvent::Done {
+                    model,
+                    tokens,
+                    cost,
+                    routing,
+                } => {
+                    finished = true;
+                    done_model = Some(model);
+                    done_usage = if usage_is_default(&tokens) {
+                        None
+                    } else {
+                        Some(tokens)
+                    };
+                    done_cost = cost;
+                    done_routing = routing;
+                }
+                kernel::types::request::StreamEvent::Error {
+                    code,
+                    message,
+                    resume_after,
+                } => {
+                    return Err(stream_error_to_gateway(code, message, resume_after));
+                }
+            }
+        }
+        let Some(model) = done_model.filter(|_| finished) else {
+            return Err(GatewayError::ProviderError {
+                adapter: "stream".into(),
+                message: "stream ended without a Done event".into(),
+                status: None,
+            });
+        };
+        sequence = sequence.saturating_add(1);
+        let adapter = last_to_adapter
+            .or_else(|| {
+                done_routing
+                    .as_ref()
+                    .and_then(|r| r.order.first())
+                    .map(|c| c.endpoint.split(':').next().unwrap_or_default().to_string())
+            })
+            .unwrap_or_default();
+        if let Some(hooks) = &self.hooks {
+            hooks
+                .on_agent_model_attempt(
+                    run,
+                    node,
+                    turn,
+                    &orchestrator_core::ModelAttempt {
+                        sequence,
+                        adapter,
+                        model: model.clone(),
+                        succeeded: true,
+                        error: None,
+                        fallback_triggered: false,
+                    },
+                )
+                .await;
+        }
+        let finish_reason = kernel::types::io::FinishReason::classify(
+            finish_token.as_deref(),
+            !tool_calls.is_empty(),
+        );
+        let actual_cost = done_usage.as_ref().map(|u| {
+            kernel::types::cost::Cost {
+                input_tokens: u.input_tokens,
+                output_tokens: u.output_tokens,
+                total_tokens: u.total_tokens,
+                // The stream `Done` carries only the TOTAL cost; nothing
+                // downstream reads the split (the ledger reads the total).
+                input_cost: 0.0,
+                output_cost: 0.0,
+                total_cost: done_cost,
+                currency: "USD".into(),
+            }
+        });
+        Ok(InferenceResponse {
+            success: true,
+            content: Some(content),
+            embeddings: None,
+            transcription: None,
+            audio: None,
+            images: None,
+            videos: None,
+            decisions: None,
+            model: Some(model),
+            usage: done_usage,
+            tool_calls,
+            estimated_cost: None,
+            actual_cost,
+            finish_reason,
+            attempts: Vec::new(),
+            routing: done_routing,
+        })
+    }
+
+    /// The budget gate + clamp half of [`dispatch_metered`](Self::dispatch_metered)
+    /// and [`dispatch_metered_stream`](Self::dispatch_metered_stream), shared
+    /// so the two dispatch shapes cannot drift on what refuses or clamps a
+    /// call. Returns the dispatch-ready request (cloned, never the caller's)
+    /// and the clamp record the charge half reports against. The serialisation
+    /// guard rides along so the check→dispatch→charge sequence stays atomic
+    /// under a budget.
+    async fn prepare_metered<'a>(
+        &self,
+        request: &InferenceRequest,
+        meter: &Meter<'a>,
+    ) -> Result<Prepared<'a>, Refusal> {
         // Bound to a named local: it must live to the end of the function, and only a
         // budgeted run — token cap, money cap or both (AG-12) — acquires it at all.
         let _serialised = match meter.capped() {
@@ -695,11 +989,11 @@ impl Executor {
         if let Some(cap) = meter.budget()
             && spent >= cap
         {
-            return Ok(Err(Refusal::BudgetExhausted {
+            return Err(Refusal::BudgetExhausted {
                 spent,
                 budget: cap,
                 cause: BudgetRefusal::Spent,
-            }));
+            });
         }
         // AG-12: the money gate — the same floor-trigger as the token gate above, against
         // the money ledger. A run with both caps stops on whichever is reached first; the
@@ -709,13 +1003,13 @@ impl Executor {
         if let Some(mcap) = meter.money_budget()
             && money_spent >= mcap
         {
-            return Ok(Err(Refusal::MoneyExhausted {
+            return Err(Refusal::MoneyExhausted {
                 spent: money_spent,
                 budget: mcap,
                 cause: BudgetRefusal::Spent,
                 floor_cost: 0,
                 output_limit: None,
-            }));
+            });
         }
         // AG-12: a money cap needs a PRICE for whatever entry will serve this call. AG-8
         // #155: the clamp probes the selection (`Gateway::selected_pricing`) and prices at
@@ -743,9 +1037,9 @@ impl Executor {
                 match pricing {
                     Some(p) => Some(MoneyRates::from_pricing(&p)),
                     None => {
-                        return Ok(Err(Refusal::Unpriced {
+                        return Err(Refusal::Unpriced {
                             chain: request.chain.clone(),
-                        }));
+                        });
                     }
                 }
             }
@@ -891,11 +1185,11 @@ impl Executor {
                             "the `spent >= cap` gate was bypassed or reordered: spent {spent} > cap {cap}"
                         );
                         let Some(remaining) = cap.checked_sub(spent) else {
-                            return Ok(Err(Refusal::BudgetExhausted {
+                            return Err(Refusal::BudgetExhausted {
                                 spent,
                                 budget: cap,
                                 cause: BudgetRefusal::Spent,
-                            }));
+                            });
                         };
                         // `saturating_sub` on the ESTIMATE is a different matter and is
                         // load-bearing: `est` genuinely can exceed what is left, for a long
@@ -910,7 +1204,7 @@ impl Executor {
                             // is the EXISTING durable pause, not a new refusal kind: the
                             // operator's recovery (`torii run wake --budget-tokens N`) is
                             // already built and already documented.
-                            return Ok(Err(Refusal::BudgetExhausted {
+                            return Err(Refusal::BudgetExhausted {
                                 spent,
                                 budget: cap,
                                 cause: BudgetRefusal::BelowFloor {
@@ -924,7 +1218,7 @@ impl Executor {
                                     // there is nothing here that could tie.
                                     output_limit_ties: false,
                                 },
-                            }));
+                            });
                         }
                         Some(allowance)
                     }
@@ -956,13 +1250,13 @@ impl Executor {
                         // half gives; `saturating_sub` on the reservation is load-bearing
                         // (a long prompt can cost more than is left).
                         let Some(remaining) = mcap.checked_sub(money_spent) else {
-                            return Ok(Err(Refusal::MoneyExhausted {
+                            return Err(Refusal::MoneyExhausted {
                                 spent: money_spent,
                                 budget: mcap,
                                 cause: BudgetRefusal::Spent,
                                 floor_cost,
                                 output_limit: None,
-                            }));
+                            });
                         };
                         // A reservation larger than what is left affords NOTHING —
                         // explicitly, not via `saturating_sub` to 0: at a zero output
@@ -973,7 +1267,7 @@ impl Executor {
                             None => 0,
                         };
                         if affordable < orchestrator_core::MIN_OUTPUT_TOKENS {
-                            return Ok(Err(Refusal::MoneyExhausted {
+                            return Err(Refusal::MoneyExhausted {
                                 spent: money_spent,
                                 budget: mcap,
                                 cause: BudgetRefusal::BelowFloor {
@@ -984,7 +1278,7 @@ impl Executor {
                                 },
                                 floor_cost,
                                 output_limit: None,
-                            }));
+                            });
                         }
                         Some((affordable, mcap, floor_cost))
                     }
@@ -1200,7 +1494,7 @@ impl Executor {
                         None => ceiling,
                         Some(_) => None,
                     };
-                    return Ok(Err(match (meter.budget(), money) {
+                    return Err(match (meter.budget(), money) {
                         (None, Some((_, mcap, floor_cost))) => Refusal::MoneyExhausted {
                             spent: money_spent,
                             budget: mcap,
@@ -1213,7 +1507,7 @@ impl Executor {
                             budget: cap.unwrap_or(0),
                             cause,
                         },
-                    }));
+                    });
                 }
                 let mut r = request.clone();
                 if let Payload::Chat { max_tokens, .. } = &mut r.payload {
@@ -1245,22 +1539,39 @@ impl Executor {
                     });
                 }
                 clamped = r;
-                &clamped
+                clamped
             }
-            _ => request,
+            _ => request.clone(),
         };
-        let response = self.gateway.execute(request).await?;
+        Ok(Prepared {
+            request,
+            clamp,
+            _serialised,
+        })
+    }
+
+    /// One completed call's post-response accounting (the charge half of the
+    /// metered chokepoint): validate the provider reported usage under a budget,
+    /// emit the clamp diagnostics, and charge the token + money meters. Shared by
+    /// the unary and streamed dispatch shapes so streaming can neither bypass the
+    /// gate nor under/over-charge beside it. Returns `Err(refusal)` for the two
+    /// post-call refusals (unmetered under a budget, uncosted under a money cap).
+    fn charge_response(
+        response: InferenceResponse,
+        meter: &Meter<'_>,
+        clamp: Option<ClampRecord>,
+    ) -> Result<InferenceResponse, Refusal> {
         let Some(usage) = &response.usage else {
             if meter.capped() {
-                return Ok(Err(Refusal::Unmetered {
+                return Err(Refusal::Unmetered {
                     model: response
                         .model
                         .clone()
                         .unwrap_or_else(|| "<unknown>".to_string()),
-                }));
+                });
             }
             // Unbudgeted and unmetered: nothing to charge, nothing to gate.
-            return Ok(Ok(response));
+            return Ok(response);
         };
         // The clamp's two diagnostics, and they say DIFFERENT things: the first that our
         // budget cut a reply short, the second that our estimate of the input was low.
@@ -1334,16 +1645,16 @@ impl Executor {
             {
                 Some(micro) => meter.record_money(micro),
                 None => {
-                    return Ok(Err(Refusal::Uncosted {
+                    return Err(Refusal::Uncosted {
                         model: response
                             .model
                             .clone()
                             .unwrap_or_else(|| "<unknown>".to_string()),
-                    }));
+                    });
                 }
             }
         }
-        Ok(Ok(response))
+        Ok(response)
     }
 
     /// Journal a [`Refusal`] and report what it means for the caller. One place owns
