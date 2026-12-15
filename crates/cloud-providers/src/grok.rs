@@ -304,6 +304,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
 
         let response = adapter.chat(&config, &req).await.unwrap();
@@ -341,6 +343,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
 
         // The typed chat path resolves the API key before any network call, so a

@@ -515,10 +515,13 @@ impl super::Gateway {
                     candidate.model_config.pricing.as_ref(),
                     response.usage.clone(),
                 ) {
-                    response.actual_cost = Some(Cost::from_usage_with_fee(
+                    response.actual_cost = Some(Cost::from_usage_with_fee_and_cached(
                         &usage,
                         pricing.input_per_1k,
                         pricing.output_per_1k,
+                        // gh#203: cached reads price at the cached rate;
+                        // `None` bills them at the full input rate.
+                        pricing.cached_input_per_1k,
                         pricing.per_request.unwrap_or(0.0),
                     ));
                 }

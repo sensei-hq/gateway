@@ -57,6 +57,8 @@ pub fn to_chat_request(
         top_p,
         stop,
         seed,
+        cacheable,
+        thinking,
     } = &req.payload
     else {
         return Err(wrong_payload("chat"));
@@ -73,6 +75,8 @@ pub fn to_chat_request(
         top_p: *top_p,
         stop: stop.clone(),
         seed: *seed,
+        cacheable: *cacheable,
+        thinking: thinking.clone(),
     })
 }
 
@@ -285,6 +289,8 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -327,6 +333,32 @@ mod tests {
         assert_eq!(cr.messages.len(), 1);
         assert_eq!(cr.system.as_deref(), Some("sys"));
         assert_eq!(cr.max_tokens, Some(10));
+    }
+
+    #[test]
+    fn to_chat_request_carries_cache_and_thinking() {
+        use crate::types::request::{ReasoningEffort, ThinkingConfig};
+        let mut ir = chat_req(None);
+        let Payload::Chat {
+            cacheable,
+            thinking,
+            ..
+        } = &mut ir.payload
+        else {
+            panic!("expected chat payload");
+        };
+        *cacheable = true;
+        *thinking = Some(ThinkingConfig::Effort {
+            effort: ReasoningEffort::High,
+        });
+        let cr = to_chat_request(&ir, None).unwrap();
+        assert!(cr.cacheable);
+        assert_eq!(
+            cr.thinking,
+            Some(ThinkingConfig::Effort {
+                effort: ReasoningEffort::High,
+            })
+        );
     }
 
     #[test]

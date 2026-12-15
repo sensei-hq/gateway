@@ -964,6 +964,8 @@ pub fn transcript_estimate(messages: &[kernel::types::request::Message]) -> u32 
         top_p: None,
         stop: Vec::new(),
         seed: None,
+        cacheable: false,
+        thinking: None,
     })
 }
 
@@ -2006,6 +2008,8 @@ mod tests {
                     top_p: None,
                     stop: Vec::new(),
                     seed: None,
+                    cacheable: false,
+                    thinking: None,
                 })
             };
             let (mut lo, mut hi) = (0usize, target as usize * 9 + 9);
@@ -2047,6 +2051,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         let schema_tokens = gateway::estimate_input_tokens_pessimistic(&schema_payload);
         assert!(
@@ -2073,6 +2079,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         assert_eq!(
             gateway::estimate_input_tokens_pessimistic(&payload),
@@ -2116,6 +2124,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         assert!(
             gateway::estimate_input_tokens_pessimistic(&byte_filled) <= spare,
@@ -2149,6 +2159,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         assert_eq!(
             gateway::estimate_input_tokens_pessimistic(&messages_only),
@@ -2166,6 +2178,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         assert_eq!(
             gateway::estimate_input_tokens_pessimistic(&payload),

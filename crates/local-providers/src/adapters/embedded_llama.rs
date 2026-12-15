@@ -157,6 +157,14 @@ impl kernel::adapters::capability::Model for EmbeddedLlamaAdapter {
 }
 
 #[async_trait]
+/// Whether the request asked for a cache/thinking mode this local
+/// adapter cannot honour (gh#203) — the caller records it on the
+/// response's `degraded` flag instead of silently dropping it.
+/// Local inference reports no cached or thinking usage either.
+pub(crate) fn cache_thinking_loss(req: &ChatRequest) -> bool {
+    req.cacheable || req.thinking.is_some()
+}
+
 impl kernel::adapters::capability::ChatModel for EmbeddedLlamaAdapter {
     async fn chat(
         &self,
@@ -188,7 +196,7 @@ impl kernel::adapters::capability::ChatModel for EmbeddedLlamaAdapter {
             usage: None,
             model: Some(model_id.to_string()),
             finish_reason: Some(finish_reason),
-            degraded: false,
+            degraded: cache_thinking_loss(req),
         })
     }
 
@@ -249,6 +257,39 @@ impl kernel::adapters::RegisterInto for EmbeddedLlamaAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kernel::types::request::ThinkingConfig;
+
+    #[test]
+    fn cache_and_thinking_requests_record_capability_loss() {
+        let base = ChatRequest {
+            model: None,
+            messages: Vec::new(),
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        };
+        assert!(!cache_thinking_loss(&base));
+        let cacheable = ChatRequest {
+            cacheable: true,
+            ..base.clone()
+        };
+        assert!(cache_thinking_loss(&cacheable));
+        let budget = ChatRequest {
+            thinking: Some(ThinkingConfig::Budget {
+                budget_tokens: 1024,
+            }),
+            ..base
+        };
+        assert!(cache_thinking_loss(&budget));
+    }
     use kernel::registry::{ModelEntry, ModelFormat, ModelSource};
     use kernel::types::request::{Message, MessageRole};
     // ExternalResolver is a concrete resolver from the local engine; see the

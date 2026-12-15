@@ -532,6 +532,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
 
         let response = adapter.chat(&config, &req).await.unwrap();
@@ -584,6 +586,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
 
         let result = adapter.chat(&config, &req).await;

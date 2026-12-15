@@ -597,7 +597,9 @@ impl kernel::adapters::capability::ChatModel for LlamaCppAdapter {
             usage: None,
             model: Some(self.config.model_id.clone()),
             finish_reason: Some(finish_reason),
-            degraded: false,
+            // gh#203: cache/thinking requests have no local wire
+            // equivalent — recorded rather than silently dropped.
+            degraded: super::embedded_llama::cache_thinking_loss(req),
         })
     }
 

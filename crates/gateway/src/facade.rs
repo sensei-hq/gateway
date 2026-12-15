@@ -492,6 +492,8 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -905,6 +907,8 @@ mod cloud_tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         for (id, cfg) in [("groq", &groq), ("azure", &azure)] {
             let adapter = registry
@@ -1164,6 +1168,8 @@ mod pricing_tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,

@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use super::cost::TokenUsage;
 use super::request::{
-    AudioFormat, ImageResult, Message, ResponseFormat, ToolCall, ToolChoice, ToolDefinition,
-    VideoResult,
+    AudioFormat, ImageResult, Message, ResponseFormat, ThinkingConfig, ToolCall, ToolChoice,
+    ToolDefinition, VideoResult,
 };
 
 /// Normalised finish reason for a completed chat turn (gh#202).
@@ -103,6 +103,14 @@ pub struct ChatRequest {
     pub stop: Vec<String>,
     /// Deterministic seed (gh#97).
     pub seed: Option<u64>,
+    /// Ask the provider to cache this request's prompt prefix (gh#203).
+    /// Anthropic wires `cache_control`; providers without an equivalent
+    /// ignore it but record the loss on [`ChatResponse::degraded`].
+    pub cacheable: bool,
+    /// Enable provider reasoning/thinking for this turn (gh#203). Each
+    /// adapter wires the mode its provider speaks; an unhonoured mode
+    /// is recorded on [`ChatResponse::degraded`].
+    pub thinking: Option<ThinkingConfig>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -115,6 +123,11 @@ pub struct ChatResponse {
     /// no stop token (e.g. degraded placeholder replies).
     pub finish_reason: Option<FinishReason>,
     /// `true` = a placeholder/degraded reply (e.g. the no-provider fallback), not a real provider result.
+    /// Also the recorded capability loss (gh#203): when the request asked for
+    /// prompt caching ([`ChatRequest::cacheable`]) or reasoning
+    /// ([`ChatRequest::thinking`]) the adapter cannot honour, the reply is
+    /// still complete but `degraded` is set so the loss is visible instead
+    /// of silently dropped.
     pub degraded: bool,
 }
 

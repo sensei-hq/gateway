@@ -292,6 +292,35 @@ pub enum ToolChoice {
 }
 
 /// Machine-readable output constraint for a chat turn (gh#97).
+/// Reasoning effort knob for providers with an effort enum (gh#203):
+/// OpenAI's `reasoning_effort` (`"low"` / `"medium"` / `"high"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
+/// Provider reasoning/thinking request for a chat turn (gh#203).
+///
+/// One mode per request: the caller names the API style, and each
+/// adapter wires the mode its provider speaks (Anthropic extended
+/// thinking uses `Budget`; OpenAI uses `Effort`; Gemini `thinkingBudget`
+/// uses `Budget`). An adapter that cannot honour the requested mode, or
+/// a request's [`Payload::Chat::cacheable`] where it has no equivalent,
+/// is parsed without effect but recorded on the response's `degraded`
+/// flag — never silently dropped (see [`super::io::ChatResponse`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ThinkingConfig {
+    /// Token budget for a thinking block (Anthropic `budget_tokens`,
+    /// Gemini `thinkingBudget`).
+    Budget { budget_tokens: u32 },
+    /// Discrete effort level (OpenAI `reasoning_effort`).
+    Effort { effort: ReasoningEffort },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseFormat {
@@ -339,6 +368,17 @@ pub enum Payload {
         /// Deterministic seed (gh#97). `None` ⇒ provider default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seed: Option<u64>,
+        /// Ask the provider to cache this request's prompt prefix (gh#203).
+        /// Anthropic wires `cache_control` on the first message; providers
+        /// that cache automatically (OpenAI) or have no equivalent record
+        /// the loss on the response's `degraded` flag instead of caching.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cacheable: bool,
+        /// Enable provider reasoning/thinking for this turn (gh#203).
+        /// Each adapter wires the mode its provider speaks; an unhonoured
+        /// mode is recorded on the response's `degraded` flag.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking: Option<ThinkingConfig>,
     },
     Embed {
         texts: Vec<String>,
@@ -956,6 +996,8 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -1002,6 +1044,8 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -1067,6 +1111,8 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: Some(1.0),
             auth: None,
@@ -1167,6 +1213,9 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 5,
                 total_tokens: 15,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
             tool_calls: Vec::new(),
             estimated_cost: None,
@@ -1424,6 +1473,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         let json = serde_json::to_value(&payload).unwrap();
         assert!(json.get("tools").is_none(), "empty tools should be omitted");
@@ -1446,9 +1497,108 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["tools"][0]["name"], "ping");
+    }
+
+    #[test]
+    fn chat_payload_deserializes_without_cache_thinking() {
+        // Pre-#203 wire JSON has no cacheable/thinking fields; they must
+        // default (false / None) rather than fail.
+        let json = r#"{"type":"chat","messages":[]}"#;
+        let payload: Payload = serde_json::from_str(json).unwrap();
+        let Payload::Chat {
+            cacheable,
+            thinking,
+            ..
+        } = payload
+        else {
+            panic!("expected chat payload");
+        };
+        assert!(!cacheable);
+        assert_eq!(thinking, None);
+    }
+
+    #[test]
+    fn chat_payload_cache_thinking_roundtrips() {
+        let payload = Payload::Chat {
+            messages: vec![Message::text(MessageRole::User, "hi")],
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: true,
+            thinking: Some(ThinkingConfig::Budget {
+                budget_tokens: 4096,
+            }),
+        };
+        let json = serde_json::to_value(&payload).unwrap();
+        assert_eq!(json["cacheable"], true);
+        assert_eq!(json["thinking"]["type"], "budget");
+        assert_eq!(json["thinking"]["budget_tokens"], 4096);
+        let back: Payload = serde_json::from_value(json).unwrap();
+        let Payload::Chat {
+            cacheable,
+            thinking,
+            ..
+        } = back
+        else {
+            panic!("expected chat payload");
+        };
+        assert!(cacheable);
+        assert_eq!(
+            thinking,
+            Some(ThinkingConfig::Budget {
+                budget_tokens: 4096
+            })
+        );
+    }
+
+    #[test]
+    fn thinking_effort_roundtrips() {
+        let cfg = ThinkingConfig::Effort {
+            effort: ReasoningEffort::High,
+        };
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["type"], "effort");
+        assert_eq!(json["effort"], "high");
+        let back: ThinkingConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn chat_payload_cache_thinking_omitted_when_unset() {
+        let payload = Payload::Chat {
+            messages: vec![Message::text(MessageRole::User, "hi")],
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        };
+        let json = serde_json::to_value(&payload).unwrap();
+        assert!(
+            json.get("cacheable").is_none(),
+            "unset cacheable should be omitted"
+        );
+        assert!(
+            json.get("thinking").is_none(),
+            "unset thinking should be omitted"
+        );
     }
 
     #[test]
@@ -1984,6 +2134,9 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 5,
                 total_tokens: 15,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
             tool_calls: Vec::new(),
         };
@@ -2198,6 +2351,8 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,

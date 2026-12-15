@@ -33,9 +33,9 @@ use kernel::types::request::{StreamChunk, ToolCall};
 
 mod convert;
 use convert::{
-    ChatCompletionRequest, ChatCompletionResponse, EmbedRequest, EmbedResponse, OpenAiStreamState,
-    StreamOptions, build_chat_messages, build_tools, from_openai_tool_call, process_stream_bytes,
-    to_response_format, to_tool_choice, usage_from_response,
+    ChatCompletionResponse, EmbedRequest, EmbedResponse, OpenAiStreamState,
+    build_chat_completion_request, cache_thinking_loss, from_openai_tool_call,
+    process_stream_bytes, usage_from_response,
 };
 
 /// Boxed streaming type shared by the capability traits.
@@ -70,20 +70,7 @@ pub(crate) async fn chat(
         .clone()
         .unwrap_or_else(|| default_model.to_string());
 
-    let body = ChatCompletionRequest {
-        model: model.clone(),
-        messages: build_chat_messages(&req.messages, &req.system),
-        max_tokens: req.max_tokens,
-        temperature: req.temperature,
-        top_p: req.top_p,
-        stop: req.stop.clone(),
-        seed: req.seed,
-        stream: false,
-        stream_options: None,
-        tools: build_tools(&req.tools),
-        tool_choice: req.tool_choice.as_ref().map(to_tool_choice),
-        response_format: req.response_format.as_ref().map(to_response_format),
-    };
+    let body = build_chat_completion_request(req, model.clone(), false);
 
     let resp: ChatCompletionResponse = http_json(
         client,
@@ -118,7 +105,10 @@ pub(crate) async fn chat(
         usage,
         model: Some(model),
         finish_reason,
-        degraded: false,
+        // gh#203: a requested budget-thinking mode has no wire
+        // equivalent here — the reply is complete, but the loss is
+        // recorded rather than silently dropped.
+        degraded: cache_thinking_loss(req),
     })
 }
 
@@ -144,23 +134,10 @@ pub(crate) async fn chat_stream(
         .clone()
         .unwrap_or_else(|| default_model.to_string());
 
-    let body = ChatCompletionRequest {
-        model: model.clone(),
-        messages: build_chat_messages(&req.messages, &req.system),
-        max_tokens: req.max_tokens,
-        temperature: req.temperature,
-        top_p: req.top_p,
-        stop: req.stop.clone(),
-        seed: req.seed,
-        stream: true,
-        // Terminal streamed usage rides the last chunk (gh#103).
-        stream_options: Some(StreamOptions {
-            include_usage: true,
-        }),
-        tools: build_tools(&req.tools),
-        tool_choice: req.tool_choice.as_ref().map(to_tool_choice),
-        response_format: req.response_format.as_ref().map(to_response_format),
-    };
+    // NOTE (gh#203): streamed chunks carry no capability-loss channel,
+    // so a requested budget-thinking mode is unhonoured here without a
+    // degraded marker. The unary `chat` path records it.
+    let body = build_chat_completion_request(req, model.clone(), true);
 
     let timeout = resolve_timeout(cfg);
     let client = build_streaming_client(cfg)?;

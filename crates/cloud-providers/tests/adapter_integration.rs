@@ -67,6 +67,8 @@ fn chat_request(model: &str) -> ChatRequest {
         top_p: None,
         stop: Vec::new(),
         seed: None,
+        cacheable: false,
+        thinking: None,
     }
 }
 

@@ -679,6 +679,8 @@ async fn a_prompt_over_the_chain_minimum_is_served_by_the_larger_model() {
         top_p: None,
         stop: Vec::new(),
         seed: None,
+        cacheable: false,
+        thinking: None,
     });
     assert!(
         est > TWO_WINDOW_SMALL && est < TWO_WINDOW_BIG,
@@ -13634,6 +13636,9 @@ async fn the_planner_selector_journals_its_spend_to_the_ledger() {
             input_tokens: 7,
             output_tokens: 70,
             total_tokens: 77,
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         }),
         std::time::Duration::ZERO,
     )
@@ -13719,6 +13724,9 @@ async fn a_re_driven_selector_replays_its_call_instead_of_respending() {
             input_tokens: 70,
             output_tokens: 700,
             total_tokens: 770,
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         }),
         std::time::Duration::ZERO,
     )
@@ -14426,6 +14434,9 @@ async fn selector_memo_mismatch_is_a_hard_halt() {
             input_tokens: 7,
             output_tokens: 70,
             total_tokens: 77,
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         }),
         std::time::Duration::ZERO,
     )
@@ -14767,6 +14778,9 @@ async fn every_dispatch_a_selector_makes_is_its_own_ledger_entry() {
             input_tokens: 7,
             output_tokens: 70,
             total_tokens: 77,
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         }),
         std::time::Duration::ZERO,
     )
@@ -14839,6 +14853,9 @@ async fn a_round_boundary_snapshot_carries_the_spend_ledger_and_the_cap() {
             input_tokens: 10,
             output_tokens: 15,
             total_tokens: 25,
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         }),
         std::time::Duration::ZERO,
     )
@@ -14984,6 +15001,9 @@ async fn reported_usage_is_journaled_on_the_effect_record() {
         input_tokens: 30,
         output_tokens: 70,
         total_tokens: 100,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     };
     let (gateway, _calls) = metered_gateway(Some(reported.clone())).await;
     let journal = InMemoryJournal::new();
@@ -15066,6 +15086,9 @@ async fn the_react_turn_producer_journals_its_reported_usage() {
         input_tokens: 40,
         output_tokens: 60,
         total_tokens: 100,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     };
     let with_usage = |mut r: kernel::types::io::ChatResponse| {
         r.usage = Some(usage.clone());
@@ -15133,6 +15156,9 @@ async fn the_map_item_producer_journals_its_reported_usage() {
         input_tokens: 40,
         output_tokens: 60,
         total_tokens: 100,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     }))
     .await;
     let journal = InMemoryJournal::new();
@@ -15165,6 +15191,9 @@ async fn the_consolidate_producer_journals_its_reported_usage() {
         input_tokens: 40,
         output_tokens: 60,
         total_tokens: 100,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     }))
     .await;
     let journal = InMemoryJournal::new();
@@ -15256,6 +15285,9 @@ async fn spending_exactly_the_cap_stops_the_run() {
         input_tokens: 130,
         output_tokens: 270,
         total_tokens: 400,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     }))
     .await;
     let journal = InMemoryJournal::new();
@@ -15340,6 +15372,9 @@ async fn a_fresh_budgeted_run_pauses_mid_drive_after_one_call() {
         input_tokens: 1_000,
         output_tokens: 500,
         total_tokens: 1_500,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     }))
     .await;
     let journal = InMemoryJournal::new();
@@ -15414,6 +15449,9 @@ async fn a_budgeted_agent_stops_between_react_turns() {
         input_tokens: 1_000,
         output_tokens: 500,
         total_tokens: 1_500,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     };
     // Turn 0 asks for a tool (so the loop would continue); turn 1 would be the final
     // answer. Both carry usage, so the metering path is exercised, not the unmetered
@@ -15478,6 +15516,9 @@ async fn an_unbudgeted_run_is_never_gated_however_much_it_spends() {
         input_tokens: 1_000_000,
         output_tokens: 1_000_000,
         total_tokens: 2_000_000,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     }))
     .await;
     let journal = InMemoryJournal::new();
@@ -15552,6 +15593,9 @@ async fn a_budgeted_map_fanout_dispatches_exactly_one_child_before_the_gate_fire
             input_tokens: 1_000,
             output_tokens: 500,
             total_tokens: 1_500,
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         }),
         FANOUT_DELAY,
     )
@@ -15625,6 +15669,9 @@ async fn an_unbudgeted_map_fanout_keeps_its_concurrency() {
             input_tokens: 100,
             output_tokens: 50,
             total_tokens: 150,
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         }),
         FANOUT_DELAY,
     )
@@ -15683,6 +15730,9 @@ async fn a_budgeted_nested_loop_over_a_subgraph_map_does_not_deadlock_on_the_gat
             input_tokens: 2,
             output_tokens: 3,
             total_tokens: 5,
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         }),
         std::time::Duration::from_millis(5),
     )
@@ -15779,6 +15829,9 @@ async fn compaction_preserves_the_map_children_spend_in_the_ledger() {
         input_tokens: 60,
         output_tokens: 40,
         total_tokens: 100,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     }))
     .await;
     let journal = InMemoryJournal::new();
@@ -15858,6 +15911,9 @@ async fn a_compacted_map_cannot_let_a_budgeted_run_overshoot_across_drives() {
         input_tokens: 1_000,
         output_tokens: 500,
         total_tokens: 1_500,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     };
     let content = Arc::new(InMemoryContentStore::new());
     let journal = InMemoryJournal::new();
@@ -16458,6 +16514,8 @@ fn straddling_chat_request(chain: &str) -> (kernel::types::request::InferenceReq
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         auth: None,
@@ -16742,6 +16800,9 @@ async fn the_floors_guidance_holds_when_a_sibling_spends_after_the_pause() {
             input_tokens: 400,
             output_tokens: 100,
             total_tokens: 500,
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         }),
         std::time::Duration::ZERO,
     )
@@ -17047,6 +17108,8 @@ async fn dispatch_once_with(caller_max: Option<u32>, cap: u64) -> Option<u32> {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         auth: None,
@@ -17453,6 +17516,9 @@ async fn a_budgeted_agent_turn_replays_from_its_memo_when_the_budget_moved() {
         input_tokens: 1_000,
         output_tokens: 500,
         total_tokens: 1_500,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     };
     let with_usage = |mut r: kernel::types::io::ChatResponse| {
         r.usage = Some(usage.clone());
@@ -28670,6 +28736,8 @@ async fn an_over_window_agent_turn_is_budgeted_and_dispatched() {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         });
     assert!(
         unbudgeted_est > TWO_WINDOW_BIG,
@@ -28962,6 +29030,8 @@ async fn a_dropped_dependency_is_counted_in_the_journaled_budget_row() {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         });
     assert!(
         unbudgeted_est > TWO_WINDOW_BIG,

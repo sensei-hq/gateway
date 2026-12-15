@@ -311,6 +311,8 @@ fn build_step_request(step: &PurposeStep, input_text: &str) -> InferenceRequest 
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         },
     };
 
