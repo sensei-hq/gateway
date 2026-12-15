@@ -22,7 +22,10 @@ use futures::Stream;
 use futures::stream::StreamExt;
 use reqwest::Client;
 
-use crate::base::{JsonEndpoint, error_from_response, http_json, resolve_api_key};
+use crate::base::{
+    JsonEndpoint, bounded_stream, build_streaming_client, error_from_response, http_json,
+    resolve_api_key, resolve_timeout,
+};
 use kernel::types::config::RouterConfig;
 use kernel::types::error::GatewayError;
 use kernel::types::io::{ChatRequest, ChatResponse};
@@ -115,8 +118,13 @@ pub(crate) async fn chat(
 /// `stream: true`; parses the SSE `data:` frames into [`StreamChunk`]s,
 /// accumulating fragmented tool-call arguments per index and emitting the
 /// assembled calls on the terminal `finish_reason` chunk.
+///
+/// Streams run on a per-call streaming client (gh#194): the resolved
+/// `timeout_ms` bounds connect, the wait for the first byte, and the gap
+/// between chunks — never the whole stream, which a total deadline would
+/// cut mid-generation. The construction-time client callers pass to the
+/// unary [`chat`]/[`embed`] entry points stays for those paths.
 pub(crate) async fn chat_stream(
-    client: &Client,
     base_url: &str,
     default_model: &str,
     cfg: &RouterConfig,
@@ -129,7 +137,7 @@ pub(crate) async fn chat_stream(
         .unwrap_or_else(|| default_model.to_string());
 
     let body = ChatCompletionRequest {
-        model,
+        model: model.clone(),
         messages: build_chat_messages(&req.messages, &req.system),
         max_tokens: req.max_tokens,
         temperature: req.temperature,
@@ -146,6 +154,8 @@ pub(crate) async fn chat_stream(
         response_format: req.response_format.as_ref().map(to_response_format),
     };
 
+    let timeout = resolve_timeout(cfg);
+    let client = build_streaming_client(cfg)?;
     let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
     let mut request = client.post(&url).json(&body);
     if let Some(key) = &api_key {
@@ -155,7 +165,13 @@ pub(crate) async fn chat_stream(
         request = request.header(k.as_str(), v.as_str());
     }
 
-    let response = request.send().await?;
+    let response = tokio::time::timeout(timeout, request.send())
+        .await
+        .map_err(|_| GatewayError::Timeout {
+            adapter: ADAPTER.into(),
+            model: model.clone(),
+            duration_ms: timeout.as_millis() as u64,
+        })??;
     let status = response.status();
 
     if !status.is_success() {
@@ -194,7 +210,7 @@ pub(crate) async fn chat_stream(
         }
     });
 
-    Ok(Box::pin(stream))
+    Ok(bounded_stream(Box::pin(stream), timeout, ADAPTER, &model))
 }
 
 /// Batch embeddings against `{base_url}/v1/embeddings`.
@@ -290,8 +306,7 @@ macro_rules! impl_openai_compat_chat {
                 kernel::types::error::GatewayError,
             > {
                 $crate::base::require_api_key(config, $name)?;
-                $crate::openai_compat::chat_stream(&self.client, &config.url, $model, config, req)
-                    .await
+                $crate::openai_compat::chat_stream(&config.url, $model, config, req).await
             }
         }
     };

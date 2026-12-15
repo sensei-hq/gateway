@@ -304,7 +304,7 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
         let mut builder = self
             .client
             .converse_stream()
-            .model_id(model_id)
+            .model_id(model_id.clone())
             .inference_config(inference_cfg);
         for m in bedrock_messages {
             builder = builder.messages(m);
@@ -317,12 +317,25 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
             builder = builder.tool_config(tool_cfg);
         }
 
-        let output = apply_config(builder.customize(), cfg)
-            .send()
+        // The SDK operation timeout covers the send; the inter-chunk idle
+        // bound (gh#194) covers the event stream itself, which no reqwest
+        // client bounds on this path.
+        let timeout = crate::base::resolve_timeout(cfg);
+        let output = tokio::time::timeout(timeout, apply_config(builder.customize(), cfg).send())
             .await
+            .map_err(|_| GatewayError::Timeout {
+                adapter: ADAPTER_ID.into(),
+                model: model_id.clone(),
+                duration_ms: timeout.as_millis() as u64,
+            })?
             .map_err(map_sdk_error)?;
 
-        Ok(Box::pin(into_stream_chunks(output)))
+        Ok(crate::base::bounded_stream(
+            Box::pin(into_stream_chunks(output)),
+            timeout,
+            ADAPTER_ID,
+            &model_id,
+        ))
     }
 }
 

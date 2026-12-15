@@ -36,6 +36,13 @@ pub struct RouterConfig {
     /// (`cloud_providers::base::DEFAULT_TIMEOUT_SECS`, 120s) — every client
     /// is bounded; there is no unbounded path (gh#99).
     ///
+    /// Dual semantics (gh#194): on unary paths this is a **total deadline**
+    /// for the whole request. On streaming paths the same value is reused
+    /// as a **connect deadline**, a **time-to-first-byte bound**, and an
+    /// **inter-chunk idle bound** — so a stream that keeps producing
+    /// chunks outlives any total timeout, while a wedged or stalled stream
+    /// still ends with `GatewayError::Timeout`.
+    ///
     /// For mixed deadlines on one router, put the deadline on the request:
     /// `InferenceRequest::timeout_ms` (gh#96) bounds each candidate attempt
     /// with `tokio::time::timeout` and does not touch this config knob.

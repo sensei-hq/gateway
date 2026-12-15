@@ -91,7 +91,7 @@ impl kernel::adapters::capability::ChatModel for OllamaAdapter {
         req: &ChatRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, GatewayError>> + Send>>, GatewayError>
     {
-        openai_compat::chat_stream(&self.client, &config.url, DEFAULT_MODEL, config, req).await
+        openai_compat::chat_stream(&config.url, DEFAULT_MODEL, config, req).await
     }
 }
 
