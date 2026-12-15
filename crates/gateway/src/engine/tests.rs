@@ -4877,6 +4877,40 @@ async fn refresh_router_keys_clears_terminal_lock_but_keeps_timed() {
     );
 }
 
+/// `refresh_router_bearer_tokens` populates the bearer slot (the
+/// subscription-credential channel) per router and clears terminal locks
+/// like `refresh_router_keys`; a `None` resolution clears a stale bearer
+/// (the router switched back to the API-key kind).
+#[tokio::test]
+async fn refresh_router_bearer_tokens_sets_bearer_and_clears_terminal_lock() {
+    use crate::gates::lockout::LockReason;
+
+    let gw = test_gateway_with_chain();
+    gw.apply_lockout("failing:fail-model", LockReason::Auth, None);
+
+    gw.refresh_router_bearer_tokens(|id| (id == "failing").then(|| "tok-sub".to_string()))
+        .await;
+
+    assert_eq!(
+        gw.config.read().await.routers["failing"]
+            .bearer_token
+            .as_deref(),
+        Some("tok-sub"),
+        "the subscription credential lands in the bearer slot"
+    );
+    assert!(
+        gw.model_lockout.get("failing:fail-model").is_none(),
+        "a refreshed bearer must clear the terminal Auth lock"
+    );
+
+    gw.refresh_router_bearer_tokens(|_| None).await;
+    assert_eq!(
+        gw.config.read().await.routers["failing"].bearer_token,
+        None,
+        "switching back to api_key kind clears the stale bearer"
+    );
+}
+
 // --- Task 4: AllGated{resume_after} at execute exhaustion (design §3.3) ---
 //
 // AllGated fires iff EVERY candidate was gated (skipped by a health gate at
