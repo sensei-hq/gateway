@@ -156,7 +156,6 @@ impl kernel::adapters::capability::Model for EmbeddedLlamaAdapter {
     }
 }
 
-#[async_trait]
 /// Whether the request asked for a cache/thinking mode this local
 /// adapter cannot honour (gh#203) — the caller records it on the
 /// response's `degraded` flag instead of silently dropping it.
@@ -165,6 +164,7 @@ pub(crate) fn cache_thinking_loss(req: &ChatRequest) -> bool {
     req.cacheable || req.thinking.is_some()
 }
 
+#[async_trait]
 impl kernel::adapters::capability::ChatModel for EmbeddedLlamaAdapter {
     async fn chat(
         &self,
@@ -342,6 +342,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         let cfg = RouterConfig {
             adapter: None,
@@ -403,6 +405,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         let chat_resp = adapter.chat(&cfg, &chat_req).await.expect("chat");
         assert!(chat_resp.content.is_some());

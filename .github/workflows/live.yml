@@ -1,0 +1,125 @@
+name: Live adapter tests
+
+# Scheduled, secrets-gated run of the #[ignore]d live adapter tests (gh#206).
+# Those tests call real provider APIs, so they cannot run on pull requests without
+# spending keys — and a provider adapter that nobody runs live goes unexercised
+# silently (gh#167). This workflow runs on a weekly cron (and on demand via
+# workflow_dispatch). A failure fails the run, so a red scheduled run is the
+# report; check it with `gh run list --workflow live.yml`.
+#
+# Gating: each provider's test runs only when its secret is present in the repo.
+# With no keys configured the job skips every test and exits green — it never
+# fails just because a secret is missing. Secrets needed:
+#   OPENAI_API_KEY, ANTHROPIC_API_KEY, XAI_API_KEY,
+#   CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN
+#
+# Deliberately NOT run here: the ignored tests that need a locally-running server
+# (Ollama, llama.cpp server, laya) or a database (vault Postgres needs Supabase)
+# or model downloads (local-engine HF pulls). They stay manual: the fixture they
+# need is an environment, not a secret, so a scheduled job cannot gate on it.
+on:
+  schedule:
+    # Mondays 06:00 UTC.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+# Least-privilege, matching ci.yml: checkout + build/test only.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+# Third-party actions pinned to SHAs, matching ci.yml.
+jobs:
+  live-adapters:
+    name: live adapter tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+
+      # Secrets cannot be read in an `if:` condition, so probe them into step
+      # outputs first. Each test step below runs only when its own key is
+      # present; when no key is present the job skips cleanly (see the last
+      # step) instead of failing on a missing env var.
+      - name: Probe provider secrets
+        id: probe
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          nonempty() { [ -n "$1" ]; }
+          {
+            echo "have_openai=$(nonempty "$OPENAI_API_KEY" && echo true || echo false)"
+            echo "have_anthropic=$(nonempty "$ANTHROPIC_API_KEY" && echo true || echo false)"
+            echo "have_xai=$(nonempty "$XAI_API_KEY" && echo true || echo false)"
+            if nonempty "$CLOUDFLARE_ACCOUNT_ID" && nonempty "$CLOUDFLARE_API_TOKEN"; then
+              echo "have_cloudflare=true"
+            else
+              echo "have_cloudflare=false"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      # One filtered ignored test per provider: the name filter selects only the
+      # live test, `-- --ignored` runs it. `!cancelled()` (not a bare `if:`) so a
+      # failure in one provider does not skip the rest — every failure is reported
+      # in the same run, and any failure fails the job.
+      - name: Live OpenAI adapter test
+        if: ${{ !cancelled() && steps.probe.outputs.have_openai == 'true' }}
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: cargo test -p sensei-cloud-providers --lib --locked openai_chat_integration -- --ignored
+
+      - name: Live Anthropic adapter test
+        if: ${{ !cancelled() && steps.probe.outputs.have_anthropic == 'true' }}
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: cargo test -p sensei-cloud-providers --lib --locked anthropic_chat_integration -- --ignored
+
+      - name: Live Grok adapter test
+        if: ${{ !cancelled() && steps.probe.outputs.have_xai == 'true' }}
+        env:
+          XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+        run: cargo test -p sensei-cloud-providers --lib --locked grok_chat_integration -- --ignored
+
+      - name: Live Cloudflare adapter test
+        if: ${{ !cancelled() && steps.probe.outputs.have_cloudflare == 'true' }}
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: cargo test -p sensei-cloud-providers --test cloudflare_mock --locked live_clef_flash_answers -- --ignored
+
+      - name: Summary
+        if: always()
+        env:
+          OPENAI: ${{ steps.probe.outputs.have_openai }}
+          ANTHROPIC: ${{ steps.probe.outputs.have_anthropic }}
+          XAI: ${{ steps.probe.outputs.have_xai }}
+          CLOUDFLARE: ${{ steps.probe.outputs.have_cloudflare }}
+        run: |
+          ran=""
+          skipped=""
+          for pair in "openai:$OPENAI" "anthropic:$ANTHROPIC" "xai:$XAI" "cloudflare:$CLOUDFLARE"; do
+            name="${pair%%:*}"; have="${pair#*:}"
+            if [ "$have" = "true" ]; then ran="$ran $name"; else skipped="$skipped $name"; fi
+          done
+          echo "Live adapter tests ran: ${ran:- none}"
+          echo "Skipped (secret absent): ${skipped:- none}"
+          if [ -z "$ran" ]; then
+            echo "No provider secrets present — skipping cleanly (exit 0, no tests run)."
+          fi
