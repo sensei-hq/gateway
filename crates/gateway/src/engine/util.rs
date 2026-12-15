@@ -1,10 +1,48 @@
 use chrono::{DateTime, Utc};
 
 use crate::store::UsageTotals;
-use crate::types::config::{MeterUnit, Window};
+use crate::types::config::{GatewayConfig, MeterUnit, Window};
 use crate::types::decision::{DecisionContent, DecisionQuestion, DecisionQuestions};
 use crate::types::error::GatewayError;
 use crate::types::request::{InferenceRequest, MediaAttachment, Payload, RoutingPreferences};
+
+/// Judge a request before any candidate is looked at.
+///
+/// Every check that can refuse a request without selecting, pricing or calling
+/// anything runs here, in one fixed order, and the first failure is the error
+/// the caller gets. A request wrong in several ways therefore reports the same
+/// fault whichever entry point it came through:
+///
+/// 1. the decision payload is well formed ([`validate_decision_payload`]);
+/// 2. routing carries one ordering ([`validate_routing`]);
+/// 3. the request names a chain or a model, not both ([`validate_model_pin`]).
+///
+/// `execute` and `execute_stream` each call this once, and it is the only way
+/// to run these checks: they are private to this module, so a check added here
+/// reaches both entry points and none can be added to one alone. Selection
+/// cannot do this work, since it has no way to return an error.
+///
+/// A panel and a consensus do not preflight the request they are handed. They
+/// build a request for every leg and each leg comes through `execute`, so a
+/// fault the legs share is reported once per leg (a panel returns it inside
+/// each slot), and a field the workflow overwrites, such as `chain` and `model`
+/// on a panel, is never judged.
+///
+/// Where a new check goes is settled for the 0.17.0 work (gh#239, gh#240,
+/// gh#241): caller identity ahead of everything, so that an anonymous caller's
+/// payload is never compiled or priced; then the three checks above; then
+/// credentials, the output contract and limits. `config` is the snapshot the
+/// call runs on, for the checks that depend on what is configured; none of the
+/// three above reads it.
+pub(super) fn preflight(
+    _config: &GatewayConfig,
+    request: &InferenceRequest,
+) -> Result<(), GatewayError> {
+    validate_decision_payload(&request.payload)?;
+    validate_routing(request.routing.as_ref())?;
+    validate_model_pin(request)?;
+    Ok(())
+}
 
 /// Refuse a structurally malformed decision payload.
 ///
@@ -13,10 +51,10 @@ use crate::types::request::{InferenceRequest, MediaAttachment, Payload, RoutingP
 /// identically on every candidate, so it is rejected once, before selection,
 /// rather than walked down the chain (gh#72 D2). Every other payload passes.
 ///
-/// Checked at BOTH entry points for the same reason as [`validate_routing`]:
-/// `execute_stream` cannot serve a decision at all, and a stream that opens
-/// only to end in an error says nothing about what the caller got wrong.
-pub(super) fn validate_decision_payload(payload: &Payload) -> Result<(), GatewayError> {
+/// `execute_stream` cannot serve a decision at all, but it refuses a malformed
+/// one all the same: a stream that opens only to end in an error says nothing
+/// about what the caller got wrong.
+fn validate_decision_payload(payload: &Payload) -> Result<(), GatewayError> {
     if let Payload::Decision {
         state, questions, ..
     } = payload
@@ -35,11 +73,10 @@ pub(super) fn validate_decision_payload(payload: &Payload) -> Result<(), Gateway
 /// caller did not ask for, and the one thing a caller can then no longer do is
 /// tell which of its own instructions ran.
 ///
-/// Checked at BOTH entry points (`execute`, `execute_stream`) rather than in
-/// selection, which cannot return an error: rejecting the pair on one path only
-/// would be the same defect as a preference reaching one entry point and not the
-/// other.
-pub(super) fn validate_routing(routing: Option<&RoutingPreferences>) -> Result<(), GatewayError> {
+/// Rejecting the pair on one entry point only would be the same defect as a
+/// preference reaching one entry point and not the other, which is why this runs
+/// in [`preflight`].
+fn validate_routing(routing: Option<&RoutingPreferences>) -> Result<(), GatewayError> {
     let both = routing.is_some_and(|p| p.order.is_some() && p.ranking.is_some());
     if both {
         return Err(GatewayError::InvalidRequest {
@@ -60,9 +97,7 @@ pub(super) fn validate_routing(routing: Option<&RoutingPreferences>) -> Result<(
 /// keeps "the model priced is the model sent", so it is refused whole, whether
 /// or not a `router` is also set. To narrow a chain to some of its models use
 /// `routing.only.models`.
-///
-/// Checked at BOTH entry points for the same reason as [`validate_routing`].
-pub(super) fn validate_model_pin(request: &InferenceRequest) -> Result<(), GatewayError> {
+fn validate_model_pin(request: &InferenceRequest) -> Result<(), GatewayError> {
     if request.chain.is_some() && request.model.is_some() {
         return Err(GatewayError::InvalidRequest {
             message: "request carries both `chain` and `model`; a chain selects its own \

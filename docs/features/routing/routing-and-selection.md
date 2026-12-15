@@ -29,6 +29,18 @@ Sources:
 1. **Snapshot config.** The `GatewayConfig` is cloned out of an
    `Arc<RwLock<...>>`. If `routers`, `models`, **and** `chains` are all empty,
    it returns `GatewayError::NotConfigured`.
+
+   **Check the request.** `engine::util::preflight` then runs every check that
+   needs no candidate, in one fixed order, and returns the first failure as
+   `GatewayError::InvalidRequest`: a malformed decision payload, two orderings
+   in `routing` (`order` and `ranking`), a `chain` beside a `model`.
+   `execute_stream` calls the same function at the same point, after it has
+   settled that the capability can stream, so a request wrong in several ways
+   reports the same fault on either entry point. A panel and a consensus do not
+   check the request they are handed: every leg goes through `execute`, so a
+   fault the legs share comes back once per leg (inside each slot of an `Ok`
+   panel), and a panel overwrites `chain`, `model` and `router` before any leg
+   is checked.
 2. **Build `SelectionCriteria`.** The request's `capability`, `model`, `router`,
    `chain`, `budget`, and `routing` (as `preferences`) are copied across.
    `input_tokens` is filled from a rough `estimate_input_tokens` heuristic
@@ -331,9 +343,9 @@ the model the provider is asked for.
   config and the adapter observes `noop-v2`).
 - **`chain` plus `model` is refused.** A chain names its own candidates, so a
   model beside it could only be one that selection neither chose nor priced.
-  `engine::util::validate_model_pin` returns `GatewayError::InvalidRequest` at
-  both entry points, before selection and before any provider call, whether or
-  not a `router` is also set (`a_chain_request_cannot_pin_a_different_model`).
+  `engine::util::preflight` returns `GatewayError::InvalidRequest` at both
+  entry points, before selection and before any provider call, whether or not a
+  `router` is also set (`a_chain_request_cannot_pin_a_different_model`).
   To narrow a chain to some of its models, use `routing.only.models`.
 
 `response.model` on success always reports the registry id (`candidate.model`).

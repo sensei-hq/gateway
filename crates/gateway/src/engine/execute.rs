@@ -64,18 +64,11 @@ impl super::Gateway {
             return Err(GatewayError::NotConfigured);
         }
 
-        // A structurally malformed decision call fails identically on every
-        // candidate — reject it once, here, rather than walk the chain
-        // (`engine::util::validate_decision_payload`).
-        super::util::validate_decision_payload(&request.payload)?;
-
-        // One ordering per call. Refused here, before any candidate is gated or
-        // tried, so the caller hears about its own contradiction instead of
-        // getting an order it cannot account for (see `engine::util::validate_routing`).
-        super::util::validate_routing(request.routing.as_ref())?;
-        // The model priced is the model sent: a chain picks its own model, so a
-        // request naming both is refused (see `engine::util::validate_model_pin`).
-        super::util::validate_model_pin(request)?;
+        // Everything that can refuse the request before a candidate is gated or
+        // tried, in one fixed order, so the caller hears about its own mistake
+        // rather than about a walk that could not succeed (see
+        // `engine::util::preflight`).
+        super::util::preflight(&config, request)?;
 
         // 2. Build SelectionCriteria from request — the ONE construction site
         // (shared with streaming and the `selected_pricing` probe).
