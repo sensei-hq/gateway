@@ -415,7 +415,11 @@ struct ProvisionJob {
 async fn run_job(
     job: ProvisionJob,
     sem: Arc<Semaphore>,
-    #[cfg(feature = "coldboot")] ctx: ColdbootCtx,
+    // `ctx` is used only by the wing arms below; with `coldboot` alone (no
+    // wing) no arm uses it, so the allow is for that configuration.
+    #[allow(unused_variables)]
+    #[cfg(feature = "coldboot")]
+    ctx: ColdbootCtx,
 ) {
     let ProvisionJob { model, plan, tx } = job;
     // `acquire_owned` errs only if the semaphore is closed, which we never do;
@@ -460,16 +464,40 @@ async fn run_scripted(plan: ScriptedPlan, tx: &watch::Sender<ProvisionPhase>) {
 /// of this. Each drives the phase channel and, on failure, ends at `Failed`.
 #[cfg(feature = "coldboot")]
 mod coldboot {
+    #[cfg(any(
+        feature = "llama-cpp",
+        feature = "fastembed",
+        feature = "ort",
+        feature = "kokoro"
+    ))]
     use super::*;
+    #[cfg(any(
+        feature = "llama-cpp",
+        feature = "fastembed",
+        feature = "ort",
+        feature = "kokoro"
+    ))]
     use kernel::registry::ModelEntry;
 
     /// Overwrite the current phase (latest-value channel).
+    #[cfg(any(
+        feature = "llama-cpp",
+        feature = "fastembed",
+        feature = "ort",
+        feature = "kokoro"
+    ))]
     fn emit(tx: &watch::Sender<ProvisionPhase>, phase: ProvisionPhase) {
         let _ = tx.send_replace(phase);
     }
 
     /// Resolve a model id to its on-disk entry via the shared resolver, mapping
     /// "not found" and backend errors to an actionable message.
+    #[cfg(any(
+        feature = "llama-cpp",
+        feature = "fastembed",
+        feature = "ort",
+        feature = "kokoro"
+    ))]
     async fn resolve_entry(model: &str, ctx: &ColdbootCtx) -> Result<ModelEntry, String> {
         match ctx.resolver.resolve(model).await {
             Ok(Some(entry)) => Ok(entry),
