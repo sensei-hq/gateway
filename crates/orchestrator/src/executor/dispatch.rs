@@ -735,7 +735,12 @@ impl Executor {
         request: &InferenceRequest,
         meter: &Meter<'_>,
     ) -> Result<Result<InferenceResponse, Refusal>, GatewayError> {
-        let prepared = match self.prepare_metered(request, meter).await {
+        // The prepare future is HEAP-BOXED: dispatch is awaited under deep
+        // executor nesting (drive -> loop -> body -> node -> dispatch ->
+        // gateway), and an extra nested future layer here pushed a marginal
+        // test thread past its stack on CI. Boxing keeps the stack profile
+        // of the pre-#205 single dispatch.
+        let prepared = match Box::pin(self.prepare_metered(request, meter)).await {
             Ok(prepared) => prepared,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -767,7 +772,12 @@ impl Executor {
         request: &InferenceRequest,
         meter: &Meter<'_>,
     ) -> Result<Result<InferenceResponse, Refusal>, GatewayError> {
-        let prepared = match self.prepare_metered(request, meter).await {
+        // The prepare future is HEAP-BOXED: dispatch is awaited under deep
+        // executor nesting (drive -> loop -> body -> node -> dispatch ->
+        // gateway), and an extra nested future layer here pushed a marginal
+        // test thread past its stack on CI. Boxing keeps the stack profile
+        // of the pre-#205 single dispatch.
+        let prepared = match Box::pin(self.prepare_metered(request, meter)).await {
             Ok(prepared) => prepared,
             Err(refusal) => return Ok(Err(refusal)),
         };
