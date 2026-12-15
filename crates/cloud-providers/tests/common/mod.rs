@@ -260,3 +260,101 @@ impl Drop for EnvVarGuard {
         }
     }
 }
+
+/// Spawn a single-connection raw-TCP `text/event-stream` server for the
+/// streaming-timeout regression tests (gh#194): wiremock can only delay
+/// a whole canned body (its `set_delay` delays before the response, not
+/// between SSE chunks), so these drive a stream the client must outlive
+/// a total timeout on — or stall inside an idle bound.
+///
+/// Writes the HTTP headers, then each `part` as one chunked-transfer
+/// chunk after sleeping that part's `delay` (the first part's delay is
+/// typically zero, i.e. the time-to-first-byte). When `terminate` is
+/// true the terminating zero chunk is sent and the connection closes.
+/// When false the connection then stays open without the terminating
+/// chunk or further bytes, so an idle-bound wrapper fires.
+///
+/// Returns the server origin (`http://127.0.0.1:PORT`) for `RouterConfig.url`.
+pub async fn spawn_sse_server(
+    parts: Vec<(std::time::Duration, String)>,
+    terminate: bool,
+) -> String {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind sse mock server");
+    let addr = listener.local_addr().expect("sse mock server addr");
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        // Drain the request first: closing a socket with unread received
+        // data sends a RST, which the client's body stream would surface
+        // as a decode error instead of a clean end-of-stream.
+        read_request(&mut socket).await;
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        if socket.write_all(headers.as_bytes()).await.is_err() {
+            return;
+        }
+        for (delay, part) in &parts {
+            if !delay.is_zero() {
+                tokio::time::sleep(*delay).await;
+            }
+            let chunk = format!("{:x}\r\n{}\r\n", part.len(), part);
+            if socket.write_all(chunk.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+        if terminate {
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+            return;
+        }
+        // Stall: hold the connection open without the terminating chunk
+        // or further bytes, so an idle-bound wrapper times out.
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    });
+    format!("http://{addr}")
+}
+
+/// Read and discard one HTTP request (headers + `Content-Length` body) off
+/// `socket`. Best-effort: any failure just returns, since an unread socket
+/// only matters if the socket is closed while it still matters.
+async fn read_request(socket: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::new();
+    let mut scratch = [0u8; 4096];
+    loop {
+        let n = match socket.read(&mut scratch).await {
+            Ok(0) => return,
+            Ok(n) => n,
+            Err(_) => return,
+        };
+        buf.extend_from_slice(&scratch[..n]);
+        if let Some(header_end) = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|pos| pos + 4)
+        {
+            let content_length = buf[..header_end]
+                .windows(15)
+                .position(|w| w.eq_ignore_ascii_case(b"\r\ncontent-length:"))
+                .map(|pos| {
+                    let rest = &buf[pos + 15..header_end];
+                    let end = rest
+                        .iter()
+                        .position(|b| !b.is_ascii_digit())
+                        .unwrap_or(rest.len());
+                    std::str::from_utf8(&rest[..end])
+                        .ok()
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            if buf.len() >= header_end + content_length {
+                return;
+            }
+        }
+    }
+}

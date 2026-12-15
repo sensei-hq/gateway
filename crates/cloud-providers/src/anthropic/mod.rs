@@ -6,7 +6,10 @@ use futures::Stream;
 use futures::stream::StreamExt;
 use reqwest::Client;
 
-use crate::base::{build_client, error_from_response, resolve_api_key};
+use crate::base::{
+    bounded_stream, build_client, build_streaming_client, error_from_response, resolve_api_key,
+    resolve_timeout,
+};
 use kernel::types::config::RouterConfig;
 use kernel::types::error::GatewayError;
 use kernel::types::io::{ChatRequest, ChatResponse};
@@ -236,7 +239,7 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
         // tool_calls. Passing `tools: Vec::new()` here previously made every
         // streamed tool turn answer with plain text and no tool calls.
         let body = AnthropicRequest {
-            model,
+            model: model.clone(),
             messages: build_messages(&req.messages),
             max_tokens: req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             system: extracted_system,
@@ -248,11 +251,24 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             tool_choice: req.tool_choice.as_ref().map(to_anthropic_tool_choice),
         };
 
+        // Per-call streaming client (gh#194): the resolved timeout bounds
+        // connect, first byte, and inter-chunk idle — never the whole
+        // stream. `self.client` stays for the unary path.
+        let timeout = resolve_timeout(config);
+        let client = build_streaming_client(config)?;
         let url = format!("{}/v1/messages", config.url.trim_end_matches('/'));
-        let response = apply_request_headers(self.client.post(&url), &api_key, config)
-            .json(&body)
-            .send()
-            .await?;
+        let response = tokio::time::timeout(
+            timeout,
+            apply_request_headers(client.post(&url), &api_key, config)
+                .json(&body)
+                .send(),
+        )
+        .await
+        .map_err(|_| GatewayError::Timeout {
+            adapter: "anthropic".into(),
+            model: model.clone(),
+            duration_ms: timeout.as_millis() as u64,
+        })??;
 
         let status = response.status();
 
@@ -292,7 +308,12 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             }
         });
 
-        Ok(Box::pin(stream))
+        Ok(bounded_stream(
+            Box::pin(stream),
+            timeout,
+            "anthropic",
+            &model,
+        ))
     }
 }
 

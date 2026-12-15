@@ -124,14 +124,7 @@ impl kernel::adapters::capability::ChatModel for TogetherAdapter {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, GatewayError>> + Send>>, GatewayError>
     {
         require_api_key(config)?;
-        openai_compat::chat_stream(
-            &self.client,
-            base_url(config),
-            DEFAULT_CHAT_MODEL,
-            config,
-            req,
-        )
-        .await
+        openai_compat::chat_stream(base_url(config), DEFAULT_CHAT_MODEL, config, req).await
     }
 }
 

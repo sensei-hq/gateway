@@ -19,10 +19,12 @@
 //! `/chat/completions`, `/images/generations`, etc.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use futures::StreamExt;
 
 use kernel::types::config::RouterConfig;
+use kernel::types::error::GatewayError;
 use kernel::types::io::{ChatRequest, ImageRequest};
 use kernel::types::request::{Message, MessageRole};
 
@@ -400,4 +402,105 @@ async fn together_stream_401_maps_to_authentication() {
     assert!(result.is_err(), "chat_stream() must surface auth failure");
     let err = result.err().unwrap();
     assert_authentication_error(&err);
+}
+
+// ---------------------------------------------------------------------------
+// Streaming timeouts (gh#194): a stream outliving the router timeout
+// completes; a stream that stalls after one chunk ends with Timeout.
+// ---------------------------------------------------------------------------
+
+fn sse_delta(text: &str) -> String {
+    format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":{text}}},\"finish_reason\":null}}]}}\n\n",
+        text = serde_json::to_string(text).expect("json string"),
+    )
+}
+
+fn sse_terminal() -> String {
+    concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}],",
+        "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n",
+        "data: [DONE]\n\n",
+    )
+    .to_string()
+}
+
+fn long_stream_parts() -> Vec<(Duration, String)> {
+    vec![
+        (Duration::ZERO, sse_delta("Hello")),
+        (Duration::from_millis(100), sse_delta(" ")),
+        (Duration::from_millis(100), sse_delta("world")),
+        (Duration::from_millis(100), sse_delta("!")),
+        (Duration::from_millis(100), sse_terminal()),
+    ]
+}
+
+fn stream_config(url: String, timeout_ms: u64) -> RouterConfig {
+    RouterConfig {
+        url,
+        api_key: Some("test-key".into()),
+        bearer_token: None,
+        api_key_env: None,
+        enabled: true,
+        timeout_ms: Some(timeout_ms),
+        headers: HashMap::new(),
+    }
+}
+
+/// gh#194 (a): chunks every 100ms for ~500ms total with `timeout_ms: 200`
+/// must COMPLETE — the old total client timeout cut the stream at 200ms.
+#[tokio::test]
+async fn together_stream_longer_than_total_timeout_completes() {
+    let url = common::spawn_sse_server(long_stream_parts(), true).await;
+    let config = stream_config(url, 200);
+    let adapter = TogetherAdapter::from_config(&config).unwrap();
+
+    let mut stream = adapter
+        .chat_stream(&config, &chat_request())
+        .await
+        .expect("stream opens");
+    let mut collected = String::new();
+    while let Some(result) = stream.next().await {
+        collected.push_str(
+            &result
+                .expect("every chunk must be Ok — the stream must outlive the 200ms total timeout")
+                .content,
+        );
+    }
+    assert_eq!(collected, "Hello world!");
+}
+
+/// gh#194 (b): one chunk then a stall longer than `timeout_ms` ends the
+/// stream with a Timeout error (fused — nothing after it).
+#[tokio::test]
+async fn together_stream_stall_yields_timeout_error() {
+    let parts = vec![(Duration::ZERO, sse_delta("Hello"))];
+    let url = common::spawn_sse_server(parts, false).await;
+    let config = stream_config(url, 200);
+    let adapter = TogetherAdapter::from_config(&config).unwrap();
+
+    let start = std::time::Instant::now();
+    let mut stream = adapter
+        .chat_stream(&config, &chat_request())
+        .await
+        .expect("stream opens");
+    let first = stream
+        .next()
+        .await
+        .expect("first chunk")
+        .expect("first chunk is Ok");
+    assert_eq!(first.content, "Hello");
+
+    match stream.next().await.expect("an item after the stall") {
+        Err(GatewayError::Timeout { duration_ms, .. }) => assert_eq!(duration_ms, 200),
+        other => panic!("expected GatewayError::Timeout after the stall, got {other:?}"),
+    }
+    assert!(
+        stream.next().await.is_none(),
+        "stream must end after the Timeout"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "stall timeout must fire promptly"
+    );
 }

@@ -27,7 +27,10 @@ use futures::{Stream, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::base::{build_client, error_from_response, resolve_api_key};
+use crate::base::{
+    bounded_stream, build_client, build_streaming_client, error_from_response, resolve_api_key,
+    resolve_timeout,
+};
 use kernel::types::config::RouterConfig;
 use kernel::types::cost::TokenUsage;
 use kernel::types::error::GatewayError;
@@ -759,8 +762,12 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
             tool_config,
         };
 
-        let mut request = self
-            .client
+        // Per-call streaming client (gh#194): the resolved timeout bounds
+        // connect, first byte, and inter-chunk idle — never the whole
+        // stream. `self.client` stays for the unary path.
+        let timeout = resolve_timeout(config);
+        let client = build_streaming_client(config)?;
+        let mut request = client
             .post(&url)
             .header("x-goog-api-key", &api_key)
             .header("content-type", "application/json")
@@ -769,7 +776,13 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
             request = request.header(k.as_str(), v.as_str());
         }
 
-        let response = request.send().await?;
+        let response = tokio::time::timeout(timeout, request.send())
+            .await
+            .map_err(|_| GatewayError::Timeout {
+                adapter: ADAPTER_ID.into(),
+                model: model.clone(),
+                duration_ms: timeout.as_millis() as u64,
+            })??;
         let status = response.status();
         if !status.is_success() {
             return Err(error_from_response(ADAPTER_ID, response).await);
@@ -790,7 +803,12 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
             })
             .flatten();
 
-        Ok(Box::pin(stream))
+        Ok(bounded_stream(
+            Box::pin(stream),
+            timeout,
+            ADAPTER_ID,
+            &model,
+        ))
     }
 }
 
