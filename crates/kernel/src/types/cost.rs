@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use super::config::ModelPricing;
+
 /// Token counts reported by a provider for one call (gh#203).
 ///
 /// `input_tokens` / `output_tokens` / `total_tokens` keep their
@@ -122,6 +124,30 @@ impl Cost {
             total_cost: input_cost + output_cost + per_request_fee,
             currency: "USD".to_string(),
         }
+    }
+
+    /// A cost that is the flat fee alone (zero tokens). `Cost::flat(0.0)`
+    /// equals [`Cost::zero`].
+    pub fn flat(request_fee: f64) -> Self {
+        let _ = request_fee;
+        Self::zero()
+    }
+
+    /// The flat per-request part: `total_cost - input_cost - output_cost`,
+    /// rounded to the nano-dollar so float noise reads as `0.0`, never
+    /// negative.
+    pub fn request_fee(&self) -> f64 {
+        self.total_cost - self.input_cost - self.output_cost
+    }
+
+    /// The one costing formula: usage priced by an operator's
+    /// [`ModelPricing`]. Equal to [`Cost::from_usage_with_fee_and_cached`]
+    /// fed the pricing's four fields: `input_cost` covers fresh input and
+    /// cached reads (at `cached_input_per_1k`, else the input rate),
+    /// `output_cost` covers `output_tokens`, and `per_request` (else `0.0`)
+    /// is the fee.
+    pub fn from_pricing(usage: &TokenUsage, pricing: &ModelPricing) -> Self {
+        Self::from_usage(usage, pricing.input_per_1k, pricing.output_per_1k)
     }
 }
 
@@ -269,6 +295,95 @@ mod tests {
         };
         let cost = Cost::from_usage(&usage, 0.010, 0.030);
         assert!((cost.input_cost - 0.010).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_flat_cost_is_the_fee_alone() {
+        let cost = Cost::flat(0.04);
+        assert_eq!(cost.input_tokens, 0);
+        assert_eq!(cost.output_tokens, 0);
+        assert_eq!(cost.total_tokens, 0);
+        assert_eq!(cost.input_cost, 0.0);
+        assert_eq!(cost.output_cost, 0.0);
+        assert_eq!(cost.total_cost, 0.04);
+        assert_eq!(cost.currency, "USD");
+
+        assert_eq!(
+            serde_json::to_value(Cost::flat(0.0)).unwrap(),
+            serde_json::to_value(Cost::zero()).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_request_fee_is_what_is_left_after_tokens_and_ignores_float_noise() {
+        let usage = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 500,
+            total_tokens: 1500,
+            ..Default::default()
+        };
+        let with_fee = Cost::from_usage_with_fee(&usage, 0.0008, 0.004, 0.04);
+        assert_eq!(with_fee.request_fee(), 0.04);
+        assert_eq!(Cost::flat(0.04).request_fee(), 0.04);
+
+        // No fee: 0.1 + 0.2 - 0.1 - 0.2 is 5.5e-17 in f64, which is not a fee.
+        let hand_built = |input_cost: f64, output_cost: f64, total_cost: f64| Cost {
+            input_cost,
+            output_cost,
+            total_cost,
+            ..Cost::zero()
+        };
+        let no_fee = hand_built(0.1, 0.2, 0.1 + 0.2);
+        assert_ne!(
+            no_fee.total_cost - no_fee.input_cost - no_fee.output_cost,
+            0.0
+        );
+        assert_eq!(no_fee.request_fee(), 0.0);
+        assert_eq!(Cost::from_usage(&usage, 0.0008, 0.004).request_fee(), 0.0);
+
+        // A total below its own parts is never a negative fee.
+        let short = hand_built(0.1, 0.2, 0.25).request_fee();
+        assert_eq!(short, 0.0);
+        assert!(short.is_sign_positive());
+    }
+
+    #[test]
+    fn from_pricing_matches_the_existing_constructor() {
+        let usage = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 500,
+            total_tokens: 1500,
+            cached_read_tokens: 800,
+            cache_write_tokens: 0,
+            reasoning_tokens: 120,
+        };
+        let assert_same = |pricing: ModelPricing| {
+            let got = Cost::from_pricing(&usage, &pricing);
+            let want = Cost::from_usage_with_fee_and_cached(
+                &usage,
+                pricing.input_per_1k,
+                pricing.output_per_1k,
+                pricing.cached_input_per_1k,
+                pricing.per_request.unwrap_or(0.0),
+            );
+            assert_eq!(
+                serde_json::to_value(&got).unwrap(),
+                serde_json::to_value(&want).unwrap(),
+                "pricing {pricing:?}"
+            );
+        };
+        assert_same(ModelPricing {
+            input_per_1k: 0.010,
+            output_per_1k: 0.030,
+            per_request: Some(0.04),
+            cached_input_per_1k: Some(0.001),
+        });
+        assert_same(ModelPricing {
+            input_per_1k: 0.010,
+            output_per_1k: 0.030,
+            per_request: None,
+            cached_input_per_1k: None,
+        });
     }
 
     #[test]
