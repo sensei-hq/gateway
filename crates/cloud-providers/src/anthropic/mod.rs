@@ -6,7 +6,7 @@ use futures::Stream;
 use futures::stream::StreamExt;
 use reqwest::Client;
 
-use crate::base::{build_client, error_from_response, resolve_api_key};
+use crate::base::{build_client, error_from_response, is_bearer_router, resolve_api_key};
 use kernel::types::config::RouterConfig;
 use kernel::types::error::GatewayError;
 use kernel::types::io::{ChatRequest, ChatResponse};
@@ -43,8 +43,9 @@ const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
 /// outbound request builder.
 ///
 /// The auth header depends on the credential kind (F3 OAuth — per the kernel credentials-channel
-/// contract): an OAuth-marked value (`oauth:<token>`) is sent as `Authorization: Bearer <token>`
-/// plus the [`ANTHROPIC_BETA_HEADER`] oauth marker; a plain api_key goes in `x-api-key`.
+/// contract): an OAuth-marked value (`oauth:<token>`) or a bearer-kind router's resolved token
+/// is sent as `Authorization: Bearer <token>` plus the [`ANTHROPIC_BETA_HEADER`] oauth marker;
+/// a plain api_key goes in `x-api-key`.
 ///
 /// `anthropic-version` (and, in OAuth mode, `anthropic-beta`) default here but an operator can
 /// override via `config.headers`; the resolved value wins and is skipped during the
@@ -63,7 +64,9 @@ fn apply_request_headers(
     let mut builder = builder
         .header(ANTHROPIC_VERSION_HEADER, anthropic_version)
         .header("content-type", "application/json");
-    let oauth_mode = match kernel::oauth_token(credential) {
+    let bearer_token =
+        kernel::oauth_token(credential).or_else(|| is_bearer_router(config).then_some(credential));
+    let oauth_mode = match bearer_token {
         Some(token) => {
             let beta = config
                 .headers
@@ -386,10 +389,9 @@ mod tests {
 
     #[test]
     fn apply_request_headers_uses_bearer_for_a_bearer_kind_router() {
-        // A bearer-kind router (bearer_token set — e.g. a subscription
-        // credential the daemon resolved into the bearer slot) sends
-        // Authorization: Bearer + the oauth beta marker even though the
-        // token carries no oauth: marker, and never falls back to x-api-key.
+        // A bearer-kind router (bearer_token set: a subscription credential
+        // the daemon resolved into the bearer slot) sends the OAuth shape
+        // even without the oauth: marker, and never falls back to x-api-key.
         let mut config = config_with_headers(std::collections::HashMap::new());
         config.bearer_token = Some("tok-sub".to_string());
         let credential = resolve_api_key(&config).expect("bearer resolves");
@@ -405,7 +407,10 @@ mod tests {
             h.get("x-api-key").is_none(),
             "bearer-kind must not send x-api-key"
         );
-        assert_eq!(h.get("authorization").unwrap(), "Bearer [REDACTED]");
+        assert_eq!(
+            h.get("authorization").unwrap().to_str().unwrap(),
+            "Bearer tok-sub"
+        );
         assert_eq!(h.get("anthropic-beta").unwrap(), ANTHROPIC_OAUTH_BETA);
     }
 
