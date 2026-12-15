@@ -32,6 +32,23 @@ pub enum McpError {
 
 type McpResult<T> = Result<T, McpError>;
 
+/// The server's error text for an `isError` tool result: the `text` items of
+/// `content`, joined; falls back to the whole result when it has none.
+fn tool_error_text(result: &Value) -> String {
+    result
+        .get("content")
+        .and_then(|c| c.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| result.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToolInfo {
     pub name: String,
@@ -50,6 +67,13 @@ struct JsonRpcRequest {
     method: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     params: Option<Value>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcNotification {
+    jsonrpc: &'static str,
+    method: String,
+    params: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,11 +113,27 @@ impl McpClient {
                 serde_json::json!({
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "sensei-mcp-client", "version": "0.14.0"}
+                    "clientInfo": {"name": "sensei-mcp-client", "version": env!("CARGO_PKG_VERSION")}
                 }),
             )
             .await?;
+        client
+            .notify("notifications/initialized", serde_json::json!({}))
+            .await?;
         Ok(client)
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) -> McpResult<()> {
+        let n = JsonRpcNotification {
+            jsonrpc: "2.0",
+            method: method.to_string(),
+            params,
+        };
+        let mut line = serde_json::to_string(&n)?;
+        line.push('\n');
+        self.stdin.write_all(line.as_bytes()).await?;
+        self.stdin.flush().await?;
+        Ok(())
     }
 
     async fn request(&mut self, method: &str, params: Value) -> McpResult<Value> {
@@ -109,30 +149,51 @@ impl McpClient {
         line.push('\n');
         self.stdin.write_all(line.as_bytes()).await?;
         self.stdin.flush().await?;
-        let mut resp = String::new();
-        let n = self.stdout.read_line(&mut resp).await?;
-        if n == 0 {
-            return Err(McpError::Protocol("server closed stdout".into()));
+        // Read until the response carrying THIS id arrives. Server notifications
+        // (no id) and stray plain-text log lines before it are skipped.
+        loop {
+            let mut resp = String::new();
+            let n = self.stdout.read_line(&mut resp).await?;
+            if n == 0 {
+                return Err(McpError::Protocol("server closed stdout".into()));
+            }
+            let parsed: JsonRpcResponse = match serde_json::from_str(&resp) {
+                Ok(p) => p,
+                // Not JSON-RPC (plain-text log line): keep waiting.
+                Err(_) => continue,
+            };
+            if parsed.id.as_ref().and_then(|v| v.as_u64()) != Some(id) {
+                // A notification or an unrelated message: keep waiting.
+                continue;
+            }
+            if let Some(err) = parsed.error {
+                return Err(McpError::Rpc(err.to_string()));
+            }
+            match parsed.result {
+                Some(r) => return Ok(r),
+                None => return Err(McpError::Protocol("response without result".into())),
+            }
         }
-        let parsed: JsonRpcResponse = serde_json::from_str(&resp)?;
-        if parsed.id.as_ref().is_some_and(|v| v.as_u64() != Some(id)) {
-            return Err(McpError::Protocol(format!(
-                "response id mismatch: expected {id}, got {parsed:?}"
-            )));
-        }
-        if let Some(err) = parsed.error {
-            return Err(McpError::Rpc(err.to_string()));
-        }
-        parsed
-            .result
-            .ok_or_else(|| McpError::Protocol("response without result".into()))
     }
 
     pub async fn list_tools(&mut self) -> McpResult<Vec<McpToolInfo>> {
-        let result = self.request("tools/list", serde_json::json!({})).await?;
-        Ok(serde_json::from_value(
-            result.get("tools").cloned().unwrap_or(Value::Null),
-        )?)
+        let mut tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let params = match &cursor {
+                Some(c) => serde_json::json!({"cursor": c}),
+                None => serde_json::json!({}),
+            };
+            let result = self.request("tools/list", params).await?;
+            let page: Vec<McpToolInfo> =
+                serde_json::from_value(result.get("tools").cloned().unwrap_or(Value::Null))?;
+            tools.extend(page);
+            match result.get("nextCursor").and_then(|v| v.as_str()) {
+                Some(c) => cursor = Some(c.to_string()),
+                None => break,
+            }
+        }
+        Ok(tools)
     }
 
     pub async fn call(&mut self, name: &str, arguments: Value) -> McpResult<Value> {
@@ -142,6 +203,9 @@ impl McpClient {
                 serde_json::json!({"name": name, "arguments": arguments}),
             )
             .await?;
+        if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+            return Err(McpError::Rpc(tool_error_text(&result)));
+        }
         Ok(result.get("content").cloned().unwrap_or(result))
     }
 
