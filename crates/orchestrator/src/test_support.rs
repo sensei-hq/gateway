@@ -714,6 +714,9 @@ pub async fn decision_gateway(choice: &str) -> (Gateway, DecisionLog) {
                 input_tokens: 70,
                 output_tokens: 0,
                 total_tokens: 70,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
         }))
         .await;
@@ -1076,6 +1079,8 @@ impl ChatModel for ClampObservingAdapter {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: req.cacheable,
+                thinking: req.thinking.clone(),
             }),
         );
         if req.max_tokens.is_some_and(|m| m > self.max_output) {
@@ -1100,6 +1105,9 @@ impl ChatModel for ClampObservingAdapter {
                 input_tokens: self.input_tokens,
                 output_tokens,
                 total_tokens: self.input_tokens.saturating_add(output_tokens),
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
             model: req.model.clone(),
             finish_reason: None,
@@ -1247,6 +1255,9 @@ impl gateway::adapters::capability::EmbedModel for MeteredEmbedAdapter {
                 input_tokens: self.total_tokens,
                 output_tokens: 0,
                 total_tokens: self.total_tokens,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
             degraded: false,
         })
@@ -1326,6 +1337,8 @@ impl ChatModel for ScriptedAdapter {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: req.cacheable,
+                thinking: req.thinking.clone(),
             }),
         );
         self.tool_names
@@ -1792,6 +1805,8 @@ pub async fn gated_gateway() -> Gateway {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -1848,6 +1863,8 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,

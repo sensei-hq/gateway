@@ -131,6 +131,16 @@ The typed request/response structs mirror each `Payload` variant — e.g.
 images, keep_alive }` / `DecisionResponse { answers, usage, model, degraded }`; and so
 on for STT, TTS, image, and video.
 
+`ChatRequest` also carries two optional prompt knobs (gh#203): `cacheable: bool`
+(request the provider cache the prompt prefix — Anthropic wires `cache_control`;
+OpenAI-compatible endpoints cache automatically) and `thinking: Option<ThinkingConfig>`
+(`Budget { budget_tokens }` → Anthropic extended thinking / Gemini `thinkingBudget`;
+`Effort { effort }` → OpenAI `reasoning_effort`). An adapter that cannot honour a
+requested knob parses it without effect and records the loss on
+`ChatResponse.degraded` — never silently dropped. Usage breakdowns carried on
+`ChatResponse.usage` (`cached_read_tokens`, `cache_write_tokens`, `reasoning_tokens`)
+are documented in [Budget & Cost](../governance/budget-and-cost.md).
+
 **Boundary translation lives in the engine**, not in adapters or consumers:
 
 - **In:** `InferenceRequest` → extract `Payload` → build the typed request,

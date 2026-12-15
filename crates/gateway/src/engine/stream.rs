@@ -434,10 +434,11 @@ impl super::Gateway {
                                         .as_ref()
                                         .zip(candidate.model_config.pricing.as_ref())
                                         .map(|(u, p)| {
-                                            Cost::from_usage_with_fee(
+                                            Cost::from_usage_with_fee_and_cached(
                                                 u,
                                                 p.input_per_1k,
                                                 p.output_per_1k,
+                                                p.cached_input_per_1k,
                                                 p.per_request.unwrap_or(0.0),
                                             )
                                             .total_cost
@@ -527,10 +528,11 @@ impl super::Gateway {
                         .pricing
                         .as_ref()
                         .map(|p| {
-                            Cost::from_usage_with_fee(
+                            Cost::from_usage_with_fee_and_cached(
                                 &tokens,
                                 p.input_per_1k,
                                 p.output_per_1k,
+                                p.cached_input_per_1k,
                                 p.per_request.unwrap_or(0.0),
                             )
                             .total_cost

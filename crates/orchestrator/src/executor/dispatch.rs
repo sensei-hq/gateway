@@ -1874,6 +1874,8 @@ impl orchestrator_core::ModelDispatch for SelectorDispatch<'_> {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,

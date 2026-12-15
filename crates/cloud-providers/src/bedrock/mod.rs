@@ -178,6 +178,15 @@ impl BedrockAdapter {
 // Capability traits (target model). Traits + RegisterInto referenced by full path.
 // ---------------------------------------------------------------------------
 
+/// Whether the request asked for a cache/thinking mode the Converse
+/// wire shape cannot honour (gh#203) — the caller records it on the
+/// response's `degraded` flag instead of silently dropping it. The
+/// Converse token-usage shape carries no cached or thinking token
+/// counts, and there is no request knob for either.
+fn cache_thinking_loss(req: &ChatRequest) -> bool {
+    req.cacheable || req.thinking.is_some()
+}
+
 impl kernel::adapters::capability::Model for BedrockAdapter {
     fn id(&self) -> &str {
         ADAPTER_ID
@@ -249,6 +258,11 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
             input_tokens: u.input_tokens.max(0) as u32,
             output_tokens: u.output_tokens.max(0) as u32,
             total_tokens: u.total_tokens.max(0) as u32,
+            // gh#203: the Converse usage shape has no cached or
+            // thinking counts — reported as zero, never fabricated.
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         });
         // gh#202: normalise the wire `stop_reason` (`end_turn`/`max_tokens`/
         // `tool_use`/`content_filtered`…) so a token-cap truncation is
@@ -268,7 +282,9 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
             usage,
             model: Some(model_id),
             finish_reason,
-            degraded: false,
+            // gh#203: cache/thinking requests have no Converse wire
+            // equivalent — recorded rather than silently dropped.
+            degraded: cache_thinking_loss(req),
         })
     }
 
@@ -382,6 +398,9 @@ impl kernel::adapters::capability::EmbedModel for BedrockAdapter {
             input_tokens: n,
             output_tokens: 0,
             total_tokens: n,
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         });
 
         Ok(EmbedResponse {
@@ -602,6 +621,49 @@ fn apply_config<T, E, B>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kernel::types::request::ThinkingConfig;
+
+    #[test]
+    fn cache_and_thinking_requests_record_capability_loss() {
+        // gh#203: the Converse SDK usage shape carries no cached or
+        // thinking token counts, and there is no request knob for
+        // either — both are parsed without effect but recorded.
+        let base = ChatRequest {
+            model: None,
+            messages: Vec::new(),
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        };
+        assert!(!cache_thinking_loss(&base));
+        let cacheable = ChatRequest {
+            cacheable: true,
+            ..base.clone()
+        };
+        assert!(cache_thinking_loss(&cacheable));
+        let budget = ChatRequest {
+            thinking: Some(ThinkingConfig::Budget {
+                budget_tokens: 1024,
+            }),
+            ..base.clone()
+        };
+        assert!(cache_thinking_loss(&budget));
+        let effort = ChatRequest {
+            thinking: Some(ThinkingConfig::Effort {
+                effort: kernel::types::request::ReasoningEffort::High,
+            }),
+            ..base
+        };
+        assert!(cache_thinking_loss(&effort));
+    }
 
     // -----------------------------------------------------------------
     // Embeddings

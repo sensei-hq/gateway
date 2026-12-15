@@ -95,6 +95,8 @@ fn chat_request() -> InferenceRequest {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         auth: None,
@@ -177,6 +179,8 @@ fn priced_chat_request() -> InferenceRequest {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         auth: None,
@@ -213,6 +217,9 @@ impl crate::adapters::capability::ChatModel for UsageAdapter {
                 input_tokens: 1000,
                 output_tokens: 500,
                 total_tokens: 1500,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
             model: Some("priced".to_string()),
             finish_reason: None,
@@ -339,6 +346,8 @@ async fn chain_selection_injects_resolved_api_model_id() {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         auth: None,
@@ -379,6 +388,70 @@ async fn execute_fills_actual_cost_from_usage_and_pricing() {
     assert_eq!(cost.input_tokens, 1000);
     // The recorded attempt carries the same dollar cost.
     assert_eq!(response.attempts[0].cost, Some(cost.total_cost));
+}
+
+/// Chat adapter reporting 1000 input (800 cached) / 500 output, so callers
+/// can assert the cached-read price flows into `actual_cost` (gh#203).
+struct CachedUsageAdapter;
+impl crate::adapters::capability::Model for CachedUsageAdapter {
+    fn id(&self) -> &str {
+        "priced"
+    }
+}
+#[async_trait::async_trait]
+impl crate::adapters::capability::ChatModel for CachedUsageAdapter {
+    async fn chat(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+        Ok(crate::types::io::ChatResponse {
+            content: Some("ok".to_string()),
+            tool_calls: Vec::new(),
+            usage: Some(TokenUsage {
+                input_tokens: 1000,
+                output_tokens: 500,
+                total_tokens: 1500,
+                cached_read_tokens: 800,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+            }),
+            model: Some("priced".to_string()),
+            finish_reason: None,
+            degraded: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn execute_prices_cached_reads_at_the_cached_rate() {
+    let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
+    let mut config = priced_gateway_config();
+    // Cached reads at 1/8 of the input rate: 0.0001 vs 0.0008.
+    config.models.get_mut("priced").unwrap().pricing = Some(ModelPricing {
+        input_per_1k: 0.0008,
+        output_per_1k: 0.004,
+        per_request: None,
+        cached_input_per_1k: Some(0.0001),
+    });
+    let gw = Gateway::new(config, AdapterRegistry::new(), cb);
+    gw.adapters
+        .register_chat(Arc::new(CachedUsageAdapter))
+        .await;
+
+    let response = gw.execute(&priced_chat_request()).await.unwrap();
+
+    // input: 200 fresh * 0.0008 + 800 cached * 0.0001 = 0.00024
+    // output: 500 * 0.004 = 0.002; total = 0.00224
+    let cost = response
+        .actual_cost
+        .expect("actual_cost should price cached reads at the cached rate");
+    assert!(
+        (cost.total_cost - 0.00224).abs() < 1e-9,
+        "got {}",
+        cost.total_cost
+    );
+    assert_eq!(cost.input_tokens, 1000);
 }
 
 #[tokio::test]
@@ -981,6 +1054,8 @@ async fn execute_no_candidates_errors() {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         auth: None,
@@ -1108,6 +1183,8 @@ async fn execute_with_direct_model() {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         auth: None,
@@ -3351,6 +3428,9 @@ impl crate::adapters::capability::ChatModel for FakeStreamer {
                     input_tokens: 1000,
                     output_tokens: 500,
                     total_tokens: 1500,
+                    cached_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: 0,
                 }),
                 tool_calls: Vec::new(),
             }),
@@ -3506,6 +3586,9 @@ impl crate::adapters::capability::ChatModel for WholeCallDelayAdapter {
                 input_tokens: 1000,
                 output_tokens: SPLIT_DELAY_OUTPUT_TOKENS,
                 total_tokens: 1500,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
             model: Some(self.id.clone()),
             finish_reason: None,
@@ -3594,6 +3677,9 @@ impl crate::adapters::capability::ChatModel for SplitDelayStreamer {
                     input_tokens: 1000,
                     output_tokens: SPLIT_DELAY_OUTPUT_TOKENS,
                     total_tokens: 1500,
+                    cached_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: 0,
                 }),
                 tool_calls: Vec::new(),
             });
@@ -3719,6 +3805,9 @@ impl crate::adapters::capability::ChatModel for FakeStreamMidFailerWithUsage {
                     input_tokens: 100,
                     output_tokens: 50,
                     total_tokens: 150,
+                    cached_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: 0,
                 }),
                 tool_calls: Vec::new(),
             });
@@ -3831,6 +3920,8 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         auth: None,
@@ -6737,6 +6828,8 @@ fn schema_heavy_chat_payload() -> Payload {
         top_p: None,
         stop: Vec::new(),
         seed: None,
+        cacheable: false,
+        thinking: None,
     };
     assert!(
         estimate_input_tokens(&payload) < 8_192,
@@ -6770,6 +6863,8 @@ fn chat_request_of_length(bytes: usize) -> InferenceRequest {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         },
         ..chat_request()
     }
@@ -7164,6 +7259,8 @@ async fn a_mid_stream_failure_is_recorded_as_a_failure() {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         auth: None,
@@ -7274,6 +7371,8 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         auth: None,
@@ -7757,6 +7856,8 @@ fn mid_chat_request() -> InferenceRequest {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         auth: None,

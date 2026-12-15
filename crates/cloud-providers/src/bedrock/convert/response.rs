@@ -87,6 +87,11 @@ pub(crate) fn chunk_from_event(
                 input_tokens: u.input_tokens.max(0) as u32,
                 output_tokens: u.output_tokens.max(0) as u32,
                 total_tokens: u.total_tokens.max(0) as u32,
+                // gh#203: the Converse usage shape has no cached or
+                // thinking counts — reported as zero, never fabricated.
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
             tool_calls: Vec::new(),
         }),

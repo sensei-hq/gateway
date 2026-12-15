@@ -267,6 +267,9 @@ async fn a_money_capped_map_fanout_dispatches_one_child_before_the_gate_fires() 
             input_tokens: 10,
             output_tokens: 100,
             total_tokens: 110,
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         }),
         std::time::Duration::from_millis(20),
     )
@@ -303,6 +306,9 @@ async fn the_react_turn_and_map_item_producers_journal_their_cost() {
         input_tokens: 10,
         output_tokens: 100,
         total_tokens: 110,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     };
     let with_usage = |mut r: kernel::types::io::ChatResponse| {
         r.usage = Some(usage.clone());
@@ -622,6 +628,9 @@ impl gateway::adapters::capability::ChatModel for RaisingMidDriveAdapter {
                 input_tokens: 10,
                 output_tokens: 100,
                 total_tokens: 110,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
             model: req.model.clone(),
             finish_reason: None,
@@ -690,6 +699,9 @@ async fn an_uncosted_response_fails_the_node_under_a_money_cap() {
         input_tokens: 10,
         output_tokens: 100,
         total_tokens: 110,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     }))
     .await;
     price_single_chain(&gateway, -10.0, OUT_PER_1K).await;
@@ -773,6 +785,9 @@ fn priced_usage() -> kernel::types::cost::TokenUsage {
         input_tokens: 10,
         output_tokens: 100,
         total_tokens: 110,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     }
 }
 

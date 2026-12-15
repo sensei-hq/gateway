@@ -111,6 +111,8 @@ async fn main() {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         auth: None,

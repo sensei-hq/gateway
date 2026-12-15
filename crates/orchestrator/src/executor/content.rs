@@ -406,6 +406,9 @@ mod cost_tests {
             input_tokens: 10,
             output_tokens: 100,
             total_tokens: 110,
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         };
         let priced = Cost::from_usage(&usage, 0.1, 0.2);
         assert!(

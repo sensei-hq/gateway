@@ -45,17 +45,19 @@ Option<ModelPricing>`.
 
 ```rust
 pub struct ModelPricing {
-    pub input_per_1k: f64,          // USD per 1,000 input tokens
-    pub output_per_1k: f64,         // USD per 1,000 output tokens
-    pub per_request: Option<f64>,   // USD flat fee per request (optional)
+    pub input_per_1k: f64,              // USD per 1,000 input tokens
+    pub output_per_1k: f64,             // USD per 1,000 output tokens
+    pub per_request: Option<f64>,       // USD flat fee per request (optional)
+    pub cached_input_per_1k: Option<f64>, // USD per 1,000 CACHED input tokens (optional)
 }
 ```
 
 - `input_per_1k` / `output_per_1k` are the per-1,000-token rates used by every cost
   calculation.
-- `per_request` is an optional flat per-request fee. **Caveat:** no code in the crate
-  currently reads `per_request` — neither `estimate_cost` nor `Cost::from_usage` add
-  it in. It is a defined-but-unused field today (see §7).
+- `per_request` is an optional flat per-request fee, added by both the budget
+  estimate and `actual_cost` (`Cost::from_usage_with_fee_and_cached`).
+- `cached_input_per_1k` (gh#203) prices the cached-read portion of `TokenUsage`
+  (see §4). When `None`, cached reads bill at the full input rate.
 - A model with `pricing: None` is treated as **free**: cost estimation yields no
   estimate and the budget check is skipped for it (see §5).
 
@@ -190,11 +192,22 @@ pub struct TokenUsage {
     pub input_tokens: u32,
     pub output_tokens: u32,
     pub total_tokens: u32,
+    pub cached_read_tokens: u32,   // input served from the prompt cache (subset of input)
+    pub cache_write_tokens: u32,   // input written into the prompt cache (NOT in input)
+    pub reasoning_tokens: u32,     // thinking/reasoning tokens, where reported
 }
 ```
 
 The raw token counts reported by a provider. Derives `Default` (all zero). Carried on
-`InferenceResponse.usage` and `StreamChunk.usage`.
+`InferenceResponse.usage` and `StreamChunk.usage`. The breakdown fields (gh#203) are
+populated where the provider reports them — OpenAI (`prompt_tokens_details.cached_tokens`,
+`completion_tokens_details.reasoning_tokens`), Anthropic (`cache_read_input_tokens` /
+`cache_creation_input_tokens`), Gemini (`cachedContentTokenCount` / `thoughtsTokenCount`) —
+and `0` where it reports nothing (Bedrock's Converse usage shape has no such counts).
+`input_tokens` **includes** cached reads on every adapter (Anthropic reports them
+separately, so the adapter folds them in); cache writes sit outside `input_tokens`;
+reasoning rides inside `output_tokens` where the provider counts it there. Old wire
+JSON without the breakdown fields still deserializes (each defaults to `0`).
 
 ### `Cost`
 
@@ -210,10 +223,11 @@ pub struct Cost {
 }
 ```
 
-The **actual** post-response cost. Two constructors:
+The **actual** post-response cost. Constructors:
 
 - `Cost::zero()` — all counts and costs `0`, `currency = "USD"`.
-- `Cost::from_usage(usage: &TokenUsage, input_per_1k, output_per_1k)`:
+- `Cost::from_usage(usage: &TokenUsage, input_per_1k, output_per_1k)` (and
+  `from_usage_with_fee`, which adds the flat `per_request` fee):
 
   ```text
   input_cost  = (usage.input_tokens  as f64 / 1000.0) * input_per_1k
@@ -222,7 +236,21 @@ The **actual** post-response cost. Two constructors:
   ```
 
   Unlike `estimate_cost`, this uses the **actual** `output_tokens`, not a maximum.
-  `currency` is `"USD"`. (`per_request` is not applied here either.)
+  `currency` is `"USD"`.
+
+- `Cost::from_usage_with_cached(usage, input_per_1k, output_per_1k, cached_per_1k)`
+  (and `from_usage_with_fee_and_cached`, which adds the fee) — gh#203. Cached reads
+  are priced at the cached rate instead of the full input rate:
+
+  ```text
+  input_cost = ((input − cached_read) / 1000) * input_per_1k
+             + (cached_read / 1000) * cached_per_1k   (saturating sub)
+  ```
+
+  A `None` cached rate bills cached reads at the full input rate (the old formula).
+  Cache writes carry no rate of their own and stay unbilled, exactly as before.
+  The engine passes `pricing.cached_input_per_1k` here for `actual_cost` on both
+  the unary and streaming paths.
 
 Carried on `InferenceResponse.actual_cost: Option<Cost>`.
 

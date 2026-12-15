@@ -18,8 +18,8 @@ use kernel::types::request::{Message, MessageRole, StreamChunk};
 mod convert;
 use convert::{
     AnthropicRequest, AnthropicResponse, AnthropicStreamState, build_messages, build_tools,
-    extract_system, extract_text, extract_tool_calls, process_stream_bytes,
-    to_anthropic_tool_choice, usage_from_anthropic,
+    cache_thinking_loss, extract_system, extract_text, extract_tool_calls, process_stream_bytes,
+    to_anthropic_thinking, to_anthropic_tool_choice, usage_from_anthropic,
 };
 
 // ---------------------------------------------------------------------------
@@ -164,7 +164,7 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
 
         let body = AnthropicRequest {
             model: model.clone(),
-            messages: build_messages(&req.messages),
+            messages: build_messages(&req.messages, req.cacheable),
             max_tokens: req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             system: extracted_system,
             temperature: req.temperature,
@@ -173,6 +173,7 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             stream: false,
             tools: build_tools(&req.tools),
             tool_choice: req.tool_choice.as_ref().map(to_anthropic_tool_choice),
+            thinking: to_anthropic_thinking(&req.thinking),
         };
 
         let url = format!("{}/v1/messages", config.url.trim_end_matches('/'));
@@ -214,7 +215,10 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             usage: Some(usage),
             model: Some(model),
             finish_reason,
-            degraded: false,
+            // gh#203: an effort-mode think request has no wire
+            // equivalent here — the reply is complete, but the loss is
+            // recorded rather than silently dropped.
+            degraded: cache_thinking_loss(req),
         })
     }
 
@@ -245,9 +249,12 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
         // accumulates `input_json_delta` fragments into StreamChunk
         // tool_calls. Passing `tools: Vec::new()` here previously made every
         // streamed tool turn answer with plain text and no tool calls.
+        // NOTE (gh#203): streamed chunks carry no capability-loss channel,
+        // so an unhonoured effort-mode think request is unmarked here.
+        // The unary `chat` path records it.
         let body = AnthropicRequest {
             model: model.clone(),
-            messages: build_messages(&req.messages),
+            messages: build_messages(&req.messages, req.cacheable),
             max_tokens: req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             system: extracted_system,
             temperature: req.temperature,
@@ -256,6 +263,7 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             stream: true,
             tools: build_tools(&req.tools),
             tool_choice: req.tool_choice.as_ref().map(to_anthropic_tool_choice),
+            thinking: to_anthropic_thinking(&req.thinking),
         };
 
         // Per-call streaming client (gh#194): the resolved timeout bounds
@@ -477,6 +485,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
 
         let response = adapter.chat(&config, &req).await.unwrap();

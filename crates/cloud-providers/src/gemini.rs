@@ -147,6 +147,12 @@ struct GeminiGenerationConfig {
 }
 
 #[derive(Debug, Serialize)]
+struct GeminiThinkingConfig {
+    #[serde(rename = "thinkingBudget")]
+    thinking_budget: u32,
+}
+
+#[derive(Debug, Serialize)]
 struct GeminiToolConfig {
     #[serde(rename = "functionCallingConfig")]
     function_calling_config: GeminiFunctionCallingConfig,
@@ -166,6 +172,10 @@ struct GeminiChatRequest {
     system_instruction: Option<GeminiSystemInstruction>,
     #[serde(rename = "generationConfig", skip_serializing_if = "Option::is_none")]
     generation_config: Option<GeminiGenerationConfig>,
+    /// Extended thinking budget (gh#203): top-level GenerateContent
+    /// field, sibling of `generationConfig`.
+    #[serde(rename = "thinkingConfig", skip_serializing_if = "Option::is_none")]
+    thinking_config: Option<GeminiThinkingConfig>,
     /// Tool definitions for this turn. Gemini wraps function lists
     /// inside `{functionDeclarations: [...]}` envelopes — typically
     /// one envelope per request. We always emit a single envelope.
@@ -193,12 +203,18 @@ fn to_tool_config(choice: &kernel::types::request::ToolChoice) -> GeminiToolConf
     }
 }
 
-/// Build `(generation_config, tool_config)` from a `ChatRequest`, including
-/// structured output and sampling (gh#97).
+/// Build `(generation_config, tool_config, thinking_config)` from a
+/// `ChatRequest`, including structured output and sampling (gh#97).
+/// `thinking_config` is a top-level GenerateContent field (not inside
+/// `generation_config`), mapped from [`ThinkingConfig::Budget`] (gh#203).
 fn build_gemini_configs(
     req: &ChatRequest,
-) -> (Option<GeminiGenerationConfig>, Option<GeminiToolConfig>) {
-    use kernel::types::request::ResponseFormat;
+) -> (
+    Option<GeminiGenerationConfig>,
+    Option<GeminiToolConfig>,
+    Option<GeminiThinkingConfig>,
+) {
+    use kernel::types::request::{ResponseFormat, ThinkingConfig};
     let (mime, schema) = match &req.response_format {
         Some(ResponseFormat::JsonObject) => (Some("application/json"), None),
         Some(ResponseFormat::JsonSchema { schema, .. }) => {
@@ -220,7 +236,13 @@ fn build_gemini_configs(
         response_schema: schema,
     });
     let tool_cfg = req.tool_choice.as_ref().map(to_tool_config);
-    (gen_cfg, tool_cfg)
+    let thinking_cfg = match &req.thinking {
+        Some(ThinkingConfig::Budget { budget_tokens }) => Some(GeminiThinkingConfig {
+            thinking_budget: *budget_tokens,
+        }),
+        _ => None,
+    };
+    (gen_cfg, tool_cfg, thinking_cfg)
 }
 
 #[derive(Debug, Serialize)]
@@ -274,6 +296,12 @@ struct GeminiUsageMetadata {
     candidates_token_count: u32,
     #[serde(rename = "totalTokenCount", default)]
     total_token_count: u32,
+    /// Cached-content reads (gh#203), when the provider reports them.
+    #[serde(rename = "cachedContentTokenCount", default)]
+    cached_content_token_count: u32,
+    /// Thinking tokens (gh#203), when the provider reports them.
+    #[serde(rename = "thoughtsTokenCount", default)]
+    thoughts_token_count: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -560,7 +588,26 @@ fn usage_from_gemini(usage: &Option<GeminiUsageMetadata>) -> Option<TokenUsage> 
         } else {
             u.prompt_token_count + u.candidates_token_count
         },
+        // gh#203: cached reads are a subset of promptTokenCount on this
+        // wire shape; no separate cache-write count exists.
+        cached_read_tokens: u.cached_content_token_count,
+        cache_write_tokens: 0,
+        reasoning_tokens: u.thoughts_token_count,
     })
+}
+
+/// Whether the request asked for a cache/thinking mode this wire shape
+/// cannot honour (gh#203) — the caller records it on the response's
+/// `degraded` flag instead of silently dropping it. `Budget` thinking
+/// maps to `thinkingBudget`; `cacheable` has no request-level
+/// equivalent (context caching is a separate Gemini API), and an
+/// [`Effort`](kernel::types::request::ThinkingConfig::Effort) has none.
+fn cache_thinking_loss(req: &ChatRequest) -> bool {
+    req.cacheable
+        || matches!(
+            req.thinking,
+            Some(kernel::types::request::ThinkingConfig::Effort { .. })
+        )
 }
 
 /// Run a JSON POST against a Gemini endpoint with the `x-goog-api-key`
@@ -708,12 +755,13 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
             model
         );
 
-        let (generation_config, tool_config) = build_gemini_configs(req);
+        let (generation_config, tool_config, thinking_config) = build_gemini_configs(req);
 
         let body = GeminiChatRequest {
             contents: build_contents(&req.messages),
             system_instruction: extract_system_instruction(&req.messages, &req.system),
             generation_config,
+            thinking_config,
             tools: build_tools(&req.tools),
             tool_config,
         };
@@ -745,7 +793,11 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
             usage,
             model: Some(model),
             finish_reason,
-            degraded: false,
+            // gh#203: a requested prompt cache or effort-mode think
+            // request has no request-level wire equivalent here — the
+            // reply is complete, but the loss is recorded rather than
+            // silently dropped.
+            degraded: cache_thinking_loss(req),
         })
     }
 
@@ -763,12 +815,16 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
             model
         );
 
-        let (generation_config, tool_config) = build_gemini_configs(req);
+        // NOTE (gh#203): streamed chunks carry no capability-loss channel,
+        // so an unhonoured cache/effort request is unmarked here. The
+        // unary `chat` path records it.
+        let (generation_config, tool_config, thinking_config) = build_gemini_configs(req);
 
         let body = GeminiChatRequest {
             contents: build_contents(&req.messages),
             system_instruction: extract_system_instruction(&req.messages, &req.system),
             generation_config,
+            thinking_config,
             tools: build_tools(&req.tools),
             tool_config,
         };
@@ -1009,6 +1065,8 @@ mod tests {
             prompt_token_count: 3,
             candidates_token_count: 5,
             total_token_count: 0,
+            cached_content_token_count: 0,
+            thoughts_token_count: 0,
         });
         let got = usage_from_gemini(&u).unwrap();
         assert_eq!(got.input_tokens, 3);
@@ -1022,9 +1080,76 @@ mod tests {
             prompt_token_count: 3,
             candidates_token_count: 5,
             total_token_count: 9, // includes overhead the response decided to attribute
+            cached_content_token_count: 0,
+            thoughts_token_count: 0,
         });
         let got = usage_from_gemini(&u).unwrap();
         assert_eq!(got.total_tokens, 9);
+    }
+
+    #[test]
+    fn usage_from_gemini_carries_cached_and_thinking_counts() {
+        // gh#203: Gemini reports cached content and thinking tokens in
+        // usageMetadata.
+        let json = r#"{
+            "promptTokenCount": 1000,
+            "candidatesTokenCount": 500,
+            "totalTokenCount": 1600,
+            "cachedContentTokenCount": 800,
+            "thoughtsTokenCount": 100
+        }"#;
+        let u: GeminiUsageMetadata = serde_json::from_str(json).unwrap();
+        let got = usage_from_gemini(&Some(u)).unwrap();
+        assert_eq!(got.input_tokens, 1000);
+        assert_eq!(got.output_tokens, 500);
+        assert_eq!(got.total_tokens, 1600);
+        assert_eq!(got.cached_read_tokens, 800);
+        assert_eq!(got.reasoning_tokens, 100);
+        // Gemini reports no separate cache-write count.
+        assert_eq!(got.cache_write_tokens, 0);
+    }
+
+    #[test]
+    fn budget_thinking_maps_to_thinking_budget_and_records_loss() {
+        use kernel::types::request::{ReasoningEffort, ThinkingConfig};
+        let budget = ChatRequest {
+            model: None,
+            messages: Vec::new(),
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: Some(ThinkingConfig::Budget {
+                budget_tokens: 2048,
+            }),
+        };
+        let (_gen, _tool, thinking) = build_gemini_configs(&budget);
+        let json = serde_json::to_value(thinking.unwrap()).unwrap();
+        assert_eq!(json["thinkingBudget"], 2048);
+        // Budget is honoured here; cacheable has no Gemini request
+        // equivalent (context caching is a separate API), so it is the
+        // loss.
+        assert!(!cache_thinking_loss(&budget));
+        let cacheable = ChatRequest {
+            cacheable: true,
+            thinking: None,
+            ..budget.clone()
+        };
+        assert!(cache_thinking_loss(&cacheable));
+        let effort = ChatRequest {
+            cacheable: false,
+            thinking: Some(ThinkingConfig::Effort {
+                effort: ReasoningEffort::High,
+            }),
+            ..budget.clone()
+        };
+        assert!(cache_thinking_loss(&effort));
     }
 
     #[test]
@@ -1139,6 +1264,7 @@ mod tests {
                 response_mime_type: None,
                 response_schema: None,
             }),
+            thinking_config: None,
             tools: Vec::new(),
             tool_config: None,
         };

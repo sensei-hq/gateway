@@ -515,6 +515,11 @@ pub(crate) async fn decide(
             input_tokens: u.input_tokens,
             output_tokens: u.output_tokens,
             total_tokens: u.input_tokens.saturating_add(u.output_tokens),
+            // gh#203: the System One wire shape reports no cached or
+            // thinking counts — reported as zero, never fabricated.
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         }),
         model: wire.model.or_else(|| Some(model.to_string())),
         degraded: false,

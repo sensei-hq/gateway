@@ -637,6 +637,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         }
     }
 
@@ -655,6 +657,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         }
     }
 
@@ -1013,6 +1017,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         let prose_bytes = "write the file".len() + "you are a helpful assistant".len();
         assert!(
@@ -1391,6 +1397,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         assert_eq!(
             estimate_input_tokens_pessimistic(&payload) as usize,
@@ -1433,6 +1441,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         assert_eq!(
             estimate_input_tokens_pessimistic(&payload) as usize,
@@ -1455,6 +1465,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         assert_eq!(
             estimate_input_tokens_pessimistic(&both) as usize,

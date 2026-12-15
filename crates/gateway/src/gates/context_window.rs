@@ -263,6 +263,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         let prose = "x".repeat(300); // 100 tokens of text
         let text_only = chat(vec![Message::text(MessageRole::User, &prose)]);

@@ -211,6 +211,9 @@ async fn a_paid_react_turn_whose_spend_was_not_journaled_is_never_redispatched_b
         input_tokens: 10,
         output_tokens: 295,
         total_tokens: 305,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     };
     let with_usage = |mut r: kernel::types::io::ChatResponse| {
         r.usage = Some(usage.clone());
@@ -464,6 +467,9 @@ async fn masking_map_fixture() -> (Executor, CallLog, Arc<FailMaskedMapChildren>
         input_tokens: 10,
         output_tokens: 295,
         total_tokens: 305,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     };
     let with_usage = |mut r: kernel::types::io::ChatResponse| {
         r.usage = Some(usage.clone());

@@ -126,10 +126,10 @@ pub struct ModelPricing {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_request: Option<f64>,
     /// Optional USD per 1,000 CACHED input tokens (prompt caching / prefix
-    /// cache). Considered (gh#107) but currently unused: `TokenUsage` reports
-    /// no cache-token count and providers do not consistently separate it, so
-    /// there is nothing to price yet. Carried so the config can be written
-    /// today and priced once usage reporting catches up.
+    /// cache). `Cost::from_usage_with_fee_and_cached` prices the cached-read
+    /// portion of `TokenUsage` at this rate when set; when `None`, cached
+    /// reads bill at the full input rate (gh#203 — before this, the field
+    /// existed in config but nothing reported cache tokens to price).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_per_1k: Option<f64>,
 }
