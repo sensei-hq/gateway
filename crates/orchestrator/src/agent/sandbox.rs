@@ -1,12 +1,17 @@
-//! SP-4 s4: sandboxed subprocess execution. `spawn_capped` is the portable (all-unix)
-//! cap-killing core (process-group + setrlimit + wall-timeout kill); the `Sandbox` trait +
-//! `MacosSandbox` add OS-level fs/network confinement (macOS `sandbox-exec`). An external
-//! command is confined + capped; where no OS-confinement backend exists the caller refuses.
+//! SP-4 s4 (+ AG-8 #156): sandboxed subprocess execution. `spawn_capped` is the portable
+//! (all-unix) cap-killing core (process-group + setrlimit + wall-timeout kill); the `Sandbox`
+//! trait + `MacosSandbox`/`LinuxSandbox` add OS-level fs/network confinement. An external command
+//! is confined + capped; where no OS-confinement backend exists the caller refuses.
+//! `NetworkPolicy::Hosts` runs through a per-sandbox CONNECT egress proxy for precise host
+//! allowlists (Linux enforces deny-rest via landlock + seccomp; macOS steers at the proxy with a
+//! named direct-dial gap — see `macos_profile`).
 
 use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -56,7 +61,7 @@ pub(crate) fn spawn_capped(
     caps: &ResourceCaps,
     stdin: Option<&str>,
 ) -> Result<CapOutcome, OrchestratorError> {
-    spawn_capped_with(argv, caps, stdin, None)
+    spawn_capped_with(argv, caps, stdin, None, &[])
 }
 
 /// Like `spawn_capped`, but runs `extra_pre_exec` (if any) in the child AFTER the rlimits and
@@ -68,6 +73,7 @@ pub(crate) fn spawn_capped_with(
     caps: &ResourceCaps,
     stdin: Option<&str>,
     mut extra_pre_exec: Option<Box<dyn FnMut() -> std::io::Result<()> + Send + Sync>>,
+    extra_env: &[(String, String)],
 ) -> Result<CapOutcome, OrchestratorError> {
     let (cmd0, rest) = argv.split_first().ok_or_else(|| OrchestratorError::Tool {
         tool: "sandbox".into(),
@@ -84,6 +90,11 @@ pub(crate) fn spawn_capped_with(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0); // new group; pgid == child pid
+    // AG-8: the egress-proxy steering env (proxy URL + cleared NO_PROXY). `Command::env` adds or
+    // overrides per pair, so the rest of the parent env is inherited unchanged. Empty ⇒ untouched.
+    for (k, v) in extra_env {
+        command.env(k, v);
+    }
 
     // `.max(1)`: a `Some(0)` cap must not become RLIMIT_CPU=0 (an instant SIGXCPU on start).
     let cpu_secs = caps.cpu_ms.map(|ms| ms.div_ceil(1000).max(1));
@@ -305,6 +316,246 @@ impl BoundSandbox {
     }
 }
 
+// ── AG-8 egress proxy (#156): precise `NetworkPolicy::Hosts` allowlists ──
+//
+// A per-sandbox HTTP CONNECT forward proxy. The sandbox backends start one on a loopback
+// listener for the Hosts policy, steer the child at it via the standard proxy env vars, and make
+// DIRECT egress useless (Linux: landlock + seccomp restrict the child to the proxy; macOS: the
+// proxy is the only steering, and the direct-dial gap is named in the profile comment). The proxy
+// is portable (std-only) so both backends share it; it runs UNSANDBOXED in the parent, so it can
+// resolve + dial allowlisted hosts the child itself cannot reach. Setup failure refuses loud.
+
+/// Whether `host` (a bare hostname, no port) is covered by the `allowlist` under the
+/// `NetworkPolicy::Hosts` grant semantics. An empty allowlist allows nothing.
+pub(crate) fn host_allowed(host: &str, allowlist: &[String]) -> bool {
+    allowlist.iter().any(|pattern| host_covers(pattern, host))
+}
+
+/// One grant entry vs one host. Mirrors orchestrator-core's private `host_covers` exactly (the
+/// core helper is crate-private, so the semantics are duplicated here): exact match, or a
+/// `*.suffix` wildcard that requires a dot boundary (so the bare domain, a suffix-attack sibling
+/// (`notexample.com`), and an attacker suffix (`example.com.attacker.com`) are NOT covered),
+/// case-insensitive.
+fn host_covers(pattern: &str, host: &str) -> bool {
+    let (g, n) = (pattern.to_lowercase(), host.to_lowercase());
+    match g.strip_prefix("*.") {
+        Some(suffix) => n
+            .strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.ends_with('.')),
+        None => g == n,
+    }
+}
+
+/// A per-sandbox CONNECT proxy serving a `Hosts` allowlist. Bound to `127.0.0.1:0` (ephemeral) for
+/// the lifetime of one sandboxed run; `Drop` shuts the accept loop down and joins it. Relay
+/// threads are detached (fire-and-forget): the child has exited by the time the proxy drops, so
+/// their sockets EOF and they finish on their own.
+pub(crate) struct EgressProxy {
+    port: u16,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EgressProxy {
+    /// Bind the listener and spawn the accept loop. A bind failure is fail-closed (`Err` → the
+    /// sandboxed command refuses loud, never an unconfined run).
+    pub(crate) fn start(allowlist: Vec<String>) -> Result<Self, OrchestratorError> {
+        let mk = |m: String| OrchestratorError::Tool {
+            tool: "sandbox".into(),
+            message: format!("egress proxy: {m}"),
+        };
+        let listener: TcpListener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| mk(format!("bind loopback listener: {e}")))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| mk(format!("set listener nonblocking: {e}")))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| mk(format!("listener address: {e}")))?
+            .port();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        let allowlist = Arc::new(allowlist);
+        let handle = std::thread::spawn(move || {
+            loop {
+                if flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let allowlist = Arc::clone(&allowlist);
+                        std::thread::spawn(move || serve_conn(stream, &allowlist));
+                    }
+                    // WouldBlock (idle) or a transient accept error: sleep and re-poll — never let a
+                    // flaky accept kill enforcement, and never hot-spin.
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        Ok(Self {
+            port,
+            shutdown,
+            handle: Some(handle),
+        })
+    }
+
+    /// The ephemeral loopback port the child should target.
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for EgressProxy {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// The env that steers the child at the proxy: the standard proxy vars (upper + lower case, as
+/// tools expect) plus a CLEARED `NO_PROXY`/`no_proxy`, so no inherited bypass entry can route any
+/// traffic around the proxy. A tool that must reach a local service uses the allowlist (the
+/// proxy resolves loopback itself); there is no bypass.
+pub(crate) fn proxy_env(port: u16) -> Vec<(String, String)> {
+    let url = format!("http://127.0.0.1:{port}");
+    vec![
+        ("HTTP_PROXY".to_string(), url.clone()),
+        ("http_proxy".to_string(), url.clone()),
+        ("HTTPS_PROXY".to_string(), url.clone()),
+        ("https_proxy".to_string(), url.clone()),
+        ("NO_PROXY".to_string(), String::new()),
+        ("no_proxy".to_string(), String::new()),
+    ]
+}
+
+/// Handle one proxy connection: read the request head, check the CONNECT target against the
+/// allowlist, tunnel it, or refuse. The surface is CONNECT only — a plain-HTTP (absolute-URI)
+/// request is refused (405), so HTTP tools must use CONNECT (TLS), which `HTTPS_PROXY` clients do.
+fn serve_conn(mut stream: TcpStream, allowlist: &[String]) {
+    // Accepted sockets may inherit O_NONBLOCK (Linux); force blocking for the read loop.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let Some(head) = read_request_head(&mut stream) else {
+        return; // EOF / malformed head / oversize — close silently
+    };
+    let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
+    let (method, target) = match (parts.next(), parts.next()) {
+        (Some(m), Some(t)) => (m, t),
+        _ => {
+            respond(&mut stream, 400, "Bad Request");
+            return;
+        }
+    };
+    if method != "CONNECT" {
+        respond(&mut stream, 405, "Method Not Allowed");
+        return;
+    }
+    let Some((host, port)) = parse_connect_target(target) else {
+        respond(&mut stream, 400, "Bad Request");
+        return;
+    };
+    if !host_allowed(&host, allowlist) {
+        respond(&mut stream, 403, "Forbidden");
+        return;
+    }
+    // Resolve + dial in the unsandboxed parent, one tight deadline. A dial failure is a 502 —
+    // the child ran confined, it just could not reach the origin.
+    let Some(upstream) = dial_upstream(&host, port) else {
+        respond(&mut stream, 502, "Bad Gateway");
+        return;
+    };
+    let _ = stream.set_read_timeout(None);
+    let _ = write!(stream, "HTTP/1.1 200 Connection Established\r\n\r\n");
+    let _ = stream.flush();
+    relay(stream, upstream);
+}
+
+/// Read until the header/head terminator (`\r\n\r\n`), capped so a hung client cannot grow the
+/// buffer forever. `None` on EOF / I/O error / oversize.
+fn read_request_head(stream: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut window = [0u8; 4096];
+    loop {
+        if buf.len() > 16384 {
+            return None;
+        }
+        match stream.read(&mut window) {
+            Ok(0) => return None, // EOF before the head is complete
+            Ok(n) => {
+                buf.extend_from_slice(&window[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    return std::str::from_utf8(&buf[..pos + 4])
+                        .ok()
+                        .map(str::to_string);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Parse a CONNECT target: `host:port`, `[v6]:port`, `host`, or `[host]` (a missing port
+/// defaults to 443, the TLS default). The returned host is port-free for the allowlist check.
+fn parse_connect_target(target: &str) -> Option<(String, u16)> {
+    let (host, port) = if let Some(rest) = target.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']')?;
+        let port = if rest.is_empty() {
+            443
+        } else {
+            rest.strip_prefix(':')?.parse().ok()?
+        };
+        (host, port)
+    } else if let Some((host, port_str)) = target.rsplit_once(':') {
+        (host, port_str.parse().ok()?)
+    } else {
+        (target, 443)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port))
+}
+
+/// Resolve `host:port` and dial the first reachable address with a tight deadline.
+fn dial_upstream(host: &str, port: u16) -> Option<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<_> = (host, port).to_socket_addrs().ok()?.collect();
+    addrs
+        .into_iter()
+        .find_map(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(10)).ok())
+}
+
+/// Send a bare status-line refusal (no body) and let the stream close.
+fn respond(stream: &mut TcpStream, status: u16, reason: &str) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\n\r\n"
+    );
+    let _ = stream.flush();
+}
+
+/// Copy bytes both ways until either side EOFs. When one direction ends, both sockets are shut
+/// down so the other copy unblocks (no handler thread can hang).
+fn relay(client: TcpStream, upstream: TcpStream) {
+    let Ok(mut c2) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut u2) = upstream.try_clone() else {
+        return;
+    };
+    let mut client = client;
+    let mut upstream = upstream;
+    let h = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut u2, &mut c2);
+        let _ = c2.shutdown(std::net::Shutdown::Both);
+    });
+    let _ = std::io::copy(&mut client, &mut upstream);
+    let _ = upstream.shutdown(std::net::Shutdown::Both);
+    let _ = h.join();
+}
+
 /// macOS `sandbox-exec` backend: fs writes confined to the workspace subpath, network per policy.
 #[cfg(target_os = "macos")]
 pub struct MacosSandbox;
@@ -333,7 +584,22 @@ impl Sandbox for MacosSandbox {
         wrapped.push("-p".to_string());
         wrapped.push(profile);
         wrapped.extend(spec.argv.iter().cloned());
-        spawn_capped(&wrapped, spec.caps, spec.stdin)
+        match spec.network {
+            // AG-8: a `Hosts` policy runs through a per-sandbox CONNECT proxy on a loopback
+            // listener; the child is steered at it via the proxy env vars. The profile still
+            // allows all network (the proxy itself must be reachable), so a child that IGNORES
+            // the env and dials direct is not blocked on macOS — Seatbelt cannot filter by
+            // destination port/host. The proxy allowlist is enforced for proxy users; see the
+            // `macos_profile` comment for the named gap. A proxy bind failure refuses loud.
+            NetworkPolicy::Hosts(hosts) => {
+                let proxy = EgressProxy::start(hosts.clone())?;
+                let env = proxy_env(proxy.port());
+                let out = spawn_capped_with(&wrapped, spec.caps, spec.stdin, None, &env);
+                drop(proxy); // shut the proxy down once the child has exited
+                out
+            }
+            _ => spawn_capped(&wrapped, spec.caps, spec.stdin),
+        }
     }
 }
 
@@ -343,8 +609,11 @@ impl Sandbox for MacosSandbox {
 fn macos_profile(workspace: &Path, network: &NetworkPolicy) -> String {
     let ws = workspace.display();
     let net = match network {
-        // NOTE: `Hosts(_)` coarsens to allow-ALL on macOS — Seatbelt host-level filtering is
-        // unreliable, so precise host allowlists are deferred to the Linux/proxy layer (spec §6).
+        // `Hosts(_)` is allow-ALL at the Seatbelt layer (proxy steering only): Seatbelt cannot
+        // filter network by destination host/port, so a child that ignores the proxy env and
+        // dials direct is NOT blocked on macOS. The proxy enforces the allowlist for traffic
+        // routed through it; the enforced deny-rest leg is Linux-only (landlock + seccomp). This
+        // is a NAMED GAP, not silent enforcement: do not claim macOS blocks direct egress.
         NetworkPolicy::Any | NetworkPolicy::Hosts(_) => "(allow network*)",
         NetworkPolicy::Deny => "(deny network*)",
     };
@@ -356,26 +625,46 @@ fn macos_profile(workspace: &Path, network: &NetworkPolicy) -> String {
     )
 }
 
-/// SP-4 Linux backend: landlock fs-write confinement to the workspace + seccomp egress-deny +
+/// SP-4 Linux backend: landlock fs-write confinement to the workspace + seccomp egress control +
 /// the portable cap-killing. Network `Deny` denies `socket(AF_INET|AF_INET6)` (EPERM) via seccomp;
-/// `Any`/`Hosts` run unfiltered. Unprivileged (landlock ≥ 5.13). Parity target: `MacosSandbox`.
+/// `Any` runs unfiltered; `Hosts` runs through a per-sandbox CONNECT proxy with direct egress
+/// denied (landlock `ConnectTcp` restricted to the proxy port + a TCP-only seccomp filter).
+/// Unprivileged (landlock ≥ 5.13; the net rules need the landlock network ABI, proven at apply
+/// time by a self-test — see the child hook). Parity target: `MacosSandbox`.
 #[cfg(target_os = "linux")]
 pub struct LinuxSandbox;
 
 #[cfg(target_os = "linux")]
 impl Sandbox for LinuxSandbox {
     fn run(&self, spec: &SandboxSpec) -> Result<CapOutcome, OrchestratorError> {
+        // AG-8 egress-proxy setup (Hosts only) — in the PARENT. The proxy lives for the sandbox
+        // lifetime; a bind failure refuses loud before any confinement is built (never an
+        // unconfined run, never a proxy-less run that bypasses the allowlist).
+        let proxy: Option<EgressProxy> = match spec.network {
+            NetworkPolicy::Hosts(hosts) => Some(EgressProxy::start(hosts.clone())?),
+            _ => None,
+        };
+        let proxy_port: Option<u16> = proxy.as_ref().map(EgressProxy::port);
         // BUILD the confinement in the PARENT (the landlock ruleset + seccomp BPF program allocate).
         // Refuse-loud if the fs-confinement can't be built (e.g. an unopenable workspace) — never an
         // unconfined run.
-        let mut ruleset = Some(build_landlock_ruleset(spec.workspace)?);
-        // Egress-deny is a seccomp filter that denies `socket(AF_INET|AF_INET6)` (EPERM). Built in
-        // the PARENT (it allocates); refuse-loud if the build fails. `Any`/`Hosts(coarse)` => no
-        // network filter (Hosts is coarsened to allow-all here, per the macOS parity note).
+        let mut ruleset = Some(build_landlock_ruleset(spec.workspace, proxy_port)?);
+        // Egress control is a seccomp filter, built in the PARENT (it allocates); refuse-loud if the
+        // build fails. `Deny` denies `socket(AF_INET|AF_INET6)` (EPERM); `Hosts` denies non-TCP IP
+        // sockets + AF_PACKET + io_uring (TCP stays open for the proxy; landlock restricts the
+        // *destination port*). `Any` => no network filter.
         let mut bpf = match spec.network {
-            NetworkPolicy::Any | NetworkPolicy::Hosts(_) => None,
+            NetworkPolicy::Any => None,
             NetworkPolicy::Deny => Some(build_egress_deny_filter()?),
+            NetworkPolicy::Hosts(_) => Some(build_egress_proxy_filter()?),
         };
+        // The proxy steering env for the child. Empty for Deny/Any (byte-identical to before).
+        let env: Vec<(String, String)> = proxy_port.map_or_else(Vec::new, proxy_env);
+        // The child hook must prove the landlock net rule is actually enforced (a kernel without
+        // the network ABI silently drops it under BestEffort ⇒ direct egress would bypass the
+        // proxy) — see `verify_connect_restricted`. The bool moves into the hook; the port is
+        // already baked into the env.
+        let prove_net = proxy_port.is_some();
         // APPLY in the CHILD via the extra pre_exec hook. The hook runs post-fork, before execve,
         // so it must be async-signal-safe: it issues syscalls ONLY (`restrict_self` +
         // `apply_filter`; the ruleset AND the BPF program were allocated in the parent) on the
@@ -398,16 +687,27 @@ impl Sandbox for LinuxSandbox {
             if status.ruleset == landlock::RulesetStatus::NotEnforced {
                 return Err(std::io::Error::from_raw_os_error(libc::EPERM));
             }
-            // Apply seccomp egress-deny AFTER landlock: the filter is allow-by-default (only
-            // `socket(AF_INET|AF_INET6)` is denied), so it never blocks execve or the landlock
-            // syscall. `apply_filter` also sets NO_NEW_PRIVS. Syscalls only (BPF pre-built).
+            // AG-8 fail-closed: prove the landlock NET rule (proxy-only connects) is actually
+            // enforced. A kernel without the network ABI silently drops the net handling under
+            // BestEffort — without this proof, direct egress would bypass the proxy. A failed
+            // proof aborts the child (refuse-loud). Syscalls only, like the rest of the hook.
+            if prove_net {
+                verify_connect_restricted()
+                    .map_err(|_| std::io::Error::from_raw_os_error(libc::EPERM))?;
+            }
+            // Apply seccomp egress-deny AFTER landlock: the filter is allow-by-default (Deny: only
+            // `socket(AF_INET|AF_INET6)` is denied; Hosts: only non-TCP IP sockets / AF_PACKET /
+            // io_uring are denied), so it never blocks execve or the landlock syscall.
+            // `apply_filter` also sets NO_NEW_PRIVS. Syscalls only (BPF pre-built).
             if let Some(program) = bpf.take() {
                 seccompiler::apply_filter(&program)
                     .map_err(|_| std::io::Error::from_raw_os_error(libc::EPERM))?;
             }
             Ok(())
         });
-        spawn_capped_with(spec.argv, spec.caps, spec.stdin, Some(hook))
+        let out = spawn_capped_with(spec.argv, spec.caps, spec.stdin, Some(hook), &env);
+        drop(proxy); // shut the proxy down once the child has exited
+        out
     }
 }
 
@@ -420,13 +720,23 @@ impl Sandbox for LinuxSandbox {
 /// confined command zero any writable file OUTSIDE the workspace. Built in the PARENT (allocates);
 /// `restrict_self` is applied in the child. An unopenable `workspace` makes the build fail
 /// (refuse-loud).
+///
+/// AG-8 (`proxy_port: Some`): also handles the net access set and grants `ConnectTcp` to the
+/// proxy's ephemeral port + `BindTcp` to the ephemeral range (port 0) — see the inline comment.
+/// RESIDUAL (named, not hidden): landlock mediates PORTS, not addresses, so the child *could*
+/// connect to any address on the proxy's ephemeral port. That port listens only on loopback
+/// (bound `127.0.0.1:0` by the parent), so any other address on it is a dead port in practice —
+/// but the kernel does not distinguish the proxy from a foreign service that happened to use the
+/// same ephemeral port. True address-precision needs seccomp notify / netns (privileged), both
+/// rejected for the unprivileged backend. The allowlist itself is enforced at the proxy.
 #[cfg(target_os = "linux")]
 fn build_landlock_ruleset(
     workspace: &std::path::Path,
+    proxy_port: Option<u16>,
 ) -> Result<landlock::RulesetCreated, OrchestratorError> {
     use landlock::{
-        ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
-        RulesetCreatedAttr, path_beneath_rules,
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, PathBeneath, PathFd,
+        Ruleset, RulesetAttr, RulesetCreatedAttr, path_beneath_rules,
     };
     let mk = |m: String| OrchestratorError::Tool {
         tool: "sandbox".into(),
@@ -459,10 +769,20 @@ fn build_landlock_ruleset(
         .into_iter()
         .filter(|p| std::path::Path::new(p).exists())
         .collect();
-    let ruleset = Ruleset::default()
+    // The builder starts as a net-free ruleset; the net handling below is added ONLY for the
+    // `Hosts` policy (`proxy_port: Some`) so the Deny/Any rulesets are byte-identical.
+    let builder = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
         .handle_access(AccessFs::from_all(abi))
-        .map_err(|e| mk(e.to_string()))?
+        .map_err(|e| mk(e.to_string()))?;
+    let builder = if proxy_port.is_some() {
+        builder
+            .handle_access(AccessNet::from_all(abi))
+            .map_err(|e| mk(e.to_string()))?
+    } else {
+        builder
+    };
+    let ruleset = builder
         .create()
         .map_err(|e| mk(e.to_string()))?
         // Broad READ+execute on `/` so the binary + its shared libs load.
@@ -481,6 +801,21 @@ fn build_landlock_ruleset(
             AccessFs::WriteFile | AccessFs::Truncate,
         ))
         .map_err(|e| mk(e.to_string()))?;
+    // AG-8 net rules (`Hosts` only): the child may CONNECT only to the proxy's ephemeral port
+    // (passively, on any address — landlock restricts ports, not IPs; see the fn doc on the
+    // residual), and BIND only ephemeral ports (port 0 = the ephemeral range, so programs that
+    // pick a local source port still work). Every other bind/connect is denied. A kernel without
+    // the network ABI drops this handling under BestEffort — the child hook self-test refuses the
+    // run in that case (fail-closed), so the drop can never silently widen egress.
+    let ruleset = if let Some(port) = proxy_port {
+        ruleset
+            .add_rule(NetPort::new(port, AccessNet::ConnectTcp))
+            .map_err(|e| mk(e.to_string()))?
+            .add_rule(NetPort::new(0, AccessNet::BindTcp))
+            .map_err(|e| mk(e.to_string()))?
+    } else {
+        ruleset
+    };
     Ok(ruleset)
 }
 
@@ -561,6 +896,130 @@ fn build_egress_deny_filter() -> Result<seccompiler::BpfProgram, OrchestratorErr
         .try_into()
         .map_err(|e: seccompiler::BackendError| mk(e.to_string()))?;
     Ok(bpf)
+}
+
+/// AG-8 seccomp filter for the `Hosts` policy: TCP-only IP sockets (so the child can reach the
+/// proxy), with every other IP socket creation denied. `socket(AF_INET|AF_INET6, type != STREAM)`
+/// → EPERM (masked on `SOCK_TYPE_MASK`, so `SOCK_CLOEXEC`/`SOCK_NONBLOCK` flags cannot evade the
+/// match), `socket(AF_INET|AF_INET6, protocol == UDP|RAW)` → EPERM (a STREAM type with a UDP
+/// protocol is still non-TCP), `socket(AF_PACKET)` → EPERM, and `io_uring_setup` → EPERM
+/// (io_uring creates/uses sockets without the `socket` syscall, bypassing the domain filter —
+/// same chokepoint closure as the Deny filter). AF_UNIX/AF_NETLINK stay allowed so programs start.
+/// The *destination* restriction (only the proxy port) is landlock's job — seccomp cannot read
+/// the connect sockaddr, so it cannot filter by address. Built in the PARENT (allocates); the
+/// child's `pre_exec` hook only `apply_filter`s it (syscalls).
+#[cfg(target_os = "linux")]
+fn build_egress_proxy_filter() -> Result<seccompiler::BpfProgram, OrchestratorError> {
+    use seccompiler::{
+        SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
+    };
+    use std::collections::BTreeMap;
+    let mk = |m: String| OrchestratorError::Tool {
+        tool: "sandbox".into(),
+        message: format!("seccomp: {m}"),
+    };
+    let arch = if cfg!(target_arch = "x86_64") {
+        seccompiler::TargetArch::x86_64
+    } else if cfg!(target_arch = "aarch64") {
+        seccompiler::TargetArch::aarch64
+    } else {
+        return Err(mk("unsupported arch for seccomp".into()));
+    };
+    // The low 4 bits of the `socket(2)` type (kernel `SOCK_TYPE_MASK` in <linux/socket.h>, stable
+    // uapi) — the libc crate does not export it. Matches the `SOCK_*` constants above regardless
+    // of their arch-specific numbering (e.g. MIPS).
+    let mask = 0x0f_u64;
+    // One `socket(domain, type, protocol)` condition, error-mapped.
+    let cond = |arg: u8, op: SeccompCmpOp, val: u64| {
+        SeccompCondition::new(arg, SeccompCmpArgLen::Dword, op, val).map_err(|e| mk(e.to_string()))
+    };
+    let mut socket_rules: Vec<SeccompRule> = Vec::new();
+    for domain in [libc::AF_INET, libc::AF_INET6] {
+        // Non-stream IP sockets (masked type == DGRAM/RAW/SEQPACKET, SOCK_* flag-variants included).
+        for socktype in [libc::SOCK_DGRAM, libc::SOCK_RAW, libc::SOCK_SEQPACKET] {
+            socket_rules.push(
+                SeccompRule::new(vec![
+                    cond(0, SeccompCmpOp::Eq, domain as u64)?,
+                    cond(1, SeccompCmpOp::MaskedEq(mask), socktype as u64)?,
+                ])
+                .map_err(|e| mk(e.to_string()))?,
+            );
+        }
+        // Even a STREAM-typed socket with a UDP/RAW protocol is not TCP — deny by protocol too.
+        for proto in [libc::IPPROTO_UDP, libc::IPPROTO_RAW] {
+            socket_rules.push(
+                SeccompRule::new(vec![
+                    cond(0, SeccompCmpOp::Eq, domain as u64)?,
+                    cond(2, SeccompCmpOp::Eq, proto as u64)?,
+                ])
+                .map_err(|e| mk(e.to_string()))?,
+            );
+        }
+    }
+    // AF_PACKET (any type): closes raw L2 egress even if the child held CAP_NET_RAW.
+    socket_rules.push(
+        SeccompRule::new(vec![cond(0, SeccompCmpOp::Eq, libc::AF_PACKET as u64)?])
+            .map_err(|e| mk(e.to_string()))?,
+    );
+    let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
+    rules.insert(libc::SYS_socket, socket_rules);
+    // io_uring can create+use an AF_INET socket WITHOUT the socket() syscall (IORING_OP_SOCKET/
+    // CONNECT/SEND), bypassing the type filter entirely on kernels ≥ 5.19. Deny io_uring_setup
+    // outright (an EMPTY rule vec matches the syscall unconditionally → EPERM) so no io_uring
+    // instance can be created in the first place.
+    rules.insert(libc::SYS_io_uring_setup, vec![]);
+    // mismatch_action = Allow (everything not matched runs); match_action = Errno(EPERM).
+    let filter = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EPERM as u32),
+        arch,
+    )
+    .map_err(|e| mk(e.to_string()))?;
+    let bpf: seccompiler::BpfProgram = filter
+        .try_into()
+        .map_err(|e: seccompiler::BackendError| mk(e.to_string()))?;
+    Ok(bpf)
+}
+
+/// AG-8 child-hook self-test (Hosts only): prove landlock actually mediates `ConnectTcp` before
+/// the child runs. After `restrict_self`, attempt a TCP connect to `127.0.0.1` port 1 (never the
+/// proxy port, and nothing sane listens there): landlock-enforced ⇒ EACCES; not enforced (a
+/// kernel without the network ABI, dropped under BestEffort) ⇒ ECONNREFUSED. `Ok` only on
+/// EACCES; every other outcome (ECONNREFUSED, a live accept on port 1, a failed socket) is
+/// refused by the caller. Syscalls only — the hook's async-signal-safe contract.
+#[cfg(target_os = "linux")]
+fn verify_connect_restricted() -> std::io::Result<()> {
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+    }
+    let addr = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: 1u16.to_be(), // htonl/htons semantics: network byte order
+        sin_addr: libc::in_addr {
+            s_addr: libc::htonl(0x7f00_0001),
+        }, // 127.0.0.1
+        sin_zero: [0; 8],
+    };
+    let ret = unsafe {
+        libc::connect(
+            fd,
+            &addr as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    unsafe { libc::close(fd) };
+    if ret == 0 {
+        // Something listens on port 1 — not the proof we want; refuse conservatively.
+        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+    }
+    if errno == Some(libc::EACCES) {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(libc::EPERM))
+    }
 }
 
 #[cfg(test)]
@@ -1216,6 +1675,405 @@ mod tests {
         assert!(
             matches!(r, Err(OrchestratorError::Tool { .. })),
             "unopenable workspace must refuse loud: {r:?}"
+        );
+    }
+
+    // ── AG-8 egress proxy (#156): precise Hosts allowlists ──
+    //
+    // `host_allowed` mirrors the `host_covers` grant semantics in orchestrator-core (private
+    // there, so duplicated here): exact match, `*.suffix` wildcard with a dot boundary, so a
+    // grant does not silently cover the bare domain, a suffix-attack sibling, or an attacker
+    // suffix. These cases keep the two in sync.
+
+    /// `host_allowed` matches the `host_covers` grant semantics (exact + wildcard, case-insensitive).
+    #[test]
+    fn host_allowed_matches_exact_and_wildcard_grants() {
+        let exact = vec!["api.example.com".to_string()];
+        assert!(host_allowed("api.example.com", &exact));
+        assert!(!host_allowed("sub.api.example.com", &exact)); // exact does not cover subdomains
+        assert!(host_allowed("API.EXAMPLE.COM", &exact)); // case-insensitive
+        let wild = vec!["*.example.com".to_string()];
+        assert!(host_allowed("sub.example.com", &wild));
+        assert!(host_allowed("deep.sub.example.com", &wild));
+        assert!(!host_allowed("example.com", &wild)); // wildcard does not cover the bare domain
+        assert!(!host_allowed("notexample.com", &wild)); // no dot boundary
+        assert!(!host_allowed("example.com.attacker.com", &wild));
+        assert!(!host_allowed("other.com", &wild));
+        assert!(!host_allowed("anything.example.com", &[])); // empty allowlist allows nothing
+        assert!(!host_allowed("", &wild));
+    }
+
+    /// Bind a local origin that answers any GET with a canned body, on a thread.
+    fn start_test_origin() -> std::net::TcpListener {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _ = std::thread::spawn({
+            let l = listener.try_clone().unwrap();
+            move || {
+                for stream in l.incoming() {
+                    let Ok(mut s) = stream else { break };
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf); // consume the request
+                    let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 8\r\n\r\nPROBE-OK");
+                }
+            }
+        });
+        listener
+    }
+
+    /// Read until the HTTP head terminator (`\r\n\r\n`) or EOF — a single `read` may return a
+    /// partial head, so never parse one read as the whole reply.
+    fn read_head(s: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut window = [0u8; 1024];
+        loop {
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            match s.read(&mut window) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&window[..n]),
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Speak one CONNECT through a live proxy and return the proxy's status code.
+    fn connect_via(proxy_port: u16, target: &str) -> u16 {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(s, "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").unwrap();
+        s.flush().unwrap();
+        let head = read_head(&mut s);
+        head.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    /// THE proxy proof: a CONNECT to an allowlisted host is tunneled (a plaintext GET inside the
+    /// tunnel reaches the origin and back), and a CONNECT to a host outside the allowlist is
+    /// refused (403) BEFORE any upstream connection is made.
+    #[test]
+    fn proxy_tunnels_allowlisted_hosts_and_refuses_others() {
+        use std::io::{Read, Write};
+        let origin = start_test_origin();
+        let origin_port = origin.local_addr().unwrap().port();
+        let proxy = EgressProxy::start(vec!["127.0.0.1".to_string()]).unwrap();
+        let status = connect_via(proxy.port(), &format!("127.0.0.1:{origin_port}"));
+        assert_eq!(status, 200, "allowlisted CONNECT must tunnel");
+        // Full tunnel: a GET inside the CONNECT stream reaches the origin and back.
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+        )
+        .unwrap();
+        s.flush().unwrap();
+        let head = read_head(&mut s);
+        assert!(
+            head.contains(" 200 "),
+            "CONNECT must be established: {head}"
+        );
+        write!(s, "GET / HTTP/1.0\r\n\r\n").unwrap();
+        s.flush().unwrap();
+        let mut body = String::new();
+        s.read_to_string(&mut body).unwrap();
+        assert!(
+            body.contains("PROBE-OK"),
+            "tunnel must reach the origin: {body}"
+        );
+        // A host outside the allowlist is refused.
+        let status = connect_via(proxy.port(), "example.com:443");
+        assert_eq!(status, 403, "non-allowlisted CONNECT must be refused");
+    }
+
+    /// The proxy's surface is CONNECT only: a plain-HTTP (absolute-URI) request is refused (405),
+    /// and an empty allowlist refuses every CONNECT (403) — no egress by default.
+    #[test]
+    fn proxy_refuses_plain_http_and_empty_allowlist_allows_nothing() {
+        use std::io::Write;
+        let origin = start_test_origin();
+        let origin_port = origin.local_addr().unwrap().port();
+        let proxy = EgressProxy::start(vec!["127.0.0.1".to_string()]).unwrap();
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "GET http://127.0.0.1:{origin_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+        )
+        .unwrap();
+        s.flush().unwrap();
+        let head = read_head(&mut s);
+        assert!(
+            head.contains(" 405 "),
+            "non-CONNECT must be refused: {head}"
+        );
+        let proxy = EgressProxy::start(vec![]).unwrap();
+        let status = connect_via(proxy.port(), &format!("127.0.0.1:{origin_port}"));
+        assert_eq!(status, 403, "empty allowlist must refuse every CONNECT");
+    }
+
+    /// The child is steered at the proxy via the standard proxy env vars, and any inherited bypass
+    /// list is cleared so nothing bypasses the proxy.
+    #[test]
+    fn proxy_env_steers_standard_vars_and_clears_bypass() {
+        let env = proxy_env(8080);
+        let get = |k: &str| env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("HTTP_PROXY"), Some("http://127.0.0.1:8080"));
+        assert_eq!(get("HTTPS_PROXY"), Some("http://127.0.0.1:8080"));
+        assert_eq!(get("http_proxy"), Some("http://127.0.0.1:8080"));
+        assert_eq!(get("https_proxy"), Some("http://127.0.0.1:8080"));
+        assert_eq!(get("NO_PROXY"), Some(""));
+        assert_eq!(get("no_proxy"), Some(""));
+    }
+
+    /// The child probe for the sandbox e2e tests: CONNECT through `$HTTPS_PROXY` to the target in
+    /// argv[1] (`host:port`), then a plaintext GET inside the tunnel. Exit 0 + "tunneled" on
+    /// success, 3 + "proxy-refused" when the proxy refuses, 4 otherwise. Single-quoted Python so
+    /// it can live in a Rust raw string.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const PROBE_CONNECT: &str = r#"import os, socket, sys
+target = sys.argv[1]
+proxy = os.environ['HTTPS_PROXY']
+port = int(proxy.rsplit(':', 1)[1])
+s = socket.create_connection(('127.0.0.1', port), timeout=5)
+s.sendall(('CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n' % (target, target)).encode())
+resp = b''
+while b'\r\n\r\n' not in resp:
+    resp += s.recv(4096)
+if b' 200 ' not in resp.split(b'\r\n')[0]:
+    print('proxy-refused')
+    sys.exit(3)
+s.sendall(b'GET / HTTP/1.0\r\n\r\n')
+data = b''
+while True:
+    c = s.recv(4096)
+    if not c:
+        break
+    data += c
+if b'PROBE-OK' in data:
+    print('tunneled')
+    sys.exit(0)
+sys.exit(4)
+"#;
+
+    /// macOS: a `Hosts` policy reaches an allowlisted host THROUGH the proxy (env-steered, the
+    /// child speaks CONNECT and gets a live tunnel), and the proxy refuses a non-allowlisted host.
+    /// HONEST GAP (named, not hidden): Seatbelt cannot restrict the child to the proxy — a child
+    /// that ignores the proxy env and dials direct is NOT blocked on macOS. Enforcement here is
+    /// the proxy allowlist for proxy users; the enforced deny-rest leg is Linux-only.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_hosts_policy_enforces_allowlist_through_proxy() {
+        let origin = start_test_origin();
+        let origin_port = origin.local_addr().unwrap().port();
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let hosts = orchestrator_core::NetworkPolicy::Hosts(vec!["127.0.0.1".to_string()]);
+        let a = argv(&[
+            "python3",
+            "-c",
+            PROBE_CONNECT,
+            &format!("127.0.0.1:{origin_port}"),
+        ]);
+        let out = MacosSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(15000), None),
+                network: &hosts,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            Some(0),
+            "allowlisted CONNECT through the proxy must succeed: {out:?}"
+        );
+        assert!(
+            out.stdout.contains("tunneled"),
+            "tunnel must reach the origin: {out:?}"
+        );
+        let a = argv(&["python3", "-c", PROBE_CONNECT, "example.com:443"]);
+        let out = MacosSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(15000), None),
+                network: &hosts,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            Some(3),
+            "non-allowlisted CONNECT must be refused by the proxy: {out:?}"
+        );
+        assert!(
+            out.stdout.contains("proxy-refused"),
+            "refusal must surface: {out:?}"
+        );
+    }
+
+    /// Linux: under `Hosts`, an allowlisted host is reachable THROUGH the proxy, and DIRECT egress
+    /// (raw socket to the origin, no proxy) is blocked — the deny-rest leg. The origin is live, so
+    /// a failure to connect can only be the enforcement (landlock `ConnectTcp` restricted to the
+    /// proxy port), never connection-refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hosts_policy_allows_proxy_and_blocks_direct_egress() {
+        let origin = start_test_origin();
+        let origin_port = origin.local_addr().unwrap().port();
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let hosts = orchestrator_core::NetworkPolicy::Hosts(vec!["127.0.0.1".to_string()]);
+        // Leg 1: allowlisted, through the proxy.
+        let a = argv(&[
+            "python3",
+            "-c",
+            PROBE_CONNECT,
+            &format!("127.0.0.1:{origin_port}"),
+        ]);
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(15000), None),
+                network: &hosts,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            Some(0),
+            "allowlisted CONNECT through the proxy must succeed: {out:?}"
+        );
+        assert!(
+            out.stdout.contains("tunneled"),
+            "tunnel must reach the origin: {out:?}"
+        );
+        // Leg 2: the SAME destination, dialed directly (no proxy) — must be blocked.
+        const DIRECT: &str = r#"import socket, sys
+try:
+    socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=5)
+    print('direct-ok')
+    sys.exit(0)
+except OSError:
+    print('direct-blocked')
+    sys.exit(2)
+"#;
+        let a = argv(&["python3", "-c", DIRECT, &origin_port.to_string()]);
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(15000), None),
+                network: &hosts,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            Some(2),
+            "direct egress must be blocked under Hosts: {out:?}"
+        );
+        assert!(
+            out.stdout.contains("direct-blocked") && !out.stdout.contains("direct-ok"),
+            "direct connect must fail: {out:?}"
+        );
+        // Leg 3: a non-allowlisted host through the proxy is refused.
+        let a = argv(&["python3", "-c", PROBE_CONNECT, "example.com:443"]);
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(15000), None),
+                network: &hosts,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            Some(3),
+            "non-allowlisted CONNECT must be refused by the proxy: {out:?}"
+        );
+        assert!(
+            out.stdout.contains("proxy-refused"),
+            "refusal must surface: {out:?}"
+        );
+    }
+
+    /// Linux: under `Hosts`, IP sockets are TCP-only — UDP socket creation is denied (seccomp), so
+    /// no UDP exfil/DNS bypass. Contrast against `Any` (positive control).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hosts_policy_blocks_udp_socket_creation() {
+        const UDP: &str = r#"import socket, sys
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.close()
+    print('udp-ok')
+    sys.exit(0)
+except OSError:
+    print('udp-blocked')
+    sys.exit(2)
+"#;
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let a = argv(&["python3", "-c", UDP]);
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(15000), None),
+                network: &orchestrator_core::NetworkPolicy::Hosts(vec!["127.0.0.1".to_string()]),
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            Some(2),
+            "UDP sockets must be denied under Hosts: {out:?}"
+        );
+        assert!(out.stdout.contains("udp-blocked"), "UDP must fail: {out:?}");
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(15000), None),
+                network: &orchestrator_core::NetworkPolicy::Any,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            Some(0),
+            "positive control: Any allows UDP: {out:?}"
+        );
+        assert!(out.stdout.contains("udp-ok"));
+    }
+
+    /// Linux AC3 fail-closed with a live egress policy: under `Hosts`, a confinement setup failure
+    /// (unopenable workspace ⇒ landlock build fails) refuses loud — never an unconfined run, and
+    /// never a proxy-less run that would bypass the allowlist.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hosts_policy_refuses_when_setup_fails() {
+        let a = argv(&["sh", "-c", "echo x"]);
+        let bogus = std::path::PathBuf::from("/nonexistent-workspace-xyz"); // unopenable
+        let r = LinuxSandbox.run(&SandboxSpec {
+            argv: &a,
+            workspace: &bogus,
+            caps: &caps(Some(5000), None),
+            network: &orchestrator_core::NetworkPolicy::Hosts(vec!["127.0.0.1".to_string()]),
+            stdin: None,
+        });
+        assert!(
+            matches!(r, Err(OrchestratorError::Tool { .. })),
+            "setup failure under Hosts must refuse loud: {r:?}"
         );
     }
 }

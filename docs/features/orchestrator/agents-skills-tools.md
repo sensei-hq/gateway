@@ -172,8 +172,22 @@ source: crates/orchestrator*
 > (`socket(AF_INET|AF_INET6|AF_PACKET)` + `io_uring_setup` → EPERM) under `Deny`, built-in-parent /
 > applied-in-child via the `spawn_capped_with` seam, fail-closed (refuse if a mechanism can't be
 > enforced). Verified in a Docker Linux container + `ubuntu-latest` CI (the dev box is macOS).
-> **Deferred:** precise network host allowlists (an egress proxy — `Hosts` is coarse both
-> platforms), a `close_range` egress-hardening, a `shell` reconciler, an output-size cap,
+> **AG-8 egress proxy (landed, #156):** a `Hosts` policy now enforces PRECISE host allowlists in
+> the sandbox via a per-sandbox CONNECT proxy (`EgressProxy` on a `127.0.0.1:0` listener, living
+> for the sandbox lifetime; the child is steered at it via `HTTP(S)_PROXY`/`http(s)_proxy` with a
+> cleared `NO_PROXY` — no bypass). Allowlist semantics mirror the s1 grant (`host_covers`: exact +
+> `*.suffix` wildcard with a dot boundary). **Linux deny-rest (enforced):** the child is
+> restricted to the proxy — landlock `ConnectTcp` on the proxy's ephemeral port (a child-hook
+> self-test proves the net rule is enforced, else refuse-loud) plus a TCP-only seccomp filter
+> (non-TCP IP sockets / AF_PACKET / io_uring → EPERM); a raw direct socket to a non-allowlisted
+> host fails. Child-side DNS is unavailable (UDP blocked); the proxy resolves targets. **macOS
+> gap (named, not hidden):** Seatbelt cannot filter by destination port/host, so the child is
+> steered at the proxy but a direct dial is NOT blocked — enforcement there is the proxy
+> allowlist for proxy users. **Residual (Linux):** landlock mediates ports, not addresses, so the
+> child could connect to any address on the proxy's ephemeral port (that port listens only on
+> loopback, so other addresses are dead in practice). Proxy setup failure refuses loud, never an
+> unconfined run. `Deny`/`Any`, `ResourceCaps`, and the fs/workspace confinement are unchanged.
+> **Deferred:** a `close_range` egress-hardening, a `shell` reconciler, an output-size cap,
 > read-confinement, cgroups, BSD `pledge`/`unveil`.
 >
 > **SP-6 s3 — a human-backed agent (who answers is a REGISTRY fact):** `AgentDefinition`
