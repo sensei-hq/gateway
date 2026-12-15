@@ -549,7 +549,6 @@ async fn execute_enforces_per_capability_override() {
     );
 }
 
-#[tokio::test]
 // --- gh#198: fail-closed construction + reserved quota under concurrency ---
 #[test]
 fn try_new_with_store_rejects_quota_constraints_without_a_store() {
@@ -564,13 +563,15 @@ fn try_new_with_store_rejects_quota_constraints_without_a_store() {
             per_capability: HashMap::new(),
         }),
     };
-    let err = Gateway::try_new_with_store(
+    let err = match Gateway::try_new_with_store(
         config,
         AdapterRegistry::new(),
         CircuitBreakerManager::new(CircuitBreakerConfig::default()),
         None,
-    )
-    .expect_err("quota constraints without a store must fail construction");
+    ) {
+        Ok(_) => panic!("quota constraints without a store must fail construction"),
+        Err(err) => err,
+    };
     assert!(
         matches!(err, GatewayError::InvalidConfig(_)),
         "expected InvalidConfig, got {err:?}"
@@ -841,6 +842,7 @@ async fn in_memory_holds_count_against_the_limit_until_released_or_committed() {
     store.release(&second).await.unwrap();
 }
 
+#[tokio::test]
 async fn reserved_capability_returns_unsupported_not_no_adapter() {
     // A model may declare a reserved capability (e.g. ImageEdit); a request
     // for it must surface an honest "not yet supported" error rather than the
