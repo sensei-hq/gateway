@@ -23,13 +23,21 @@ impl AdmissionGate for CircuitBreakerGate {
 }
 
 /// Behavior-preserving breaker write-side: success→record_success, failure→record_failure.
+///
+/// The observers are best-effort (gh#197): after each write the sink fires
+/// the endpoint's NEW state so a caller can persist it and re-seed peers via
+/// `Gateway::apply_breaker_state`. The circuit logic itself is untouched.
 pub struct CircuitBreakerSink {
     breaker: CircuitBreakerManager,
+    observers: crate::circuit_breaker::BreakerBroadcaster,
 }
 
 impl CircuitBreakerSink {
-    pub fn new(breaker: CircuitBreakerManager) -> Self {
-        Self { breaker }
+    pub fn new(
+        breaker: CircuitBreakerManager,
+        observers: crate::circuit_breaker::BreakerBroadcaster,
+    ) -> Self {
+        Self { breaker, observers }
     }
 }
 
@@ -67,17 +75,26 @@ impl HealthRecorder for CircuitBreakerSink {
         }
         if o.success {
             self.breaker.record_success(o.endpoint);
+            // Announce the new state best-effort (gh#197, mirroring the
+            // lockout sink's fire on every set). A success that resets the
+            // failure count also announces, so a peer re-seeded from it
+            // clears the count too.
+            self.observers
+                .fire(o.endpoint, self.breaker.get_state(o.endpoint));
             None
         } else if is_client_error(o.error) {
             // Caller fault — the endpoint said nothing about its health.
-            // No vote in either direction (gh#108).
+            // No vote in either direction (gh#108). No announce: the state
+            // did not change.
             None
         } else {
             self.breaker.record_failure(o.endpoint);
             // Read the resulting state PURELY via `get_state` (no Open→HalfOpen
             // side effect, unlike `open_until`/`can_execute`). If this failure
             // just tripped the breaker Open, surface its `next_retry`.
-            match self.breaker.get_state(o.endpoint) {
+            let state = self.breaker.get_state(o.endpoint);
+            self.observers.fire(o.endpoint, state);
+            match state {
                 crate::circuit_breaker::BreakerState::Open { next_retry } => Some(next_retry),
                 _ => None,
             }
@@ -218,13 +235,15 @@ mod tests {
 
     #[test]
     fn circuit_breaker_sink_records_success_and_failure() {
-        use crate::circuit_breaker::{BreakerState, CircuitBreakerConfig, CircuitBreakerManager};
+        use crate::circuit_breaker::{
+            BreakerBroadcaster, BreakerState, CircuitBreakerConfig, CircuitBreakerManager,
+        };
         let cb = CircuitBreakerManager::new(CircuitBreakerConfig {
             threshold: 1,
             ..Default::default()
         });
         cb.can_execute("r:m"); // init
-        let sink = CircuitBreakerSink::new(cb.clone());
+        let sink = CircuitBreakerSink::new(cb.clone(), BreakerBroadcaster::new());
         // A failure that trips the breaker to Open returns the `next_retry` it
         // just wrote (read purely via `get_state`, not the side-effecting reads).
         let returned = sink.on_outcome(&AttemptOutcome {
@@ -262,7 +281,7 @@ mod tests {
             ..Default::default()
         });
         cb2.can_execute("r:o");
-        let sink2 = CircuitBreakerSink::new(cb2.clone());
+        let sink2 = CircuitBreakerSink::new(cb2.clone(), BreakerBroadcaster::new());
         let returned = sink2.on_outcome(&AttemptOutcome {
             endpoint: "r:o",
             router: "r",
@@ -283,14 +302,16 @@ mod tests {
     /// vote; server/transport faults still trip it.
     #[test]
     fn sink_ignores_client_errors_but_counts_server_faults() {
-        use crate::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
+        use crate::circuit_breaker::{
+            BreakerBroadcaster, CircuitBreakerConfig, CircuitBreakerManager,
+        };
         use crate::types::error::GatewayError;
         let cb = CircuitBreakerManager::new(CircuitBreakerConfig {
             threshold: 1,
             ..Default::default()
         });
         cb.can_execute("r:m");
-        let sink = CircuitBreakerSink::new(cb.clone());
+        let sink = CircuitBreakerSink::new(cb.clone(), BreakerBroadcaster::new());
         // 400 → client error → no vote → still Closed.
         let returned = sink.on_outcome(&AttemptOutcome {
             endpoint: "r:m",
