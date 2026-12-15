@@ -890,11 +890,107 @@ impl Gateway {
             } else {
                 metrics::counter!("gateway.calls.failed").increment(1);
             }
+            // Labelled series (gh#204) — emitted from the trace, beside the
+            // unlabelled counters above. Labels carry no secrets (router/model
+            // ids only) and are bounded by the gateway config, so cardinality
+            // is one series per configured endpoint.
+            for attempt in &trace.trace.attempts {
+                let status = match attempt.status {
+                    AttemptStatus::Success => "success",
+                    AttemptStatus::Failed => "failed",
+                };
+                metrics::counter!(
+                    "gateway.attempts",
+                    "router" => attempt.adapter.clone(),
+                    "model" => attempt.model.clone(),
+                    "status" => status
+                )
+                .increment(1);
+                metrics::histogram!(
+                    "gateway.attempt_latency_ms",
+                    "router" => attempt.adapter.clone(),
+                    "model" => attempt.model.clone(),
+                    "status" => status
+                )
+                .record(attempt.duration_ms as f64);
+                if let Some(usage) = &attempt.tokens {
+                    metrics::counter!(
+                        "gateway.tokens_total",
+                        "router" => attempt.adapter.clone(),
+                        "model" => attempt.model.clone(),
+                        "kind" => "input"
+                    )
+                    .increment(u64::from(usage.input_tokens));
+                    metrics::counter!(
+                        "gateway.tokens_total",
+                        "router" => attempt.adapter.clone(),
+                        "model" => attempt.model.clone(),
+                        "kind" => "output"
+                    )
+                    .increment(u64::from(usage.output_tokens));
+                    metrics::counter!(
+                        "gateway.tokens_total",
+                        "router" => attempt.adapter.clone(),
+                        "model" => attempt.model.clone(),
+                        "kind" => "total"
+                    )
+                    .increment(u64::from(usage.total_tokens));
+                }
+                // Dollars are fractional but `metrics` counters are u64, so
+                // cost counts micro-dollars (`cost * 1e6`, rounded).
+                if let Some(cost) = attempt.cost {
+                    metrics::counter!(
+                        "gateway.cost_micro_usd_total",
+                        "router" => attempt.adapter.clone(),
+                        "model" => attempt.model.clone()
+                    )
+                    .increment((cost * 1_000_000.0).round() as u64);
+                }
+                if attempt.fallback_triggered {
+                    metrics::counter!(
+                        "gateway.fallbacks",
+                        "router" => attempt.adapter.clone(),
+                        "model" => attempt.model.clone()
+                    )
+                    .increment(1);
+                }
+            }
+            for skipped in &trace.trace.skipped {
+                metrics::counter!(
+                    "gateway.gates.decisions",
+                    "gate" => Self::gate_label(&skipped.reason),
+                    "router" => skipped.router.clone(),
+                    "model" => skipped.model.clone()
+                )
+                .increment(1);
+            }
         }
         if let Some(store) = &self.store
             && let Err(e) = store.insert_execution_trace(&trace).await
         {
             tracing::warn!(error = %e, "failed to record execution trace (metering is best-effort)");
+        }
+    }
+
+    /// Map a rendered skip reason back to the gate that refused the
+    /// candidate (gh#204). The rendered strings are `SkipReason`'s
+    /// `Display` forms (`skip_reason.rs`), so this matches on their stable
+    /// prefixes; every structural skip (misconfig / wrong capability /
+    /// caller policy) folds into `structural`.
+    #[cfg(feature = "metrics")]
+    fn gate_label(reason: &str) -> &'static str {
+        if reason.starts_with("circuit breaker") {
+            "circuit_breaker"
+        } else if reason.starts_with("router cooling") {
+            "cooldown"
+        } else if reason.starts_with("model locked out") {
+            "lockout"
+        } else if reason.starts_with("over budget") || reason.starts_with("model has no pricing") {
+            "budget"
+        } else if reason.starts_with("estimated ") {
+            "context_window"
+        } else {
+            "structural"
         }
     }
 

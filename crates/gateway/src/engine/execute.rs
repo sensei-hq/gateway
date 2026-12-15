@@ -47,7 +47,11 @@ impl super::Gateway {
     /// already lives in `attempt_candidate`.
     #[tracing::instrument(
         skip(self, request),
-        fields(capability = ?request.capability, chain = ?request.chain)
+        fields(
+            capability = ?request.capability,
+            chain = ?request.chain,
+            correlation_id = request.correlation_id.as_deref().unwrap_or("")
+        )
     )]
     pub async fn execute(
         &self,
@@ -381,6 +385,15 @@ impl super::Gateway {
     /// `execute` — not this function — writes the call's trace: the trace needs the
     /// routing decision, which does not exist until the walk is over (see
     /// [`build_trace`]).
+    #[tracing::instrument(
+        skip(self, request, candidate, attempts, contributions),
+        fields(
+            sequence,
+            router = %candidate.router,
+            model = %candidate.model,
+            correlation_id = request.correlation_id.as_deref().unwrap_or("")
+        )
+    )]
     pub(super) async fn attempt_candidate(
         &self,
         request: &InferenceRequest,
