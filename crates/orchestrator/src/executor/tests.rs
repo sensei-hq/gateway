@@ -6734,6 +6734,10 @@ mod hitl_hooks;
 /// and escalated questions.
 mod confirm_hooks;
 
+/// #193 (sensei-hq/gateway, engine half of torii#47): approver lists, the run
+/// issuer, and identity-checked answers — the engine-owned `answer_*` APIs.
+mod approvers;
+
 /// Acceptance §9.1 — run + node lifecycle fires in order.
 #[tokio::test]
 async fn hooks_fire_run_and_node_lifecycle_in_order() {

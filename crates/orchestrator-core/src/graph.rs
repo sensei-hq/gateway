@@ -2766,6 +2766,51 @@ mod tests {
         assert_eq!(serde_json::from_str::<PlannerRef>(&s).unwrap(), r);
     }
 
+    /// #193: an old graph (no `approvers` anywhere) loads as OPEN — every one
+    /// of the five answerable variants — which is today's behavior exactly.
+    #[test]
+    fn an_old_graph_without_approvers_loads_as_open() {
+        let cases = [
+            r#"{"AwaitSignal":{"timeout":null,"key":null}}"#,
+            r#"{"HumanGate":{"options":[],"timeout":null}}"#,
+            r#"{"Agent":{"agent":"a","input":null,"phase":null}}"#,
+            r#"{"Loop":{"body":{"ModelCall":{"chain":"c"}},"input":null,"gate":{"Human":{"agent":"r","menu":[]}},"max_iters":1}}"#,
+            r#"{"Loop":{"body":{"ModelCall":{"chain":"c"}},"input":null,"gate":{"HumanOnce":{"agent":"r"}},"max_iters":1}}"#,
+        ];
+        for json in cases {
+            let kind: NodeKind = serde_json::from_str(json).expect("old graph still loads");
+            let approvers = match &kind {
+                NodeKind::AwaitSignal { approvers, .. }
+                | NodeKind::HumanGate { approvers, .. }
+                | NodeKind::Agent { approvers, .. } => approvers,
+                NodeKind::Loop {
+                    gate: GateSpec::Human { approvers, .. } | GateSpec::HumanOnce { approvers, .. },
+                    ..
+                } => approvers,
+                other => panic!("wrong variant: {other:?}"),
+            };
+            assert!(approvers.is_none(), "absent approvers read as open: {json}");
+        }
+    }
+
+    /// #193: a graph WITH approver lists round-trips intact.
+    #[test]
+    fn approver_lists_round_trip_through_serde() {
+        let kind = NodeKind::HumanGate {
+            options: vec![],
+            timeout: None,
+            approvers: Some(vec![crate::principal::Principal::with_role("alice", "ops")]),
+        };
+        let back: NodeKind = serde_json::from_str(&serde_json::to_string(&kind).unwrap()).unwrap();
+        match back {
+            NodeKind::HumanGate { approvers, .. } => assert_eq!(
+                approvers,
+                Some(vec![crate::principal::Principal::with_role("alice", "ops")])
+            ),
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
     /// SP-6 s1: confirms (by actually round-tripping, not just compiling) that
     /// `chrono::Duration` serializes/deserializes under `serde_json` given this crate's
     /// `chrono = { features = ["serde"] }` — the fact `AwaitSignal.timeout` relies on.

@@ -1218,6 +1218,42 @@ mod tests {
         );
     }
 
+    /// #193: an old journal (no issuer anywhere) loads as "no issuer" — the
+    /// approver lists then stand alone, exactly the pre-#193 behavior — and
+    /// the format stays at 1 because the field is additive.
+    #[test]
+    fn an_old_journal_loads_with_no_issuer() {
+        assert_eq!(FORMAT_VERSION, 1);
+        let e: JournalEvent =
+            serde_json::from_str(r#"{"RunStarted":{"version":"v1","budget":{"total_tokens":9}}}"#)
+                .expect("old RunStarted still loads");
+        match e {
+            JournalEvent::RunStarted { issuer, .. } => assert!(issuer.is_none()),
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// #193: the issuer round-trips through the journal.
+    #[test]
+    fn the_issuer_round_trips_through_the_journal() {
+        assert_eq!(FORMAT_VERSION, 1);
+        let started = JournalEvent::RunStarted {
+            version: "v1".into(),
+            budget: None,
+            money_budget: None,
+            issuer: Some(crate::principal::Principal::with_role("jerry", "ops")),
+        };
+        let back: JournalEvent =
+            serde_json::from_str(&serde_json::to_string(&started).unwrap()).unwrap();
+        match back {
+            JournalEvent::RunStarted { issuer, .. } => assert_eq!(
+                issuer,
+                Some(crate::principal::Principal::with_role("jerry", "ops"))
+            ),
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
     /// AG-12: an old journal (no money fields anywhere) loads as "no money cap, no cost".
     #[test]
     fn an_old_journal_loads_with_no_money_cap_and_no_cost() {
