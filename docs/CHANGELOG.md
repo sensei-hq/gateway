@@ -4,6 +4,24 @@ One entry per workspace release (v0.1.0 … v0.16.0). The workspace version is
 tracked in `Cargo.toml`; every crate inherits it, and `site/package.json`
 carries its own copy, so bump both together.
 
+## Unreleased
+
+### Gate, signal and human-turn authorization (#193, engine half of torii#47)
+
+- Approver lists, the run issuer, and identity-checked answers. `AwaitSignal`,
+  `HumanGate`, `Agent`, `GateSpec::Human` and `GateSpec::HumanOnce` carry an
+  optional `approvers` list: absent is open (any answer accepted, today's
+  behavior exactly); present admits only principals matching an entry exactly
+  on id and role, plus the run's issuer (by id) — so `Some(vec![])` admits
+  only the issuer. `RunStarted.issuer` records who submitted the run
+  (`Executor::with_issuer`). The engine-owned `answer_gate` / `answer_signal`
+  (+ keyed) / `answer_agent` / `answer_loop_gate` / `answer_loop_once` /
+  `answer_tool_confirm` APIs authorize the principal before journaling
+  anything — with an optional `Authorizer` port (`with_authorizer`) for
+  identity validation — and record the principal's id as `actor`; a refusal
+  is `OrchestratorError::NotAuthorized` and appends nothing. Additive only:
+  `FORMAT_VERSION` stays 1.
+
 ## 0.16.0 (2026-12-14) — AG-8 (#135–#166), #199, #200
 
 ### Breaking for store implementors

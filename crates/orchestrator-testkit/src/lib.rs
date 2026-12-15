@@ -28,9 +28,9 @@
 
 use chrono::{DateTime, Duration, Utc};
 use orchestrator_core::{
-    ConfigStore, ContentStore, ContextKey, ContextStore, ExecutionJournal, Graph, JournalEvent,
-    NodeId, OrchestratorError, RegistryConfig, RunId, RunStatus, SchedulerStore, Scope, SkillDef,
-    Snapshot, WakeAttempt, digest_of,
+    ConfigStore, ContentStore, ContextKey, ContextStore, ExecutionJournal, GateOption, GateOutcome,
+    Graph, JournalEvent, Node, NodeId, NodeKind, OrchestratorError, Principal, RegistryConfig,
+    RunId, RunStatus, SchedulerStore, Scope, SkillDef, Snapshot, WakeAttempt, digest_of,
 };
 
 fn fresh_run() -> RunId {
@@ -48,6 +48,7 @@ fn started(version: &str) -> JournalEvent {
         version: version.into(),
         budget: None,
         money_budget: None,
+        issuer: None,
     }
 }
 
@@ -104,6 +105,23 @@ pub async fn journal(j: &dyn ExecutionJournal) {
         b_loaded.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
         vec![b_seq],
         "journal: runs are isolated — another run's events never appear"
+    );
+
+    // #193: a RunStarted carrying an issuer round-trips through the store —
+    // the answer APIs read the issuer back off the journal.
+    let issued = JournalEvent::RunStarted {
+        version: "v1".into(),
+        budget: None,
+        money_budget: None,
+        issuer: Some(Principal::with_role("jana", "ops")),
+    };
+    let c = fresh_run();
+    j.append(c, issued.clone()).await.expect("append");
+    let c_loaded = j.load(c).await.expect("load");
+    assert_eq!(
+        c_loaded.iter().map(|(_, e)| enc(e)).collect::<Vec<_>>(),
+        vec![enc(&issued)],
+        "journal: a RunStarted carrying an issuer loads exactly as appended"
     );
 
     // Tail load: strictly greater than `since`.
@@ -243,6 +261,7 @@ pub async fn journal(j: &dyn ExecutionJournal) {
             money_budget: Some(orchestrator_core::MoneyBudget {
                 total_micro_usd: 100_000,
             }),
+            issuer: None,
         },
         JournalEvent::EffectRecorded {
             node: NodeId("n1".into()),
@@ -920,6 +939,53 @@ pub async fn scheduler(s: &dyn SchedulerStore) {
         status_of(s, rp).await,
         Some(RunStatus::Paused),
         "scheduler: renewing a paused row changes nothing"
+    );
+
+    // #193: a graph carrying approver lists round-trips intact through
+    // enqueue/claim — the list the answer APIs read back is the one the
+    // author submitted. Last, because the sweeps above are store-wide and
+    // exact-counted: a live or terminal extra row earlier would break them
+    // for a reason unrelated to this clause.
+    let approver_graph = Graph {
+        nodes: vec![
+            Node {
+                id: NodeId("gate".into()),
+                kind: NodeKind::HumanGate {
+                    options: vec![GateOption {
+                        name: "ship".into(),
+                        outcome: GateOutcome::Complete,
+                    }],
+                    timeout: None,
+                    approvers: Some(vec![Principal::with_role("jana", "ops")]),
+                },
+                deps: vec![],
+            },
+            Node {
+                id: NodeId("wait".into()),
+                kind: NodeKind::AwaitSignal {
+                    timeout: None,
+                    key: None,
+                    approvers: Some(vec![Principal::new("piotr")]),
+                },
+                deps: vec![],
+            },
+        ],
+    };
+    let r1b = fresh_run();
+    s.enqueue(r1b, &approver_graph, t0).await.expect("enqueue");
+    let claimed = s
+        .claim_due(t0 + Duration::seconds(61), lease, 10)
+        .await
+        .expect("claim");
+    let mine = claimed
+        .iter()
+        .find(|(r, _)| *r == r1b)
+        .map(|(_, g)| g)
+        .expect("our run is claimed");
+    assert_eq!(
+        enc(mine),
+        enc(&approver_graph),
+        "scheduler: a claim returns the run's graph with its approver lists intact"
     );
 }
 

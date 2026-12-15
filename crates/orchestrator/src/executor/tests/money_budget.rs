@@ -327,6 +327,7 @@ async fn the_react_turn_and_map_item_producers_journal_their_cost() {
                 agent: AgentRef("a".into()),
                 input: serde_json::json!("hi"),
                 phase: None,
+                approvers: None,
             },
             deps: vec![],
         }],
@@ -430,6 +431,7 @@ async fn spending_exactly_the_money_cap_stops_the_run_on_the_gate() {
                 money_budget: Some(MoneyBudget {
                     total_micro_usd: cap,
                 }),
+                issuer: None,
             },
         )
         .await

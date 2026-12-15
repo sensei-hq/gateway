@@ -39,6 +39,7 @@ fn hold() -> Node {
         kind: NodeKind::AwaitSignal {
             timeout: None,
             key: None,
+            approvers: None,
         },
         deps: vec![],
     }

@@ -134,6 +134,20 @@ pub enum OrchestratorError {
     /// scheduler retries a backend fault, and this is the one backend fault a retry must
     /// not cure. A run that raises it is filed terminal for an operator, who can reconcile
     /// the provider-side spend before re-driving.
+    /// #193: a human answer was refused before anything was journaled — the
+    /// principal is not on the node's approver list (and is not the run's
+    /// issuer), or the wired [`Authorizer`](crate::principal::Authorizer)
+    /// did not validate the identity. Raised by the executor's answer APIs
+    /// (`answer_gate`, `answer_signal`, `answer_agent`, `answer_loop_gate`,
+    /// `answer_loop_once`, `answer_tool_confirm`); a refusal is a caller
+    /// refusal, never a journal write, so a run that raises it has journaled
+    /// NOTHING new — the caller can correct the principal or the list and
+    /// answer again.
+    #[error("principal {principal:?} is not authorized to answer node {node:?}")]
+    NotAuthorized {
+        principal: crate::principal::Principal,
+        node: NodeId,
+    },
     #[error(
         "spend not recorded at {node:?}: a paid model call's usage could not be journaled ({source}) — not retried automatically, because a re-drive would dispatch and pay for the call again"
     )]

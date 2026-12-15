@@ -15,6 +15,7 @@ pub mod ids;
 pub mod journal;
 pub mod plan;
 pub mod planner;
+pub mod principal;
 pub mod reconcile;
 pub mod redact;
 pub mod registry;
@@ -48,6 +49,7 @@ pub use planner::{
     ChoiceAnswer, ChoiceOption, ChoiceOrder, ChoiceOrderKind, ChoiceQuestion, ChoiceRef,
     ModelDispatch, PLANNER_AREA, Planner, PlannerSelector, RESERVED_SELECT_ID, RulePlannerSelector,
 };
+pub use principal::{Authorizer, Principal};
 pub use reconcile::{ReconcileOutcome, ReconcileProvider, idempotency_key};
 pub use redact::{PatternRedactor, Redactor};
 pub use registry::{

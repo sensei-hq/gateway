@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::OrchestratorError;
 use crate::ids::NodeId;
+use crate::principal::Principal;
 
 /// The kind of work a node performs. Two variants: a raw `ModelCall` that
 /// compiles directly into an `InferenceRequest` (slice 1), and an `Agent` node
@@ -19,6 +20,15 @@ pub enum NodeKind {
         /// `None` resolves via the agent's explicit `chain` or its `(area,kind)`
         /// binding. A node attribute, fixed for the run — not a mid-loop transition.
         phase: Option<String>,
+        /// Who may answer a human-backed agent node's question (`#193`): `None`
+        /// (and any pre-#193 graph) is OPEN — any answer is accepted, today's
+        /// behavior exactly. `Some(list)` admits only principals exactly matching
+        /// an entry on both id and role, plus the run's issuer (by id); a
+        /// `Some(vec![])` therefore admits ONLY the issuer. Read by the
+        /// executor's `answer_agent`/`answer_tool_confirm`; a model-backed
+        /// agent has no human answer, so the field is inert there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approvers: Option<Vec<Principal>>,
     },
     /// A single DAG node that fans out INTERNALLY over `over`, running `body`
     /// once per item concurrently (bounded by `concurrency`), then folding the
@@ -115,6 +125,14 @@ pub enum NodeKind {
         timeout: Option<chrono::Duration>,
         #[serde(default)]
         key: Option<String>,
+        /// Who may answer this node (`#193`): `None` (and any pre-#193 graph)
+        /// is OPEN — any answer is accepted, today's behavior exactly.
+        /// `Some(list)` admits only principals exactly matching an entry on
+        /// both id and role, plus the run's issuer (by id); a `Some(vec![])`
+        /// therefore admits ONLY the issuer. Read by the executor's
+        /// `answer_signal`/`answer_signal_key`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approvers: Option<Vec<Principal>>,
     },
     /// SP-6 s2: ask a human to pick one of an enumerated `options` menu — the TYPED
     /// layer over `AwaitSignal`, the way `Branch` layers a decision over an arbitrary
@@ -134,17 +152,29 @@ pub enum NodeKind {
     /// the `AwaitSignal` answer — does NOT complete a gate, because it carries no menu
     /// choice to resolve against `Complete`/`Fail`.
     ///
-    /// **`actor` is ATTRIBUTION, not AUTHENTICATION** (spec §7). It is whatever string the
-    /// caller supplied (`torii run gate --as`, defaulting to `$USER`), so the output field
-    /// records who CLAIMED to decide — anyone who can reach the journal can write any
-    /// actor. It must NOT be branched on as an access control: nothing stops
-    /// `BranchCond::FieldEquals("actor", "alice")`, and the `2b-quater` exhaustiveness
-    /// check filters arms on `field == "decision"` only, so an actor-keyed arm validates
-    /// silently and would give an author a two-person sign-off they do not have. Only
-    /// `decision` is a decision.
+    /// **`actor` is the authenticated decider when the answer came through
+    /// `Executor::answer_gate`** (`#193`): the engine checks the principal
+    /// against this node's approver list (and the run's issuer) BEFORE
+    /// journaling, and records the principal's id as `actor`. A raw journal
+    /// append is still free text — anyone who can reach the journal can write
+    /// any `actor` — so the guarantee is scoped to the answer APIs, not to
+    /// the field. It must NOT be branched on as an access control by
+    /// downstream readers either way: nothing stops
+    /// `BranchCond::FieldEquals("actor", "alice")`, and the `2b-quater`
+    /// exhaustiveness check filters arms on `field == "decision"` only, so an
+    /// actor-keyed arm validates silently. Only `decision` is a decision.
+    ///
+    /// `approvers` (`#193`): `None` (and any pre-#193 graph) is OPEN — any
+    /// answer is accepted, today's behavior exactly. `Some(list)` admits only
+    /// principals exactly matching an entry on both id and role, plus the
+    /// run's issuer (by id); a `Some(vec![])` therefore admits ONLY the
+    /// issuer. An empty menu's hygiene is separate — see
+    /// [`Graph::validate_dag`].
     HumanGate {
         options: Vec<GateOption>,
         timeout: Option<chrono::Duration>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approvers: Option<Vec<Principal>>,
     },
 }
 
@@ -272,6 +302,14 @@ pub enum GateSpec {
     /// over the current iteration's output rather than a fixed answer.
     HumanOnce {
         agent: crate::registry::AgentRef,
+        /// Who may name the stop condition (`#193`): `None` (and any
+        /// pre-#193 graph) is OPEN — any answer is accepted, today's behavior
+        /// exactly. `Some(list)` admits only principals exactly matching an
+        /// entry on both id and role, plus the run's issuer (by id); a
+        /// `Some(vec![])` therefore admits ONLY the issuer. Read by the
+        /// executor's `answer_loop_once`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approvers: Option<Vec<Principal>>,
     },
     /// SP-6 s4. The `AgentRef` supplies the QUESTION (its `system_prompt` and activated
     /// skills) and the SLA (its `backed_by: human { timeout }`); the `menu` supplies the
@@ -286,6 +324,14 @@ pub enum GateSpec {
     Human {
         agent: crate::registry::AgentRef,
         menu: Vec<LoopGateOption>,
+        /// Who may pick from this menu (`#193`): `None` (and any pre-#193
+        /// graph) is OPEN — any answer is accepted, today's behavior
+        /// exactly. `Some(list)` admits only principals exactly matching an
+        /// entry on both id and role, plus the run's issuer (by id); a
+        /// `Some(vec![])` therefore admits ONLY the issuer. Read by the
+        /// executor's `answer_loop_gate`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approvers: Option<Vec<Principal>>,
     },
 }
 
@@ -738,7 +784,7 @@ impl Graph {
         // keyed signal could not route unambiguously. The SET is the one
         // validate_dag allocated and the nested recursion shares.
         for node in &self.nodes {
-            let NodeKind::AwaitSignal { timeout, key } = &node.kind else {
+            let NodeKind::AwaitSignal { timeout, key, .. } = &node.kind else {
                 continue;
             };
             if let Some(timeout) = timeout {
@@ -797,7 +843,10 @@ impl Graph {
         // every other run in that batch. Defence in depth is cheap; a poisoned worker is
         // not.
         for node in &self.nodes {
-            let NodeKind::HumanGate { options, timeout } = &node.kind else {
+            let NodeKind::HumanGate {
+                options, timeout, ..
+            } = &node.kind
+            else {
                 continue;
             };
             // Empty / empty-name / duplicate — the rules every enumerated menu obeys,
@@ -1389,6 +1438,7 @@ mod tests {
                 kind: NodeKind::AwaitSignal {
                     timeout: None,
                     key: Some("".into()),
+                    approvers: None,
                 },
                 deps: vec![],
             }],
@@ -1411,6 +1461,7 @@ mod tests {
             kind: NodeKind::AwaitSignal {
                 timeout: None,
                 key: Some("order-42".into()),
+                approvers: None,
             },
             deps: vec![],
         };
@@ -1431,6 +1482,7 @@ mod tests {
             kind: NodeKind::AwaitSignal {
                 timeout: None,
                 key: key.map(str::to_string),
+                approvers: None,
             },
             deps: vec![],
         };
@@ -1451,18 +1503,20 @@ mod tests {
             old,
             NodeKind::AwaitSignal {
                 timeout: None,
-                key: None
+                key: None,
+                approvers: None
             }
         ));
 
         let keyed = NodeKind::AwaitSignal {
             timeout: None,
             key: Some("order-42".into()),
+            approvers: None,
         };
         let back: NodeKind = serde_json::from_str(&serde_json::to_string(&keyed).unwrap()).unwrap();
         assert!(matches!(
             back,
-            NodeKind::AwaitSignal { timeout: None, key: Some(ref k) } if k == "order-42"
+            NodeKind::AwaitSignal { timeout: None, key: Some(ref k), approvers: None } if k == "order-42"
         ));
     }
 
@@ -1631,6 +1685,7 @@ mod tests {
                     kind: NodeKind::AwaitSignal {
                         timeout: Some(bad),
                         key: None,
+                        approvers: None,
                     },
                     deps: vec![],
                 }],
@@ -1730,6 +1785,7 @@ mod tests {
                     kind: NodeKind::AwaitSignal {
                         timeout: ok,
                         key: None,
+                        approvers: None,
                     },
                     deps: vec![],
                 }],
@@ -1745,7 +1801,11 @@ mod tests {
         Graph {
             nodes: vec![Node {
                 id: NodeId("release".into()),
-                kind: NodeKind::HumanGate { options, timeout },
+                kind: NodeKind::HumanGate {
+                    options,
+                    timeout,
+                    approvers: None,
+                },
                 deps: vec![],
             }],
         }
@@ -1766,6 +1826,7 @@ mod tests {
                     kind: NodeKind::HumanGate {
                         options,
                         timeout: None,
+                        approvers: None,
                     },
                     deps: vec![],
                 },
@@ -2122,6 +2183,7 @@ mod tests {
                     stops: true,
                 },
             ],
+            approvers: None,
         };
         let json = serde_json::to_string(&gate).expect("serialises");
         // Pin the wire bytes, not just the round-trip: a round-trip alone is invariant
@@ -2137,7 +2199,11 @@ mod tests {
         );
         let back: GateSpec = serde_json::from_str(&json).expect("deserialises");
         match back {
-            GateSpec::Human { agent, menu } => {
+            GateSpec::Human {
+                agent,
+                menu,
+                approvers: None,
+            } => {
                 assert_eq!(agent.0, "reviewer");
                 assert_eq!(menu.len(), 2);
                 assert!(!menu[0].stops, "keep-going must not stop the loop");
@@ -2183,6 +2249,7 @@ mod tests {
                     gate: GateSpec::Human {
                         agent: crate::registry::AgentRef("reviewer".into()),
                         menu,
+                        approvers: None,
                     },
                     max_iters: 3,
                     budget_micro_usd: None,
@@ -2699,6 +2766,51 @@ mod tests {
         assert_eq!(serde_json::from_str::<PlannerRef>(&s).unwrap(), r);
     }
 
+    /// #193: an old graph (no `approvers` anywhere) loads as OPEN — every one
+    /// of the five answerable variants — which is today's behavior exactly.
+    #[test]
+    fn an_old_graph_without_approvers_loads_as_open() {
+        let cases = [
+            r#"{"AwaitSignal":{"timeout":null,"key":null}}"#,
+            r#"{"HumanGate":{"options":[],"timeout":null}}"#,
+            r#"{"Agent":{"agent":"a","input":null,"phase":null}}"#,
+            r#"{"Loop":{"body":{"ModelCall":{"chain":"c"}},"input":null,"gate":{"Human":{"agent":"r","menu":[]}},"max_iters":1}}"#,
+            r#"{"Loop":{"body":{"ModelCall":{"chain":"c"}},"input":null,"gate":{"HumanOnce":{"agent":"r"}},"max_iters":1}}"#,
+        ];
+        for json in cases {
+            let kind: NodeKind = serde_json::from_str(json).expect("old graph still loads");
+            let approvers = match &kind {
+                NodeKind::AwaitSignal { approvers, .. }
+                | NodeKind::HumanGate { approvers, .. }
+                | NodeKind::Agent { approvers, .. } => approvers,
+                NodeKind::Loop {
+                    gate: GateSpec::Human { approvers, .. } | GateSpec::HumanOnce { approvers, .. },
+                    ..
+                } => approvers,
+                other => panic!("wrong variant: {other:?}"),
+            };
+            assert!(approvers.is_none(), "absent approvers read as open: {json}");
+        }
+    }
+
+    /// #193: a graph WITH approver lists round-trips intact.
+    #[test]
+    fn approver_lists_round_trip_through_serde() {
+        let kind = NodeKind::HumanGate {
+            options: vec![],
+            timeout: None,
+            approvers: Some(vec![crate::principal::Principal::with_role("alice", "ops")]),
+        };
+        let back: NodeKind = serde_json::from_str(&serde_json::to_string(&kind).unwrap()).unwrap();
+        match back {
+            NodeKind::HumanGate { approvers, .. } => assert_eq!(
+                approvers,
+                Some(vec![crate::principal::Principal::with_role("alice", "ops")])
+            ),
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
     /// SP-6 s1: confirms (by actually round-tripping, not just compiling) that
     /// `chrono::Duration` serializes/deserializes under `serde_json` given this crate's
     /// `chrono = { features = ["serde"] }` — the fact `AwaitSignal.timeout` relies on.
@@ -2707,11 +2819,16 @@ mod tests {
         let k = NodeKind::AwaitSignal {
             timeout: Some(chrono::Duration::seconds(3600)),
             key: None,
+            approvers: None,
         };
         let s = serde_json::to_string(&k).unwrap();
         let back: NodeKind = serde_json::from_str(&s).unwrap();
         match back {
-            NodeKind::AwaitSignal { timeout, key } => {
+            NodeKind::AwaitSignal {
+                timeout,
+                key,
+                approvers: None,
+            } => {
                 assert_eq!(timeout, Some(chrono::Duration::seconds(3600)));
                 assert_eq!(key, None);
             }
@@ -2721,13 +2838,15 @@ mod tests {
         let none = NodeKind::AwaitSignal {
             timeout: None,
             key: None,
+            approvers: None,
         };
         let s = serde_json::to_string(&none).unwrap();
         assert!(matches!(
             serde_json::from_str::<NodeKind>(&s).unwrap(),
             NodeKind::AwaitSignal {
                 timeout: None,
-                key: None
+                key: None,
+                approvers: None
             }
         ));
     }
