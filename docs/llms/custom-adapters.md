@@ -80,6 +80,7 @@ Implement only what your provider does; register into each:
 | `ImageModel` | `generate_image` | `ImageRequest` / `ImageResponse` |
 | `VideoModel` | `generate_video` | `VideoRequest` / `VideoResponse` |
 | `DecisionModel` | `decide` (no streaming) | `DecisionRequest` / `DecisionResponse` |
+| `RerankModel` | `rerank` (no streaming) | `RerankRequest` / `RerankResponse` |
 
 A chat+embed adapter implements both and registers into both maps from its single
 `register_into` — one `Arc`, two capabilities.
