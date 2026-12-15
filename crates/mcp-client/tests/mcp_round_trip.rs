@@ -19,14 +19,12 @@ async fn mcp_list_and_call_round_trip() {
 
 #[test]
 fn mcp_tool_maps_to_registry_spec() {
-    let tool = mcp_client::McpTool {
-        info: mcp_client::McpToolInfo {
-            name: "echo".into(),
-            description: Some("echoes".into()),
-            input_schema: serde_json::json!({"type": "object"}),
-            annotations: serde_json::Value::Null,
-        },
-    };
+    let tool = mcp_client::McpTool::new(mcp_client::McpToolInfo {
+        name: "echo".into(),
+        description: Some("echoes".into()),
+        input_schema: serde_json::json!({"type": "object"}),
+        annotations: serde_json::Value::Null,
+    });
     let spec = tool.as_spec();
     assert_eq!(spec.name, "echo");
     assert!(spec.validate_args(&serde_json::json!({})).is_ok());

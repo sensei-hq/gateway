@@ -9,6 +9,7 @@
 //! [`McpTool`] adapts one remote tool to orchestrator-core's [`ToolSpec`]
 //! (for discovery/registration); [`McpClient::call`] executes it.
 
+use std::collections::HashMap;
 use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,92 @@ pub struct McpToolInfo {
     pub annotations: Value,
 }
 
+/// Operator-assigned MCP tool policy (gh#195): effect class, permissions,
+/// credential refs, and whether the tool needs human confirmation. Carried on
+/// [`McpTool`]; [`McpTool::as_spec`] projects it onto orchestrator-core's
+/// [`ToolSpec`].
+///
+/// Safe default: `Mutation` with confirmation — an unknown remote tool is
+/// treated as state-changing and the operator is asked before it runs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToolConfig {
+    /// The tool's effect class. Defaults to `Mutation` (the cautious choice).
+    #[serde(default = "default_effect_class")]
+    pub effect_class: orchestrator_core::EffectClass,
+    /// The tool's declared maximum surface (disclosure; the agent grant is the
+    /// runtime ceiling). Defaults to deny-everything.
+    #[serde(default)]
+    pub permissions: orchestrator_core::Permissions,
+    /// Credential refs the tool needs (resolved by the broker). Defaults to none.
+    #[serde(default)]
+    pub credentials: Vec<String>,
+    /// Whether the operator should require human confirmation before this tool
+    /// runs (i.e. list the tool in
+    /// `orchestrator_core::AgentDefinition::confirm_tools`). Defaults to `true`.
+    #[serde(default = "default_confirm")]
+    pub confirm: bool,
+}
+
+fn default_effect_class() -> orchestrator_core::EffectClass {
+    orchestrator_core::EffectClass::Mutation
+}
+
+fn default_confirm() -> bool {
+    true
+}
+
+impl Default for McpToolConfig {
+    fn default() -> Self {
+        Self {
+            effect_class: default_effect_class(),
+            permissions: orchestrator_core::Permissions::default(),
+            credentials: Vec::new(),
+            confirm: default_confirm(),
+        }
+    }
+}
+
+/// Per-server MCP client configuration (gh#195): the protocol version offered
+/// at `initialize`, the default tool policy, and per-tool overrides.
+/// [`McpServerConfig::config_for`] resolves the policy for one tool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    /// MCP protocol version offered at `initialize`. Defaults to `2024-11-05`.
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: String,
+    /// The [`McpToolConfig`] applied to tools without an entry in [`Self::tools`].
+    #[serde(default)]
+    pub defaults: McpToolConfig,
+    /// Per-tool overrides, keyed by tool name. Win over [`Self::defaults`].
+    #[serde(default)]
+    pub tools: HashMap<String, McpToolConfig>,
+}
+
+fn default_protocol_version() -> String {
+    "2024-11-05".to_string()
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            protocol_version: default_protocol_version(),
+            defaults: McpToolConfig::default(),
+            tools: HashMap::new(),
+        }
+    }
+}
+
+impl McpServerConfig {
+    /// The [`McpToolConfig`] for `tool`: its per-tool override when present,
+    /// else the server default.
+    pub fn config_for(&self, tool: &str) -> McpToolConfig {
+        self.tools
+            .get(tool)
+            .cloned()
+            .unwrap_or_else(|| self.defaults.clone())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct JsonRpcRequest {
     jsonrpc: &'static str,
@@ -91,8 +178,19 @@ pub struct McpClient {
 }
 
 impl McpClient {
-    /// Spawn `command` (+ `args`) as an MCP stdio server and `initialize`.
+    /// Spawn `command` (+ `args`) as an MCP stdio server and `initialize`
+    /// with the default [`McpServerConfig`].
     pub async fn connect(command: &str, args: &[&str]) -> McpResult<Self> {
+        Self::connect_with_config(command, args, McpServerConfig::default()).await
+    }
+
+    /// Like [`Self::connect`], but `initialize` offers
+    /// `config.protocol_version` and the client reports `CARGO_PKG_VERSION`.
+    pub async fn connect_with_config(
+        command: &str,
+        args: &[&str],
+        config: McpServerConfig,
+    ) -> McpResult<Self> {
         let mut child = tokio::process::Command::new(command)
             .args(args)
             .stdin(Stdio::piped())
@@ -111,7 +209,7 @@ impl McpClient {
             .request(
                 "initialize",
                 serde_json::json!({
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": config.protocol_version,
                     "capabilities": {},
                     "clientInfo": {"name": "sensei-mcp-client", "version": env!("CARGO_PKG_VERSION")}
                 }),
@@ -219,20 +317,40 @@ impl McpClient {
 #[derive(Debug, Clone)]
 pub struct McpTool {
     pub info: McpToolInfo,
+    pub config: McpToolConfig,
 }
 
 impl McpTool {
+    /// The tool with the default [`McpToolConfig`] (Mutation with confirmation).
+    pub fn new(info: McpToolInfo) -> Self {
+        Self {
+            info,
+            config: McpToolConfig::default(),
+        }
+    }
+
+    /// The tool with an explicit [`McpToolConfig`].
+    pub fn with_config(info: McpToolInfo, config: McpToolConfig) -> Self {
+        Self { info, config }
+    }
+
+    /// Whether the operator should require human confirmation before this tool
+    /// runs (list it in `orchestrator_core::AgentDefinition::confirm_tools`).
+    pub fn requires_confirmation(&self) -> bool {
+        self.config.confirm
+    }
+
     pub fn as_spec(&self) -> ToolSpec {
         ToolSpec {
             name: self.info.name.clone(),
             description: self.info.description.clone(),
             input_schema: self.info.input_schema.clone(),
-            effect_class: orchestrator_core::EffectClass::Observation,
+            effect_class: self.config.effect_class,
             ttl_secs: None,
             source: None,
-            permissions: orchestrator_core::Permissions::default(),
+            permissions: self.config.permissions.clone(),
             activation: orchestrator_core::Activation::default(),
-            credentials: vec![],
+            credentials: self.config.credentials.clone(),
             llm_retry_on_failure: false,
         }
     }
@@ -253,13 +371,22 @@ pub struct McpToolAdapter {
 
 impl McpToolAdapter {
     pub async fn connect(command: &str, args: &[&str], tool: &str) -> Result<Self, McpError> {
-        let mut client = McpClient::connect(command, args).await?;
+        Self::connect_with_config(command, args, tool, McpServerConfig::default()).await
+    }
+
+    pub async fn connect_with_config(
+        command: &str,
+        args: &[&str],
+        tool: &str,
+        config: McpServerConfig,
+    ) -> Result<Self, McpError> {
+        let mut client = McpClient::connect_with_config(command, args, config.clone()).await?;
         let tools = client.list_tools().await?;
         let info = tools
             .into_iter()
             .find(|t| t.name == tool)
             .ok_or_else(|| McpError::Protocol(format!("mcp tool {tool:?} not listed")))?;
-        let spec = McpTool { info: info.clone() }.as_spec();
+        let spec = McpTool::with_config(info.clone(), config.config_for(tool)).as_spec();
         Ok(Self {
             spec,
             tool_name: info.name,
