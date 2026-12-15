@@ -116,6 +116,24 @@ pub trait GatewayStore: Send + Sync {
         since: DateTime<Utc>,
     ) -> Result<Vec<(String, f64)>, GatewayError>;
 
+    /// Aggregate usage per MODEL since `since` (a rolling-window start), for
+    /// the dynamic intra-tier strategies (`Headroom` / `LeastUsed`, gh#208):
+    /// one entry per model with recorded calls in the window; a model with
+    /// none is absent (the ordering reads absent as zero). The window is the
+    /// caller's to choose — it should match the tier's allowance reset (e.g.
+    /// the month start for a monthly allowance).
+    ///
+    /// DEFAULT: empty — "no usage known", so the dynamic strategies degrade
+    /// to `Priority` order exactly as before. Pre-existing implementors get
+    /// this for free (the defaulted-method seam, gh#198); override it to
+    /// make `Headroom` / `LeastUsed` real.
+    async fn get_usage_by_model_since(
+        &self,
+        _since: DateTime<Utc>,
+    ) -> Result<Vec<(String, UsageTotals)>, GatewayError> {
+        Ok(Vec::new())
+    }
+
     /// Aggregate a subject's usage since `since` (a rolling-window start), for
     /// AUTH quota enforcement. Counts only calls attributed to `subject_id`
     /// (`InferenceCall::subject_id`); an unknown subject yields zeroes.
@@ -303,6 +321,27 @@ impl GatewayStore for InMemoryStore {
         }
         let mut result: Vec<(String, f64)> = map.into_iter().collect();
         result.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(result)
+    }
+
+    async fn get_usage_by_model_since(
+        &self,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<(String, UsageTotals)>, GatewayError> {
+        let calls = self.calls.lock().unwrap();
+        let mut map: HashMap<String, UsageTotals> = HashMap::new();
+        for c in calls.iter().filter(|c| c.recorded_at >= since) {
+            let totals = map.entry(c.model.clone()).or_default();
+            let input = c.input_tokens.unwrap_or(0) as u64;
+            let output = c.output_tokens.unwrap_or(0) as u64;
+            totals.requests += 1;
+            totals.input_tokens += input;
+            totals.output_tokens += output;
+            totals.total_tokens += input + output;
+            totals.cost_usd_millis += (c.cost_usd.max(0.0) * 1000.0).round() as u64;
+        }
+        let mut result: Vec<(String, UsageTotals)> = map.into_iter().collect();
+        result.sort_by(|a, b| a.0.cmp(&b.0)); // determinism: id order
         Ok(result)
     }
 
@@ -767,6 +806,97 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(usage, UsageTotals::default());
+    }
+
+    // 7d. Per-model usage folds every recorded call for that model since the
+    // window start (gh#208 — the usage-read port the dynamic tier strategies
+    // order by). Old calls are excluded; a model with no calls is absent.
+    #[tokio::test]
+    async fn in_memory_usage_by_model_since_folds_per_model_totals() {
+        let store = InMemoryStore::default();
+        let now = Utc::now();
+        let since = now - Duration::hours(1);
+        let c1 = make_call(None, "m1", 0.01, now);
+        let c2 = make_call(None, "m1", 0.02, now);
+        let c3 = make_call(None, "m2", 0.05, now);
+        // Before the window — excluded from every model's totals.
+        let c4 = make_call(None, "m1", 0.04, now - Duration::hours(2));
+        for c in [&c1, &c2, &c3, &c4] {
+            store.insert_inference_call(c).await.unwrap();
+        }
+
+        let mut by_model: HashMap<String, UsageTotals> = store
+            .get_usage_by_model_since(since)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        let m1 = by_model.remove("m1").expect("m1 recorded in window");
+        assert_eq!(m1.requests, 2);
+        assert_eq!(m1.total_tokens, 300); // make_call: 100 in + 50 out per call
+        assert_eq!(m1.cost_usd_millis, 30);
+        let m2 = by_model.remove("m2").expect("m2 recorded in window");
+        assert_eq!(m2.requests, 1);
+        assert_eq!(m2.total_tokens, 150);
+        assert!(
+            by_model.is_empty(),
+            "a model with no in-window calls is absent"
+        );
+    }
+
+    // 7e. The defaulted port degrades to "no usage known" for stores that do
+    // not implement it (back-compat, gh#208).
+    #[tokio::test]
+    async fn default_usage_by_model_since_is_empty() {
+        struct Bare;
+        #[async_trait::async_trait]
+        impl GatewayStore for Bare {
+            async fn insert_inference_call(
+                &self,
+                _c: &InferenceCall,
+            ) -> Result<Uuid, GatewayError> {
+                Ok(Uuid::new_v4())
+            }
+            async fn get_inference_calls_by_session(
+                &self,
+                _s: Uuid,
+            ) -> Result<Vec<InferenceCall>, GatewayError> {
+                Ok(Vec::new())
+            }
+            async fn get_spend_since(&self, _d: DateTime<Utc>) -> Result<f64, GatewayError> {
+                Ok(0.0)
+            }
+            async fn get_spend_by_model_since(
+                &self,
+                _d: DateTime<Utc>,
+            ) -> Result<Vec<(String, f64)>, GatewayError> {
+                Ok(Vec::new())
+            }
+            async fn get_usage_since(
+                &self,
+                _s: Uuid,
+                _d: DateTime<Utc>,
+            ) -> Result<UsageTotals, GatewayError> {
+                Ok(UsageTotals::default())
+            }
+            async fn insert_execution_trace(&self, _t: &StoredTrace) -> Result<Uuid, GatewayError> {
+                Ok(Uuid::new_v4())
+            }
+            async fn get_execution_trace(
+                &self,
+                _i: Uuid,
+            ) -> Result<Option<StoredTrace>, GatewayError> {
+                Ok(None)
+            }
+            async fn get_traces_by_call(&self, _i: Uuid) -> Result<Vec<StoredTrace>, GatewayError> {
+                Ok(Vec::new())
+            }
+        }
+        let usages = Bare
+            .get_usage_by_model_since(Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+        assert!(usages.is_empty(), "the default port reports no usage");
     }
 
     // 8. Insert and get trace
