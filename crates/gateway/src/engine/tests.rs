@@ -4078,6 +4078,49 @@ impl crate::adapters::capability::ChatModel for FakeStreamMidFailerWithUsage {
     }
 }
 
+/// gh#208 — a chunk-level scrubber replacing one marker with the fixed
+/// placeholder, in the shape the orchestrator executor applies at its own
+/// dispatch (`redact_text` over the whole chunk string).
+struct MarkerRedactor;
+
+impl crate::engine::redact::StreamRedactor for MarkerRedactor {
+    fn redact_chunk(&self, content: &str) -> String {
+        content.replace("world", "[REDACTED]")
+    }
+}
+
+/// gh#208 — with a [`crate::engine::redact::StreamRedactor`] wired, each
+/// yielded chunk's content passes through it at dispatch, so a consumer
+/// never sees the marker.
+#[tokio::test]
+async fn stream_chunks_are_redacted_at_dispatch_when_a_redactor_is_wired() {
+    let gw = Gateway::new(
+        mid_gateway_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_stream_redactor(Arc::new(MarkerRedactor));
+    gw.adapters
+        .register_chat(Arc::new(FakeStreamer {
+            id: "mid".to_string(),
+        }))
+        .await;
+
+    let events = collect_stream(&gw, &mid_chat_request()).await;
+    let contents: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Chunk { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        contents,
+        vec!["Hello, ", "[REDACTED]!"],
+        "the second chunk's marker is scrubbed before it reaches the consumer"
+    );
+}
+
 async fn collect_stream(gw: &Gateway, request: &InferenceRequest) -> Vec<StreamEvent> {
     use futures::StreamExt;
     let mut stream = gw

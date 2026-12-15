@@ -155,6 +155,9 @@ impl super::Gateway {
         let adapters = self.adapters.clone();
         let recorders = self.recorders.clone();
         let store = self.store.clone();
+        // The chunk redactor rides into the `'static` stream (it must be
+        // applied per chunk inside the walker, before each yield).
+        let stream_redactor = self.stream_redactor.clone();
         // The pre-flight `reservation` rides into the `'static` stream so it
         // can be ended at the terminal record sites (see `commit_quota`).
         let request = request.clone();
@@ -336,8 +339,20 @@ impl super::Gateway {
                                 // usage — so consumers counting chunks see
                                 // the same stream as before gh#103.
                                 if !chunk.content.is_empty() || !chunk.tool_calls.is_empty() {
+                                    // Redact at dispatch (gh#208): the wired
+                                    // redactor scrubs this chunk's content
+                                    // before any consumer sees it — the same
+                                    // position and pure-string shape as the
+                                    // executor's own dispatch-time redaction.
+                                    // Unwired ⇒ identity (today's behaviour).
+                                    let content = match &stream_redactor {
+                                        Some(redactor) => {
+                                            redactor.redact_chunk(&chunk.content)
+                                        }
+                                        None => chunk.content,
+                                    };
                                     yield StreamEvent::Chunk {
-                                        content: chunk.content,
+                                        content,
                                         tool_calls: chunk.tool_calls,
                                         finish_reason: chunk.finish_reason,
                                     };

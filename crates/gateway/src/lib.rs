@@ -33,6 +33,7 @@ pub use consensus::ConsensusResult;
 /// worth a public surface.
 pub use engine::estimate_input_tokens_pessimistic;
 pub use engine::observe::ExecutionObserver;
+pub use engine::redact::StreamRedactor;
 pub use engine::{Gateway, GatewayHealthSnapshot};
 pub use facade::{BuildSkipped, Facade, FacadeBuilder};
 pub use panel::{PanelResponse, PanelSlotResult};
