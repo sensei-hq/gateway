@@ -171,6 +171,7 @@ impl Cost {
 /// How far a call's reported cost can be trusted, and what a cap was charged
 /// for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CostBasis {
     /// Computed from operator pricing and the usage the provider reported, or
     /// a flat fee. As exact as the reported usage. `cost` is `Some`.
@@ -210,13 +211,16 @@ pub struct Attribution {
     /// The model id that was dispatched to the provider.
     pub api_model_id: String,
     /// `None` means the adapter reported none. It is never fabricated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
     /// `None` when the cost is unknown or nothing was billed; see
     /// [`CostBasis`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
     pub cost_basis: CostBasis,
     /// The selection-time estimate in USD ([`CostEstimate::estimated`]).
     /// `None` for an unpriced model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_estimated: Option<f64>,
     /// What this call charged against dollar caps, in micro-USD, rounded up.
     /// Includes earlier attempts of the same call that were charged.
@@ -236,7 +240,12 @@ pub struct Attribution {
 /// NaN, infinity and negative input return `u64::MAX`: a figure that cannot
 /// be trusted never reads as free. Sum charged micros with `saturating_add`.
 pub fn ceil_micros(micro_usd: f64) -> u64 {
-    micro_usd as u64
+    if !micro_usd.is_finite() || micro_usd < 0.0 {
+        return u64::MAX;
+    }
+    // `as` saturates, so a finite figure past the integer range pins at
+    // `u64::MAX` too.
+    ((micro_usd * 1000.0).round() / 1000.0).ceil() as u64
 }
 
 /// [`ceil_micros`] of a figure in dollars: `ceil_micros(usd * 1e6)`.

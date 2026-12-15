@@ -58,8 +58,8 @@ pub(super) fn cost_micro_usd(cost: &kernel::types::cost::Cost) -> Option<u64> {
     ))
 }
 
-/// AG-12: round a non-negative micro-dollar figure UP to an integer, ignoring float
-/// representation noise below a thousandth of a micro-dollar.
+/// AG-12: round a micro-dollar figure UP to an integer, ignoring float representation
+/// noise below a thousandth of a micro-dollar.
 ///
 /// A plain `ceil` is wrong here in a way that matters: the gateway's `f64` total for a
 /// call priced at exactly 21 000 micro-dollars comes back as `21000.000000000004`, and
@@ -69,10 +69,13 @@ pub(super) fn cost_micro_usd(cost: &kernel::types::cost::Cost) -> Option<u64> {
 /// while still charging any genuine sub-micro fraction of a nano-dollar or more as a
 /// whole micro-dollar — still biased high, just not by noise.
 ///
-/// `as` saturates on an out-of-range float, so an absurd figure pins the result at
-/// `u64::MAX` (which pauses the run) rather than wrapping it toward zero.
+/// The rounding itself is the kernel's [`ceil_micros`](kernel::types::cost::ceil_micros)
+/// (gh#241), so there is one rule for turning a micro-dollar float into a ledger integer.
+/// A figure that cannot be trusted — NaN, an infinity, a negative, or a finite value past
+/// the integer range — pins the result at `u64::MAX` (which pauses the run) rather than
+/// reading as free.
 pub(super) fn ceil_micro(micro: f64) -> u64 {
-    ((micro * 1000.0).round() / 1000.0).ceil() as u64
+    kernel::types::cost::ceil_micros(micro)
 }
 
 impl Executor {

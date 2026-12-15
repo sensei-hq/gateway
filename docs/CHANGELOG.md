@@ -51,6 +51,18 @@ carries its own copy, so bump both together.
   a `ModelPricing` with the same arithmetic as `Cost::from_usage_with_fee_and_cached`.
   `ModelPricing::is_flat()` is true when every token rate is zero, so the cost is the
   `per_request` fee and needs no usage.
+- Attribution vocabulary, additive. `gateway::types::cost` gains `Attribution` (one call's
+  itemized bill: `call_id`, `router`, `model`, `api_model_id`, `usage`, `cost`, `cost_basis`,
+  `cost_estimated`, `charged_usd_micros`) and `CostBasis` (`priced`, `unpriced`, `unmetered`,
+  `presumed`, `unbilled` on the wire), plus `ceil_micros` and `usd_to_micros_ceil`, which round
+  a figure up to whole micro-dollars without charging float noise. These are types only: no
+  response, stream event or error carries an `Attribution` yet.
+- **Behaviour change: micro-dollar rounding saturates on a figure it cannot trust.** The
+  orchestrator's `ceil_micro` now uses the kernel's `ceil_micros`, so a NaN or negative
+  micro-dollar figure rounds to `u64::MAX` instead of 0. Validated prices cannot produce
+  either. A negative or NaN input rate or `per_request` fee built in code, skipping
+  validation, used to reserve nothing under a run's money cap, so the call was dispatched;
+  the run now pauses before dispatch.
 
 ## 0.16.0 (2026-12-14) — AG-8 (#135–#166), #199, #200
 
