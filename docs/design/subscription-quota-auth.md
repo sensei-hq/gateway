@@ -7,7 +7,7 @@ feature:
   - ../features/governance/subscription-quota.md
   - ../features/routing/model-lockout.md
   - ../features/routing/quota-demote-to-tier.md
-source: crates/gateway/src/engine.rs, crates/gateway/src/store.rs
+source: crates/gateway/src/engine/mod.rs, crates/gateway/src/store.rs
 ---
 
 # Design: subscription/quota auth + metering (AUTH)
@@ -15,7 +15,7 @@ source: crates/gateway/src/engine.rs, crates/gateway/src/store.rs
 - **Status:** Approved (2026-07-18)
 - **Crate:** `gateway` (cloud). No `local-providers`/`local-engine` changes.
 - **Depends on:** the existing metering surface (`types/cost.rs`, `budget.rs`,
-  `store.rs`) and the capability-trait engine (`engine.rs`).
+  `store.rs`) and the capability-trait engine (`engine/mod.rs`).
 - **Sequence:** last of FOUNDATION → HF-B → HF-A → **AUTH**.
 - **Security:** most security-sensitive stream — the standing security gate
   (cargo audit + semgrep + credential/PII review) closes it out.

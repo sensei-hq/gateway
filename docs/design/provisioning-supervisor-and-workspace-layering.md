@@ -50,13 +50,13 @@ against the code):
   `#[derive(Clone)]` with every field an `Arc<RwLock<HashMap<..>>>`
   (`crates/gateway/src/adapters/mod.rs:40`), and `Gateway` holds that shared
   handle. `execute()` looks the adapter up **per request**
-  (`crates/gateway/src/engine.rs:244`). So the supervisor can register a local
+  (`crates/gateway/src/engine/mod.rs`). So the supervisor can register a local
   adapter **after** the gateway is already serving and requests pick it up
   immediately — no restart.
 - **Fallback already tolerates a missing adapter.** In the candidate walk, a
   router with no registered adapter records a failed attempt and continues to
-  the next candidate (`engine.rs:300`); exhaustion returns the aggregate
-  "all attempts failed" error (`engine.rs:482`). So "model not ready → try the
+  the next candidate (`engine/mod.rs`); exhaustion returns the aggregate
+  "all attempts failed" error (`engine/mod.rs`). So "model not ready → try the
   next chain candidate (e.g. cloud)" rides on existing machinery.
 
 ## 2. Target crate architecture
@@ -232,7 +232,7 @@ Owns readiness state; the `Gateway` stays a dumb executor.
   (vs. wrapping existing code).
 - **Registration** uses the confirmed `RegisterInto` / `register_*` path
   (`adapters/mod.rs:53`, `:80`); late registration is picked up per request
-  (`engine.rs:244`), so a model becomes usable the instant its job registers.
+  (`engine/mod.rs`), so a model becomes usable the instant its job registers.
 
 ## 4. §B — Chain viability pruning (in `gateway`)
 
@@ -299,7 +299,7 @@ impl ReadinessProbe for ProvisioningSupervisor { /* … */ }
 ```
 
 `Gateway` gains an optional probe, mirroring the existing optional `store`
-(`engine.rs:35`, `with_store` at `engine.rs:55`):
+(`engine/mod.rs`, `with_store` at `engine/mod.rs`):
 
 ```rust
 impl Gateway {
@@ -337,7 +337,7 @@ existing machinery plus the readiness signal.
   ```
 
   The candidate walk is untouched. Only at the terminal exhaustion point — where
-  `execute()` today builds `AllAttemptsFailed` (`engine.rs:482`) — does it, **if a
+  `execute()` today builds `AllAttemptsFailed` (`engine/mod.rs`) — does it, **if a
   probe is attached**, consult the probe for the attempted candidates (in
   priority order) and return `ModelNotReady { model, phase }` for the first whose
   phase `is_in_flight()`. With no probe attached, behavior is byte-identical to

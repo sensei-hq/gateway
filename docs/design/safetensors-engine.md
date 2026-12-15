@@ -2,7 +2,7 @@
 title: Safetensors Engine
 doctype: design
 module: local
-status: implemented
+status: planned
 feature:
   - ../features/local/embedded-inference.md
 source: crates/local-providers/src
