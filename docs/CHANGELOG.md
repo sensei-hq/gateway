@@ -34,6 +34,18 @@ carries its own copy, so bump both together.
 
 ### Cost attribution and caller caps (#241)
 
+- **Breaking: a request may not set both `chain` and `model`.** `execute` and
+  `execute_stream` refuse the pair with `GatewayError::InvalidRequest`, before selection and
+  before any provider call, whether or not a `router` is also set. Without a router it used
+  to walk the chain, price and record the chain's candidate, and send `request.model` to the
+  provider, so the model billed was not the model asked for. Use `routing.only.models` to
+  restrict a chain to some of its models.
+- **Behaviour change: a direct request sends the model's `api_model_id`.** The provider is
+  now asked for the selected candidate's resolved `api_model_id` on every path. A direct
+  request used to send the registry id from `request.model`. Nothing changes for a model
+  whose `api_model_id` is unset or equal to its id, and `InferenceResponse.model` still
+  reports the registry id.
+
 ## 0.16.0 (2026-12-14) — AG-8 (#135–#166), #199, #200
 
 ### Breaking for store implementors

@@ -4,7 +4,7 @@ use crate::store::UsageTotals;
 use crate::types::config::{MeterUnit, Window};
 use crate::types::decision::{DecisionContent, DecisionQuestion, DecisionQuestions};
 use crate::types::error::GatewayError;
-use crate::types::request::{MediaAttachment, Payload, RoutingPreferences};
+use crate::types::request::{InferenceRequest, MediaAttachment, Payload, RoutingPreferences};
 
 /// Refuse a request that carries TWO orderings.
 ///
@@ -24,6 +24,29 @@ pub(super) fn validate_routing(routing: Option<&RoutingPreferences>) -> Result<(
         return Err(GatewayError::InvalidRequest {
             message: "routing carries both `order` (authored) and `ranking` \
                       (measured); send exactly one ordering"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Refuse a request that names both a `chain` and a `model`.
+///
+/// A chain names its own candidates, and the walk selects, prices and records
+/// one of them. A `model` beside it could only be a second answer to the
+/// question the chain already settled: sent to the provider, it would be a model
+/// nobody priced or attributed (gh#241 I0). There is no reading of the pair that
+/// keeps "the model priced is the model sent", so it is refused whole, whether
+/// or not a `router` is also set. To narrow a chain to some of its models use
+/// `routing.only.models`.
+///
+/// Checked at BOTH entry points for the same reason as [`validate_routing`].
+pub(super) fn validate_model_pin(request: &InferenceRequest) -> Result<(), GatewayError> {
+    if request.chain.is_some() && request.model.is_some() {
+        return Err(GatewayError::InvalidRequest {
+            message: "request carries both `chain` and `model`; a chain selects its own \
+                      model, so send one or the other (use `routing.only.models` to \
+                      restrict a chain)"
                 .to_string(),
         });
     }

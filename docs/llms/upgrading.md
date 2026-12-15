@@ -17,6 +17,11 @@ only section for all three: each issue lists what you must touch under its own h
 
 ### gh#241 — cost attribution and caller caps
 
+| Area | Change | Action |
+|---|---|---|
+| `chain` + `model` | **Breaking (behaviour, not source).** A request that sets both is refused with `GatewayError::InvalidRequest` by `execute` and `execute_stream`, before selection and before any provider call, whether or not a `router` is also set. Without a router it used to walk the chain, price and record the chain's candidate, and send `request.model` to the provider | send one or the other. To restrict a chain to some of its models use `routing.only.models`. A service that forwards caller-supplied `chain` and `model` fields should reject the pair itself with a 4xx: `InvalidRequest` is the caller's mistake, not a provider fault |
+| Direct requests | the provider is asked for the model's resolved `api_model_id` (`ModelConfig.api_model_id`, else the registry id) instead of the registry id in `request.model`. `InferenceResponse.model` still reports the registry id | none when `api_model_id` is unset or equals the id. If a direct call only worked because the registry id reached the provider, correct that model's `api_model_id` |
+
 ## 0.12.x → 0.14.0 (System One decisions in the executor)
 
 The routing call path is unchanged. This is an orchestrator-crate addition plus one

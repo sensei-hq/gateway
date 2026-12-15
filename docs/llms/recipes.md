@@ -18,9 +18,11 @@ InferenceRequest { model: None, router: None, chain: Some("chat".into()), .. }
 InferenceRequest { model: None, router: Some("openai".into()), chain: None, .. }
 ```
 
-A caller-pinned `model` always wins. With a `chain`, failures walk to the next
-candidate when the error is in the chain's `fallback_triggers`. The `attempts`
-field on the response is the full trail (what was tried, what failed, why).
+Send a `model` or a `chain`, never both: the pair is `InvalidRequest`. The
+provider is always asked for the selected candidate's `api_model_id`. With a
+`chain`, failures walk to the next candidate when the error is in the chain's
+`fallback_triggers`. The `attempts` field on the response is the full trail
+(what was tried, what failed, why).
 
 ## Shape routing per request
 

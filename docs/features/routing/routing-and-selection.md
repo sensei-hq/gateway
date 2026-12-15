@@ -180,7 +180,9 @@ self.resolve_by_capability(criteria)
 
 Note the precedence: **`router` (or a chain-less `model`) wins over `chain`.**
 A request that sets *both* `router` and `chain` is resolved as a direct pair,
-not as a chain.
+not as a chain. A request that sets both `chain` and `model` never reaches this
+dispatch: the engine refuses it as `InvalidRequest` first (see
+[Injection at execute time](#injection-at-execute-time)).
 
 ### Per-candidate validation pipeline
 
@@ -307,32 +309,33 @@ There are two distinct model identifiers:
 
 ### Injection at execute time
 
-The engine only rewrites the outbound request's `model` when the **caller did
-not pin one**:
+The model sent to the provider is **always** the selected candidate's resolved
+`api_model_id`. `request.model` is never forwarded:
 
 ```rust
-let req_for_adapter: &InferenceRequest = if request.model.is_some() {
-    request                                   // caller-pinned: passed verbatim
-} else {
-    owned_request = InferenceRequest {
-        model: Some(candidate.api_model_id.clone()),  // resolved model injected
-        ..request.clone()
-    };
-    &owned_request
-};
+let model = Some(candidate.api_model_id.clone());
 ```
 
-So for chain/capability requests (no pinned `model`), the adapter receives the
-resolved `api_model_id`; without this the adapter would fall back to its own
-built-in default. This is exercised by the `chain_selection_injects_resolved_api_model_id`
-test, where a chain entry with `api_model_id: None` resolves `noop` → `noop-v2`
-from the model config and the adapter observes `noop-v2`.
+`execute` (`attempt_candidate`) and `execute_stream` both build the outbound
+model this way, so the model that selection priced and the attempt records is
+the model the provider is asked for.
 
-**Caveat:** a caller-pinned `request.model` is passed through *verbatim* and is
-**not** translated to its `api_model_id`. Because the direct tier requires that
-pinned string to be a registry key (step 3 above), pinning a model whose
-registry id differs from its `api_model_id` sends the *registry* id to the
-provider. Pin the provider-facing id directly if that matters. Either way,
+- **Direct request.** `request.model` is the registry key the candidate was
+  resolved *from* (step 3 above). A model whose registry id differs from its
+  `api_model_id` is sent as its `api_model_id`
+  (`a_direct_request_sends_the_resolved_api_model_id`,
+  `a_direct_stream_sends_the_resolved_api_model_id`).
+- **Chain / capability request.** The walk sends each candidate's own
+  `api_model_id` (`chain_selection_injects_resolved_api_model_id`, where a chain
+  entry with `api_model_id: None` resolves `noop` → `noop-v2` from the model
+  config and the adapter observes `noop-v2`).
+- **`chain` plus `model` is refused.** A chain names its own candidates, so a
+  model beside it could only be one that selection neither chose nor priced.
+  `engine::util::validate_model_pin` returns `GatewayError::InvalidRequest` at
+  both entry points, before selection and before any provider call, whether or
+  not a `router` is also set (`a_chain_request_cannot_pin_a_different_model`).
+  To narrow a chain to some of its models, use `routing.only.models`.
+
 `response.model` on success always reports the registry id (`candidate.model`).
 
 ---
@@ -352,7 +355,8 @@ explicit mode and has a single candidate, so there is nothing to fall back to (n
 
 ### 2. Named chain
 
-The caller sets `request.chain` (and no `router`, and no chain-less `model`).
+The caller sets `request.chain` (and no `router`, and no `model`: a chain and a
+model together are refused).
 The named `FallbackChainConfig` is walked in priority order, yielding an ordered
 candidate list; the engine tries them in turn, honouring the chain's
 `fallback_triggers` on provider errors. Tier 3 is the same machinery with the
@@ -402,7 +406,8 @@ Behaviours worth flagging when reading the source:
   trigger set, so a single provider error goes straight to `AllAttemptsFailed`.
 - **Adapter-not-found always continues**, unlike a provider error which only
   continues when a fallback trigger matches.
-- **Pinned models bypass `api_model_id` translation** (see the caveat above).
+- **`chain` and `model` are mutually exclusive.** The pair is `InvalidRequest`;
+  nothing is selected and no provider is called.
 - **Selection is deterministic only while priorities are distinct.** Since
   SP-ROUTE-1 the default strategy load-balances *within* an equal-priority
   group, so a chain that ties two entries may route two fresh requests
@@ -422,6 +427,13 @@ Feature: Routing & selection
   Scenario: A pinned model bypasses chains
     Given a request with model = "modelA"
     Then exactly one candidate (modelA) is produced with no fallback chain
+  Scenario: A chain request cannot also pin a model
+    Given a request with chain = "plan.frontier" and model = "modelA"
+    Then the request is refused as InvalidRequest and no provider is called
+  Scenario: A direct request sends the provider-facing id
+    Given model "modelA" configured with api_model_id = "modelA-2025"
+    And a request with router = "r1" and model = "modelA"
+    Then the provider is asked for "modelA-2025" and the response names "modelA"
   Scenario: A named chain selects by priority
     Given a request with chain = "plan.frontier"
     Then candidates are the chain's entries ordered by ascending priority

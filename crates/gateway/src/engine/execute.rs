@@ -78,6 +78,9 @@ impl super::Gateway {
         // tried, so the caller hears about its own contradiction instead of
         // getting an order it cannot account for (see `engine::util::validate_routing`).
         super::util::validate_routing(request.routing.as_ref())?;
+        // The model priced is the model sent: a chain picks its own model, so a
+        // request naming both is refused (see `engine::util::validate_model_pin`).
+        super::util::validate_model_pin(request)?;
 
         // 2. Build SelectionCriteria from request — the ONE construction site
         // (shared with streaming and the `selected_pricing` probe).
@@ -420,16 +423,12 @@ impl super::Gateway {
             "attempting candidate"
         );
 
-        // Resolve the model to send. Inject the selected candidate's resolved
-        // `api_model_id` when the caller didn't pin one, so chain/registry
-        // selection actually drives the provider model — otherwise the adapter
-        // falls back to its own built-in default. A caller-pinned
-        // `request.model` takes precedence.
-        let model = if request.model.is_some() {
-            request.model.clone()
-        } else {
-            Some(candidate.api_model_id.clone())
-        };
+        // The model sent is always the selected candidate's resolved
+        // `api_model_id` — the one selection priced and the attempt records —
+        // never `request.model`. On a direct request that field is the registry
+        // key selection resolved the candidate FROM; beside a chain it is refused
+        // before the walk (`engine::util::validate_model_pin`).
+        let model = Some(candidate.api_model_id.clone());
         let endpoint = candidate.endpoint_key();
         // Per-call credential override: a tenant-aware consumer resolves the
         // caller's key and injects it here, so the engine stays tenant-agnostic.
