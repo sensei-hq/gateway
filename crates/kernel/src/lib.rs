@@ -9,7 +9,8 @@ pub mod registry;
 pub mod types;
 
 pub use adapters::capability::{
-    ChatModel, DecisionModel, EmbedModel, ImageModel, Model, SttModel, TtsModel, VideoModel,
+    ChatModel, DecisionModel, EmbedModel, ImageModel, Model, RerankModel, SttModel, TtsModel,
+    VideoModel,
 };
 pub use adapters::{AdapterRegistry, RegisterInto};
 pub use readiness::{ProvisionEvent, ProvisionPhase, ReadinessProbe};

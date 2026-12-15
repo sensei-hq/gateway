@@ -383,6 +383,16 @@ pub enum Payload {
     Embed {
         texts: Vec<String>,
     },
+    /// Text reranking (gh#208): score candidate documents against a query
+    /// and return them best-first. The adapter answers with ranked input
+    /// indices + scores (see [`super::io::RerankResponse`]); `top_n` caps
+    /// the returned ranking when set.
+    Rerank {
+        query: String,
+        documents: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        top_n: Option<usize>,
+    },
     Stt {
         /// Raw audio bytes, base64-encoded for serde.
         #[serde(with = "base64_serde")]
@@ -833,6 +843,13 @@ pub struct InferenceResponse {
     /// Each answer's `confidence` is probability concentration, not correctness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decisions: Option<super::decision::DecisionAnswers>,
+    /// Reranked candidate documents, best first ([`Capability::TextRerank`],
+    /// gh#208). Each entry names the candidate by its input index with the
+    /// model's relevance score. `None` for every non-rerank capability;
+    /// absent from wire JSON written before the field existed (deserializes
+    /// defaulted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reranked: Option<Vec<super::io::RerankedDocument>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1202,6 +1219,49 @@ mod tests {
     }
 
     #[test]
+    fn rerank_request_serde() {
+        let request = InferenceRequest {
+            capability: Capability::TextRerank,
+            model: None,
+            router: None,
+            chain: None,
+            payload: Payload::Rerank {
+                query: "cats".to_string(),
+                documents: vec!["dogs".to_string(), "cats".to_string()],
+                top_n: Some(1),
+            },
+            budget: None,
+            auth: None,
+            panel: None,
+            consensus: None,
+            allow_fallback: true,
+            credentials: Default::default(),
+            routing: None,
+            correlation_id: None,
+            timeout_ms: None,
+            session_id: None,
+            project_id: None,
+        };
+
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains(r#""type":"rerank""#));
+
+        let deserialized: InferenceRequest = serde_json::from_str(&json).unwrap();
+        if let Payload::Rerank {
+            query,
+            documents,
+            top_n,
+        } = &deserialized.payload
+        {
+            assert_eq!(query, "cats");
+            assert_eq!(documents.len(), 2);
+            assert_eq!(*top_n, Some(1));
+        } else {
+            panic!("Expected Rerank payload");
+        }
+    }
+
+    #[test]
     fn response_deserializes_without_finish_reason() {
         // Wire JSON written before `finish_reason` existed must still
         // deserialize, with the new field defaulted to `None`.
@@ -1233,6 +1293,7 @@ mod tests {
             images: None,
             videos: None,
             decisions: None,
+            reranked: None,
             model: Some("claude-sonnet".to_string()),
             usage: Some(TokenUsage {
                 input_tokens: 10,
@@ -1299,6 +1360,7 @@ mod tests {
             images: None,
             videos: None,
             decisions: None,
+            reranked: None,
             model: None,
             usage: None,
             tool_calls: Vec::new(),
@@ -1746,6 +1808,7 @@ mod tests {
             images: None,
             videos: None,
             decisions: None,
+            reranked: None,
             model: Some("whisper-1".to_string()),
             usage: None,
             tool_calls: Vec::new(),
@@ -1776,6 +1839,7 @@ mod tests {
             images: None,
             videos: None,
             decisions: None,
+            reranked: None,
             model: Some("tts-1".to_string()),
             usage: None,
             tool_calls: Vec::new(),
@@ -1882,6 +1946,7 @@ mod tests {
             }]),
             videos: None,
             decisions: None,
+            reranked: None,
             model: Some("dall-e-3".to_string()),
             usage: None,
             tool_calls: Vec::new(),
@@ -2012,6 +2077,7 @@ mod tests {
                 duration_secs: Some(5.0),
             }]),
             decisions: None,
+            reranked: None,
             model: Some("video-gen-1".to_string()),
             usage: None,
             tool_calls: Vec::new(),

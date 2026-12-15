@@ -1611,6 +1611,7 @@ impl Executor {
             images: None,
             videos: None,
             decisions: None,
+            reranked: None,
             model: Some(model),
             usage: done_usage,
             tool_calls,

@@ -113,6 +113,7 @@ mod tests {
             images: None,
             videos: None,
             decisions: None,
+            reranked: None,
             model: None,
             usage: None,
             tool_calls: Vec::new(),

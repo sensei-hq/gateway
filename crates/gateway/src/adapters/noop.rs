@@ -166,6 +166,20 @@ impl crate::adapters::capability::DecisionModel for NoopAdapter {
 }
 
 #[async_trait]
+impl crate::adapters::capability::RerankModel for NoopAdapter {
+    async fn rerank(
+        &self,
+        _config: &RouterConfig,
+        _req: &kernel::types::io::RerankRequest,
+    ) -> Result<kernel::types::io::RerankResponse, GatewayError> {
+        Ok(kernel::types::io::RerankResponse {
+            degraded: true,
+            ..Default::default()
+        })
+    }
+}
+
+#[async_trait]
 impl crate::adapters::RegisterInto for NoopAdapter {
     async fn register_into(self: std::sync::Arc<Self>, reg: &crate::adapters::AdapterRegistry) {
         reg.register_chat(self.clone()).await;
@@ -174,7 +188,8 @@ impl crate::adapters::RegisterInto for NoopAdapter {
         reg.register_tts(self.clone()).await;
         reg.register_image(self.clone()).await;
         reg.register_video(self.clone()).await;
-        reg.register_decision(self).await;
+        reg.register_decision(self.clone()).await;
+        reg.register_rerank(self).await;
     }
 }
 

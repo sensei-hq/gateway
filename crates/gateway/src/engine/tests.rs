@@ -232,6 +232,174 @@ impl crate::adapters::capability::ChatModel for UsageAdapter {
     }
 }
 
+/// gh#208 — a `RerankModel` adapter returning a deterministic ranking:
+/// score decreases with index, so the ranked order is the input order.
+struct FakeReranker {
+    id: String,
+}
+
+impl crate::adapters::capability::Model for FakeReranker {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::adapters::capability::RerankModel for FakeReranker {
+    async fn rerank(
+        &self,
+        _cfg: &RouterConfig,
+        req: &crate::types::io::RerankRequest,
+    ) -> Result<crate::types::io::RerankResponse, GatewayError> {
+        Ok(crate::types::io::RerankResponse {
+            ranked: req
+                .documents
+                .iter()
+                .enumerate()
+                .map(|(index, _)| crate::types::io::RerankedDocument {
+                    index,
+                    score: 1.0 - index as f64,
+                })
+                .collect(),
+            usage: None,
+            degraded: false,
+        })
+    }
+}
+
+/// gh#208 — `Capability::TextRerank` dispatches through the registered
+/// `RerankModel` adapter and lands its ranking on `InferenceResponse`.
+#[tokio::test]
+async fn execute_dispatches_rerank_through_the_registered_adapter() {
+    let mut config = test_config_with_noop();
+    config.routers.insert(
+        "rerank".to_string(),
+        RouterConfig {
+            adapter: None,
+            url: "http://localhost".to_string(),
+            api_key_env: None,
+            api_key: None,
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: None,
+            headers: HashMap::new(),
+        },
+    );
+    config.models.insert(
+        "rerank".to_string(),
+        ModelConfig {
+            id: "rerank".to_string(),
+            api_model_id: None,
+            provider: "rerank".to_string(),
+            family: None,
+            capabilities: vec![Capability::TextRerank],
+            context_window: 4096,
+            max_output_tokens: 1024,
+            pricing: None,
+            catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
+        },
+    );
+    let gw = Gateway::new(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    );
+    gw.adapters
+        .register_rerank(Arc::new(FakeReranker {
+            id: "rerank".to_string(),
+        }))
+        .await;
+
+    let request = InferenceRequest {
+        capability: Capability::TextRerank,
+        model: Some("rerank".to_string()),
+        router: Some("rerank".to_string()),
+        chain: None,
+        payload: Payload::Rerank {
+            query: "cats".into(),
+            documents: vec!["dogs".into(), "cats".into(), "birds".into()],
+            top_n: None,
+        },
+        budget: None,
+        auth: None,
+        panel: None,
+        consensus: None,
+        allow_fallback: true,
+        credentials: Default::default(),
+        routing: None,
+        correlation_id: None,
+        timeout_ms: None,
+        session_id: None,
+        project_id: None,
+    };
+    let response = gw.execute(&request).await.unwrap();
+    assert!(response.success);
+    let ranked = response.reranked.expect("ranked docs on the response");
+    assert_eq!(ranked.len(), 3);
+    assert_eq!(ranked[0].index, 0);
+    assert!(response.content.is_none(), "rerank carries no chat content");
+}
+
+/// gh#208 — a rerank request on a router with NO registered rerank adapter is
+/// a no-adapter miss, not an `Unsupported` for the capability: the capability
+/// is real, the adapter is merely absent.
+#[tokio::test]
+async fn rerank_without_adapter_is_a_miss_not_unsupported() {
+    let mut config = test_config_with_noop();
+    config.models.insert(
+        "rerank".to_string(),
+        ModelConfig {
+            id: "rerank".to_string(),
+            api_model_id: None,
+            provider: "noop".to_string(),
+            family: None,
+            capabilities: vec![Capability::TextRerank],
+            context_window: 4096,
+            max_output_tokens: 1024,
+            pricing: None,
+            catalog: None,
+            supports_structured_output: true,
+            supports_tool_calling: true,
+            supports_vision: true,
+        },
+    );
+    let gw = Gateway::new(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    );
+    let request = InferenceRequest {
+        capability: Capability::TextRerank,
+        model: Some("rerank".to_string()),
+        router: Some("noop".to_string()),
+        chain: None,
+        payload: Payload::Rerank {
+            query: "cats".into(),
+            documents: vec!["cats".into()],
+            top_n: None,
+        },
+        budget: None,
+        auth: None,
+        panel: None,
+        consensus: None,
+        allow_fallback: true,
+        credentials: Default::default(),
+        routing: None,
+        correlation_id: None,
+        timeout_ms: None,
+        session_id: None,
+        project_id: None,
+    };
+    let err = gw.execute(&request).await.unwrap_err();
+    assert!(
+        !matches!(err, GatewayError::Unsupported { .. }),
+        "a real capability with no adapter must not report Unsupported: {err:?}"
+    );
+}
+
 // Adapter that records the model it receives via `chat`, so we can assert the
 // engine injects the chain-selected api_model_id rather than passing None.
 struct RecordingAdapter {
@@ -983,9 +1151,10 @@ async fn in_memory_holds_count_against_the_limit_until_released_or_committed() {
 
 #[tokio::test]
 async fn reserved_capability_returns_unsupported_not_no_adapter() {
-    // A model may declare a reserved capability (e.g. ImageEdit); a request
-    // for it must surface an honest "not yet supported" error rather than the
-    // misleading "no adapter registered".
+    // A model may declare a deprecated capability; a request for it must
+    // surface an honest "not supported" error rather than the misleading
+    // "no adapter registered" (gh#208 — rerank left this set when it was
+    // implemented; the three below remain, deliberately — see `Capability`).
     let mut routers = HashMap::new();
     routers.insert(
         "r".to_string(),
@@ -1008,7 +1177,11 @@ async fn reserved_capability_returns_unsupported_not_no_adapter() {
             api_model_id: None,
             provider: "r".to_string(),
             family: None,
-            capabilities: vec![Capability::ImageEdit],
+            capabilities: vec![
+                Capability::TextModerate,
+                Capability::ImageEdit,
+                Capability::ImageAnalyze,
+            ],
             context_window: 4096,
             max_output_tokens: 1024,
             pricing: None,
@@ -1029,37 +1202,53 @@ async fn reserved_capability_returns_unsupported_not_no_adapter() {
     let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
     let gw = Gateway::new(config, AdapterRegistry::new(), cb);
 
-    let request = InferenceRequest {
-        capability: Capability::ImageEdit,
-        model: Some("m".to_string()),
-        router: Some("r".to_string()),
-        chain: None,
-        // No ImageEdit payload exists; any constructible payload works — the
-        // reserved arm errors before the payload is inspected.
-        payload: Payload::ImageGenerate {
-            prompt: "x".to_string(),
-            size: None,
-            quality: None,
-            style: None,
-            n: 1,
-        },
-        budget: None,
-        auth: None,
-        panel: None,
-        consensus: None,
-        allow_fallback: true,
-        credentials: Default::default(),
-        routing: None,
-        correlation_id: None,
-        timeout_ms: None,
-        session_id: None,
-        project_id: None,
-    };
-    let msg = gw.execute(&request).await.unwrap_err().to_string();
-    assert!(
-        msg.contains("not yet supported") || msg.contains("reserved"),
-        "expected an honest reserved-capability error, got: {msg}"
-    );
+    for capability in [
+        Capability::TextModerate,
+        Capability::ImageEdit,
+        Capability::ImageAnalyze,
+    ] {
+        let request = InferenceRequest {
+            capability: capability.clone(),
+            model: Some("m".to_string()),
+            router: Some("r".to_string()),
+            chain: None,
+            // No payload exists for any of these; any constructible payload
+            // works — the deprecated arm errors before the payload is
+            // inspected.
+            payload: Payload::ImageGenerate {
+                prompt: "x".to_string(),
+                size: None,
+                quality: None,
+                style: None,
+                n: 1,
+            },
+            budget: None,
+            auth: None,
+            panel: None,
+            consensus: None,
+            allow_fallback: true,
+            credentials: Default::default(),
+            routing: None,
+            correlation_id: None,
+            timeout_ms: None,
+            session_id: None,
+            project_id: None,
+        };
+        let err = gw.execute(&request).await.unwrap_err();
+        // `execute` aggregates the per-candidate `Unsupported` into
+        // `AllAttemptsFailed` (it triggers fallback); the honest error
+        // survives as the attempt detail, and it must NOT read as a
+        // missing-adapter miss.
+        let msg = err.to_string();
+        assert!(
+            msg.contains("(deprecated capability)"),
+            "expected an honest deprecated-capability error, got: {msg}"
+        );
+        assert!(
+            !msg.contains("no adapter registered"),
+            "a deprecated capability must not read as a missing adapter, got: {msg}"
+        );
+    }
 }
 
 #[tokio::test]

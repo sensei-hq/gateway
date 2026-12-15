@@ -1,7 +1,8 @@
 pub mod capability;
 
 pub use capability::{
-    ChatModel, DecisionModel, EmbedModel, ImageModel, Model, SttModel, TtsModel, VideoModel,
+    ChatModel, DecisionModel, EmbedModel, ImageModel, Model, RerankModel, SttModel, TtsModel,
+    VideoModel,
 };
 
 use std::collections::HashMap;
@@ -28,6 +29,7 @@ pub struct AdapterRegistry {
     image: Arc<RwLock<HashMap<String, Arc<dyn ImageModel>>>>,
     video: Arc<RwLock<HashMap<String, Arc<dyn VideoModel>>>>,
     decision: Arc<RwLock<HashMap<String, Arc<dyn DecisionModel>>>>,
+    rerank: Arc<RwLock<HashMap<String, Arc<dyn RerankModel>>>>,
 }
 
 macro_rules! capability_map_accessors {
@@ -55,6 +57,7 @@ impl AdapterRegistry {
     capability_map_accessors!(image, register_image, image, ImageModel);
     capability_map_accessors!(video, register_video, video, VideoModel);
     capability_map_accessors!(decision, register_decision, decision, DecisionModel);
+    capability_map_accessors!(rerank, register_rerank, rerank, RerankModel);
 
     /// Register an adapter into every capability map it implements, in one call:
     /// `registry.register(Arc::new(MyAdapter::new()?)).await`. This is the primary
@@ -76,6 +79,7 @@ impl AdapterRegistry {
         ids.extend(self.image.read().await.keys().cloned());
         ids.extend(self.video.read().await.keys().cloned());
         ids.extend(self.decision.read().await.keys().cloned());
+        ids.extend(self.rerank.read().await.keys().cloned());
         ids.into_iter().collect()
     }
 }

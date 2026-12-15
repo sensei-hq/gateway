@@ -152,6 +152,15 @@ pub(super) fn estimate_input_tokens(payload: &Payload) -> u32 {
             let total: usize = texts.iter().map(|t| count_tokens(t)).sum();
             u32::try_from(total).unwrap_or(u32::MAX)
         }
+        // Rerank: the provider scores every document with the query in one
+        // request — the whole request is the costed input (gh#208).
+        Payload::Rerank {
+            query, documents, ..
+        } => {
+            let total: usize =
+                count_tokens(query) + documents.iter().map(|t| count_tokens(t)).sum::<usize>();
+            u32::try_from(total).unwrap_or(u32::MAX)
+        }
         // STT has no meaningful text input to estimate.
         Payload::Stt { .. } => 0,
         Payload::Tts { text, .. } => u32::try_from(count_tokens(text)).unwrap_or(u32::MAX),
@@ -534,6 +543,11 @@ pub fn estimate_input_tokens_pessimistic(payload: &Payload) -> u32 {
         // arm-by-arm section above — `estimate_input_tokens` sums the same texts, and
         // that is right for COST and wrong for the window.
         Payload::Embed { texts } => texts.iter().map(|t| count_tokens(t)).max().unwrap_or(0),
+        // Unlike embed, a rerank scores EVERY document with the query in ONE
+        // request, so the whole request sits in one window: sum (gh#208).
+        Payload::Rerank {
+            query, documents, ..
+        } => count_tokens(query) + documents.iter().map(|t| count_tokens(t)).sum::<usize>(),
         // The four payload kinds a `context_window` does not bound. Written out rather
         // than left to a `_ => 0` catch-all so that adding a seventh `Payload` variant is
         // a compile error here, and whoever adds it has to answer the window question for
@@ -601,6 +615,16 @@ pub(super) fn request_input_text(payload: &Payload) -> Option<String> {
         Payload::Tts { text, .. } => text.clone(),
         Payload::ImageGenerate { prompt, .. } | Payload::VideoGenerate { prompt, .. } => {
             prompt.clone()
+        }
+        Payload::Rerank {
+            query, documents, ..
+        } => {
+            let mut text = query.clone();
+            if !documents.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&documents.join("\n"));
+            }
+            text
         }
         Payload::Embed { .. } | Payload::Stt { .. } | Payload::Decision { .. } => return None,
     };
