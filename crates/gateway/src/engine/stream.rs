@@ -103,8 +103,11 @@ impl super::Gateway {
             });
         }
 
-        // Quota pre-flight (AUTH) — a setup error returned before any stream.
-        self.check_quota(&config, request, input_tokens).await?;
+        // Quota pre-flight (AUTH): reserve this call's capacity — a setup
+        // error returned before any stream. The reservation moves into the
+        // stream below and is ended (`commit_quota` once a terminal row is
+        // recorded, `release_quota` when none is), mirroring `execute`.
+        let reservation = self.reserve_quota(&config, request, input_tokens).await?;
 
         // Owned state moved into the stream (it must be `'static`).
         // Move the selection-skips out for the `'static` closure — consumed only
@@ -148,6 +151,8 @@ impl super::Gateway {
         let adapters = self.adapters.clone();
         let recorders = self.recorders.clone();
         let store = self.store.clone();
+        // The pre-flight `reservation` rides into the `'static` stream so it
+        // can be ended at the terminal record sites (see `commit_quota`).
         let request = request.clone();
         let pinned_model = request.model.clone();
 
@@ -453,7 +458,16 @@ impl super::Gateway {
                                     tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
                                     run_id: None,
                                 });
-                                record_call_bounded(&store, failed_call).await;
+                                record_call_bounded(&store, failed_call.clone()).await;
+                                // The failed row was recorded (or nothing was
+                                // recorded — no store), so end the reservation
+                                // accordingly, AFTER the record.
+                                match &failed_call {
+                                    Some(call) => {
+                                        super::commit_quota(&store, &reservation, call).await
+                                    }
+                                    None => super::release_quota(&store, &reservation).await,
+                                }
                                 // Mid-stream failure: bytes already sent, so no
                                 // fallback — surface and stop.
                                 yield StreamEvent::Error {
@@ -576,7 +590,15 @@ impl super::Gateway {
                     // and the routing decision, and cancelling the in-flight
                     // write so no row lands either. "Delivered but unbilled"
                     // must not become "not delivered and unbilled".
-                    record_call_bounded(&store, call).await;
+                    record_call_bounded(&store, call.clone()).await;
+                    // The success row was recorded (or nothing was — no
+                    // store), so end the reservation accordingly, AFTER the
+                    // record and BEFORE the terminal yields — code after a
+                    // `yield` may never run (see the note above).
+                    match &call {
+                        Some(call) => super::commit_quota(&store, &reservation, call).await,
+                        None => super::release_quota(&store, &reservation).await,
+                    }
                     yield StreamEvent::Done {
                         model: candidate.model.clone(),
                         tokens,
@@ -698,7 +720,14 @@ impl super::Gateway {
                     tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
                     run_id: None,
                 });
-                record_call_bounded(&store, exhausted_call).await;
+                record_call_bounded(&store, exhausted_call.clone()).await;
+                // The exhaustion row was recorded (or nothing was — no
+                // store), so end the reservation accordingly, AFTER the
+                // record and before the terminal yields.
+                match &exhausted_call {
+                    Some(call) => super::commit_quota(&store, &reservation, call).await,
+                    None => super::release_quota(&store, &reservation).await,
+                }
 
                 // No further candidates to try (or a non-fallback stop): flush
                 // the switch history, then a terminal Error.

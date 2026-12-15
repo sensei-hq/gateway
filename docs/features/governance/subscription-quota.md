@@ -8,10 +8,10 @@ source: crates/gateway/src/engine.rs, crates/kernel/src/types/config.rs
 
 # Feature: Subscription / Quota Metering (AUTH)
 
-- **Status:** Reference (reflects code as of 2026-07-18)
+- **Status:** Reference (reflects code as of gh#198)
 - **Crate:** `gateway`
 - **Primary sources:** `src/types/config.rs`, `src/types/request.rs`, `src/store.rs`, `src/types/error.rs`
-- **Live wiring:** `src/engine.rs` (`Gateway::check_quota`, `record_call`)
+- **Live wiring:** `src/engine.rs` (`Gateway::reserve_quota`, `record_call`)
 - **Design:** `docs/design/subscription-quota-auth.md`
 
 ---
@@ -30,8 +30,12 @@ Three moving parts, all opt-in and additive:
    provider is contacted.
 3. **Attribution** — recorded usage is tagged with the caller's subject + tier.
 
-With no store attached and no `auth` on the request, none of this engages and
-behaviour is exactly as before.
+With no `auth` on the request, none of this engages and behaviour is exactly as
+before (quota is per-subject; a subject-less request has nothing to charge). With
+quota limits configured but no store attached, the gateway **fails closed** —
+construction refuses the pairing on the checked paths, and the first authed
+request is refused on the unchecked one (gh#198) — instead of silently serving
+unenforced.
 
 ## 2. Boundary — what the library does NOT do
 
@@ -80,21 +84,29 @@ pub struct AuthContext {
 Opaque ids only — no tokens. `None` ⇒ the call is recorded without a subject and no
 quota is enforced.
 
-## 5. Enforcement — `Gateway::check_quota` (`src/engine.rs`)
+## 5. Enforcement — `Gateway::reserve_quota` (`src/engine.rs`)
 
 In both `execute` and `execute_stream`, after candidate selection but **before the
 candidate walk / any provider call**:
 
-1. No store, or no `request.auth`, or no matching tier constraints ⇒ return `Ok`
-   (no enforcement).
+1. No `request.auth`, no matching tier constraints, or no limits ⇒ `None` (no
+   enforcement; quota is per-subject, and a subject-less request has nothing to
+   charge).
 2. Resolve the tier: `constraints.tiers[tier]`, else `constraints.default`.
 3. Effective limits = tier-wide `quota` ∪ `per_capability[request.capability]`.
-4. Read usage **once per distinct window** via `get_usage_since`, then for each
-   limit check `used + this_call_estimate > limit`.
-5. Over ⇒ `GatewayError::QuotaExceeded { unit, window, limit, used }`.
+4. Limits configured but no store ⇒ `GatewayError::InvalidConfig` (fail closed,
+   gh#198 — a declared hard cap must never silently unenforce).
+5. Otherwise `GatewayStore::reserve` atomically checks-and-holds this call's
+   pre-call deltas against every limit (stores that override it) or reads usage
+   and checks (the default soft path). Over ⇒
+   `GatewayError::QuotaExceeded { unit, window, limit, used }`.
+6. After dispatch, the held reservation is ended: `commit` once the terminal row
+   is recorded (the hold converts to recorded usage), `release` when no row is
+   recorded (e.g. `ModelNotReady`).
 
-`this_call_estimate`: `Requests` → 1; `InputTokens`/`TotalTokens` → the request's
-input-token estimate; `OutputTokens`/`CostUsdMillis` → 0 pre-call (see Notes).
+`this_call_estimate` (the deltas): `Requests` → 1; `InputTokens`/`TotalTokens` →
+the request's input-token estimate; `OutputTokens`/`CostUsdMillis` → 0 pre-call
+(see Notes).
 
 `QuotaExceeded` is a **hard stop** — per-subject, so no other candidate helps. It is
 **not** a `FallbackTrigger` (see `should_trigger_fallback`), and in `execute_stream`
@@ -126,15 +138,26 @@ pub struct UsageTotals {
 
 ```rust
 let gw = Gateway::new(config, adapters, cb).with_store(Arc::new(my_store));
+// …or the checked constructor, which also refuses quota-without-store:
+let gw = Gateway::try_new_with_store(config, adapters, cb, Some(Arc::new(my_store)))?;
 ```
 
-Without `with_store`, the gateway records nothing and enforces nothing.
+Without `with_store`, the gateway records nothing. With quota limits configured
+and no store it fails closed (construction refuses on the checked paths; the
+first authed request is refused on the unchecked one). With no quota limits,
+no-store stays legal and behaves exactly as before.
 
 ## 8. Notes / quirks
 
-- **Soft limits (TOCTOU).** Enforcement reads usage then checks; concurrent
-  requests for one subject can overshoot by ~the in-flight count. Deliberate for v1
-  (design D3). A hard/atomic `reserve`/`commit` path is a future add.
+- **Hard limits via reserve/commit (gh#198; was D3 soft).** Enforcement reserves
+  this call's capacity atomically, so concurrent requests for one subject cannot
+  all pass and overshoot. Stores that override `reserve` hold the deltas; impls
+  that don't keep the previous soft read-then-check (defaulted trait methods —
+  non-breaking; override for hard behavior).
+- **Orphaned holds.** A crash between `reserve` and `commit`/`release` leaks the
+  hold (see the TTL+sweep seam on the trait). The engine ends every reservation
+  on its terminal paths, so an orphan means a process crash — in-process holds
+  die with the process.
 - **Rolling windows.** `Day`/`Week`/`Month` are `now − {1, 7, 30} days`, not
   calendar-aligned. Billing that needs calendar resets is future work (design D2).
 - **Output/cost pre-call estimate = 0.** Output tokens and dollar cost aren't known
@@ -142,9 +165,9 @@ Without `with_store`, the gateway records nothing and enforces nothing.
   *recorded* usage crosses the line, not on the call that would cross it.
 - **Failed calls count as requests.** A terminal failure is recorded (status
   `Failed`, cost 0), so it advances the `Requests` counter but not token/cost ones.
-- **Breaking trait change.** `GatewayStore` gained a required `get_usage_since`;
-  consumer store impls must add it (batch with the `register_into` + `cargo update`
-  migration).
+- **Non-breaking trait extension (gh#198).** `GatewayStore` gained
+  `reserve`/`commit`/`release` with default bodies, so existing impls keep
+  compiling and keep the soft behavior. Override `reserve` for a hard hold.
 - **No PII in logs.** `subject_id` is an opaque `Uuid`; the engine never logs the
   auth context or subject. Consumer store impls own data-retention for attributed
   rows.
@@ -156,8 +179,14 @@ Without `with_store`, the gateway records nothing and enforces nothing.
 Feature: Subscription quota
   Scenario: A request within tier limits passes the pre-flight
     Given an AuthContext whose tier has remaining quota in the window
-    Then check_quota passes and the request proceeds
+    Then reserve_quota reserves and the request proceeds
   Scenario: An exhausted quota is terminal
     Given the tier's rolling-window quota is exhausted
-    Then check_quota returns QuotaExceeded and the request does not fall over
+    Then reserve_quota returns QuotaExceeded and the request does not fall over
+  Scenario: Concurrent requests cannot overshoot a hard limit
+    Given twenty concurrent requests against a 5/day limit
+    Then exactly five pass and the recorded requests equal five
+  Scenario: Quota limits without a store fail closed
+    Given quota limits configured and no store attached
+    Then the first authed request is refused with InvalidConfig
 ```

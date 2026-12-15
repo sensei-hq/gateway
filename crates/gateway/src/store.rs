@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::types::capability::Capability;
+use crate::types::config::{MeterUnit, QuotaLimit, Window};
 use crate::types::error::GatewayError;
 use crate::types::trace::ExecutionTrace;
 
@@ -74,6 +75,18 @@ pub struct StoredTrace {
     pub created_at: DateTime<Utc>,
 }
 
+/// A held quota reservation (gh#198): one in-flight call's pre-call deltas,
+/// pinned against every windowed limit at once so concurrent calls cannot all
+/// pass the same check and overshoot. The engine holds the returned value
+/// across dispatch and ends it with [`GatewayStore::commit`] (the call ran
+/// and its row is recorded) or [`GatewayStore::release`] (nothing was
+/// recorded for it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reservation {
+    pub id: Uuid,
+    pub subject_id: Uuid,
+}
+
 /// A subject's aggregated usage over a window, in the units the AUTH quota
 /// enforcer checks. Dollars are integer milli-USD (`cost_usd × 1000`, rounded)
 /// so quota counters stay integer while the f64 `Cost` USD path is untouched.
@@ -112,6 +125,88 @@ pub trait GatewayStore: Send + Sync {
         since: DateTime<Utc>,
     ) -> Result<UsageTotals, GatewayError>;
 
+    // seam: TTL + sweep for orphaned holds. A crash (or a dropped future)
+    // between `reserve` and `commit`/`release` leaks the hold. The engine
+    // ends every reservation on its terminal paths, so an orphan is a
+    // process crash — in-process holds die with the process, and a
+    // cross-process counter impl needs expiry. Future impls: stamp holds
+    // with a deadline and sweep expired ones.
+    /// Atomically check this call's pre-call `deltas` (one per `(unit,
+    /// window)`, see `call_estimate`) against every `limit` — and, for a
+    /// store that overrides this, HOLD them so a concurrently reserving call
+    /// for the same subject sees this call's capacity as taken. Returns
+    /// [`GatewayError::QuotaExceeded`] without holding anything if any limit
+    /// would be crossed. Units with no pre-call estimate (`OutputTokens`,
+    /// `CostUsdMillis`, delta 0) engage once recorded usage already crosses
+    /// the line, exactly as the soft path did.
+    ///
+    /// DEFAULT: the soft check — read `get_usage_since` per distinct window,
+    /// compare, hold nothing. Pre-existing implementors get this for free
+    /// (the defaulted-method seam, gh#198); override it for a hard hold.
+    async fn reserve(
+        &self,
+        subject: Uuid,
+        deltas: &[(MeterUnit, Window, u64)],
+        limits: &[QuotaLimit],
+    ) -> Result<Reservation, GatewayError> {
+        // Soft path: one usage read per distinct window, reused across its
+        // limits, then the same comparison the engine ran inline before
+        // gh#198 — so an impl that overrides nothing checks exactly as it
+        // did, and overshoots under concurrency by ~the in-flight count.
+        let now = Utc::now();
+        let windows: HashSet<Window> = limits.iter().map(|l| l.window).collect();
+        let mut usage_by_window: HashMap<Window, UsageTotals> = HashMap::new();
+        for w in windows {
+            let usage = self
+                .get_usage_since(subject, crate::engine::util::window_start(now, w))
+                .await?;
+            usage_by_window.insert(w, usage);
+        }
+        for limit in limits {
+            let used =
+                crate::engine::util::usage_value(&usage_by_window[&limit.window], limit.unit);
+            let delta: u64 = deltas
+                .iter()
+                .filter(|(unit, window, _)| *unit == limit.unit && *window == limit.window)
+                .map(|(_, _, d)| *d)
+                .sum();
+            if used.saturating_add(delta) > limit.limit {
+                return Err(GatewayError::QuotaExceeded {
+                    unit: limit.unit,
+                    window: limit.window,
+                    limit: limit.limit,
+                    used,
+                });
+            }
+        }
+        Ok(Reservation {
+            id: Uuid::new_v4(),
+            subject_id: subject,
+        })
+    }
+
+    /// Finalize a reservation with the call's ACTUAL usage (the recorded
+    /// row's totals). A counter-backing impl reconciles here (`actual −
+    /// estimate`); impls whose holds are separate from the recorded-call
+    /// ledger (the in-memory store) instead just drop the hold — the row
+    /// the engine recorded IS the actuals. Idempotent: ending an unknown or
+    /// already-ended reservation is `Ok`.
+    ///
+    /// DEFAULT: no-op (the default `reserve` held nothing).
+    async fn commit(&self, _r: &Reservation, _actual: &UsageTotals) -> Result<(), GatewayError> {
+        Ok(())
+    }
+
+    /// Roll back a held reservation whose call recorded nothing (dispatch
+    /// never ran, or the engine released instead of committing). Idempotent
+    /// like `commit`: unknown ids are `Ok`, so a double-release after a
+    /// commit is safe.
+    ///
+    /// DEFAULT: no-op (the default `reserve` held nothing).
+    async fn release(&self, _r: &Reservation) -> Result<(), GatewayError> {
+        Ok(())
+    }
+
     async fn insert_execution_trace(&self, trace: &StoredTrace) -> Result<Uuid, GatewayError>;
     async fn get_execution_trace(&self, id: Uuid) -> Result<Option<StoredTrace>, GatewayError>;
     async fn get_traces_by_call(
@@ -124,10 +219,48 @@ pub trait GatewayStore: Send + Sync {
 // In-memory implementation (for testing)
 // ---------------------------------------------------------------------------
 
+/// One live [`Reservation`] hold: whose, and which `(unit, window)` deltas
+/// it pinned. Deliberately DELTA-shaped, not limit-shaped — a later
+/// reservation with a DIFFERENT limit set on the same window must still see
+/// this hold's capacity as taken.
+struct HeldReservation {
+    subject_id: Uuid,
+    deltas: Vec<(MeterUnit, Window, u64)>,
+}
+
 #[derive(Default)]
 pub struct InMemoryStore {
     calls: Mutex<Vec<InferenceCall>>,
     traces: Mutex<Vec<StoredTrace>>,
+    /// Live reservation holds, by reservation id. A hold lives between
+    /// `reserve` and `commit`/`release` — normally one dispatch long.
+    /// Orphaned holds (a crash or a cancelled future between the two) stay
+    /// until the process ends; see the TTL+sweep seam on the trait.
+    holds: Mutex<HashMap<Uuid, HeldReservation>>,
+}
+
+/// Fold a subject's [`UsageTotals`] over the recorded calls since `since`.
+/// The ONE fold: `get_usage_since` and the `reserve` override both read
+/// through here, so a reservation checks exactly the usage reporting sees.
+fn fold_usage_since(
+    calls: &[InferenceCall],
+    subject_id: Uuid,
+    since: DateTime<Utc>,
+) -> UsageTotals {
+    let mut totals = UsageTotals::default();
+    for c in calls
+        .iter()
+        .filter(|c| c.subject_id == Some(subject_id) && c.recorded_at >= since)
+    {
+        let input = c.input_tokens.unwrap_or(0) as u64;
+        let output = c.output_tokens.unwrap_or(0) as u64;
+        totals.requests += 1;
+        totals.input_tokens += input;
+        totals.output_tokens += output;
+        totals.total_tokens += input + output;
+        totals.cost_usd_millis += (c.cost_usd.max(0.0) * 1000.0).round() as u64;
+    }
+    totals
 }
 
 #[async_trait]
@@ -179,20 +312,90 @@ impl GatewayStore for InMemoryStore {
         since: DateTime<Utc>,
     ) -> Result<UsageTotals, GatewayError> {
         let calls = self.calls.lock().unwrap();
-        let mut totals = UsageTotals::default();
-        for c in calls
-            .iter()
-            .filter(|c| c.subject_id == Some(subject_id) && c.recorded_at >= since)
-        {
-            let input = c.input_tokens.unwrap_or(0) as u64;
-            let output = c.output_tokens.unwrap_or(0) as u64;
-            totals.requests += 1;
-            totals.input_tokens += input;
-            totals.output_tokens += output;
-            totals.total_tokens += input + output;
-            totals.cost_usd_millis += (c.cost_usd.max(0.0) * 1000.0).round() as u64;
+        Ok(fold_usage_since(&calls, subject_id, since))
+    }
+
+    async fn reserve(
+        &self,
+        subject: Uuid,
+        deltas: &[(MeterUnit, Window, u64)],
+        limits: &[QuotaLimit],
+    ) -> Result<Reservation, GatewayError> {
+        let now = Utc::now();
+        // One critical section over BOTH collections (calls, then holds —
+        // the same order nothing else violates, so no lock cycle): the
+        // check and the hold are one atomic step, which is exactly the
+        // TOCTOU overshoot the soft path leaves open.
+        let calls = self.calls.lock().unwrap();
+        let mut holds = self.holds.lock().unwrap();
+
+        // Recorded usage per distinct window (holds add on top below).
+        let windows: HashSet<Window> = limits.iter().map(|l| l.window).collect();
+        let mut recorded: HashMap<Window, UsageTotals> = HashMap::new();
+        for w in &windows {
+            recorded.insert(
+                *w,
+                fold_usage_since(&calls, subject, crate::engine::util::window_start(now, *w)),
+            );
         }
-        Ok(totals)
+
+        for limit in limits {
+            // Live holds for this subject on this (unit, window) count as
+            // used: a reserving call behind this one must see this call's
+            // capacity as taken. Summed per limit (no `MeterUnit: Hash`
+            // derive needed) — holds are few (one per in-flight call).
+            let held: u64 = holds
+                .values()
+                .filter(|h| h.subject_id == subject)
+                .flat_map(|h| h.deltas.iter())
+                .filter(|(unit, window, _)| *unit == limit.unit && *window == limit.window)
+                .map(|(_, _, d)| *d)
+                .sum();
+            let used = crate::engine::util::usage_value(&recorded[&limit.window], limit.unit)
+                .saturating_add(held);
+            let delta: u64 = deltas
+                .iter()
+                .filter(|(unit, window, _)| *unit == limit.unit && *window == limit.window)
+                .map(|(_, _, d)| *d)
+                .sum();
+            if used.saturating_add(delta) > limit.limit {
+                return Err(GatewayError::QuotaExceeded {
+                    unit: limit.unit,
+                    window: limit.window,
+                    limit: limit.limit,
+                    used,
+                });
+            }
+        }
+
+        let reservation = Reservation {
+            id: Uuid::new_v4(),
+            subject_id: subject,
+        };
+        holds.insert(
+            reservation.id,
+            HeldReservation {
+                subject_id: subject,
+                deltas: deltas.to_vec(),
+            },
+        );
+        Ok(reservation)
+    }
+
+    async fn commit(&self, r: &Reservation, _actual: &UsageTotals) -> Result<(), GatewayError> {
+        // The engine recorded the call row before committing, so the rows
+        // are the actuals — dropping the hold reconciles. Unknown or
+        // already-ended ids are a no-op (`HashMap::remove` on a missing
+        // key), which is the idempotence the trait promises.
+        self.holds.lock().unwrap().remove(&r.id);
+        Ok(())
+    }
+
+    async fn release(&self, r: &Reservation) -> Result<(), GatewayError> {
+        // Same removal as `commit`: for a ledger-separated hold, ending a
+        // reservation IS dropping it, whether its call ran or not.
+        self.holds.lock().unwrap().remove(&r.id);
+        Ok(())
     }
 
     async fn insert_execution_trace(&self, trace: &StoredTrace) -> Result<Uuid, GatewayError> {

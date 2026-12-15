@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -16,9 +16,11 @@ use crate::dispatch::{
 };
 use crate::pruning::{Availability, ChainWarning};
 use crate::selection::{ModelSelectionService, SelectionCriteria};
-use crate::store::{CallStatus, GatewayStore, InferenceCall, StoredTrace, UsageTotals};
+use crate::store::{
+    CallStatus, GatewayStore, InferenceCall, Reservation, StoredTrace, UsageTotals,
+};
 use crate::types::capability::Capability;
-use crate::types::config::{FallbackChainConfig, GatewayConfig, QuotaLimit, Window};
+use crate::types::config::{FallbackChainConfig, GatewayConfig, MeterUnit, QuotaLimit, Window};
 use crate::types::cost::{Cost, TokenUsage};
 use crate::types::error::GatewayError;
 use crate::types::request::{InferenceRequest, InferenceResponse, StreamEvent};
@@ -31,16 +33,13 @@ pub(crate) mod exhaustion;
 pub mod observe;
 mod panel;
 mod stream;
-mod util;
+pub(crate) mod util;
 /// The window estimator, re-exported out of the crate for the orchestrator's budget
 /// clamp. Its own doc carries why the surface is worth it: the clamp bounds `max_tokens`
 /// by [`Gateway::min_serving_context_window`] on this figure, and a SECOND estimator
 /// computing "the same" number was a live defect for a day. One function, two callers.
 pub use util::estimate_input_tokens_pessimistic;
-use util::{
-    call_estimate, estimate_input_tokens, request_input_text, stream_error_code, usage_value,
-    window_start,
-};
+use util::{call_estimate, estimate_input_tokens, request_input_text, stream_error_code};
 
 /// A shareable snapshot of all three health stores (breaker, cooldown,
 /// lockout), exported from one `Gateway` and applied to another (gh#197).
@@ -65,7 +64,10 @@ pub struct Gateway {
     pub(crate) adapters: AdapterRegistry,
     circuit_breaker: CircuitBreakerManager,
     /// Optional persistence for recorded calls (burn-rate / quota). `None` ⇒
-    /// nothing is recorded and behaviour is exactly as before the AUTH track.
+    /// nothing is recorded and behaviour is exactly as before the AUTH track
+    /// — except that quota limits configured WITHOUT a store now fail closed
+    /// (construction refuses them on the checked paths, requests refuse them
+    /// on the unchecked one; gh#198) instead of never engaging.
     store: Option<Arc<dyn GatewayStore>>,
     /// Optional readiness probe (the local engine's provisioning supervisor).
     /// Consulted only at chain exhaustion to degrade a still-provisioning model
@@ -295,7 +297,9 @@ impl Gateway {
 
     /// Attach a [`GatewayStore`] so each terminal call is persisted (enabling
     /// burn-rate/spend queries and, on the AUTH track, quota enforcement).
-    /// Builder-style; without it the gateway records nothing.
+    /// Builder-style; without it the gateway records nothing. The CHECKED
+    /// counterpart of this split (config validation + the quota/store tie)
+    /// is [`Gateway::try_new_with_store`].
     /// Register an [`observe::ExecutionObserver`] notified on every recorded
     /// `ExecutionTrace` (gh#106). Builder-style; empty by default.
     pub fn with_execution_observer(
@@ -894,27 +898,34 @@ impl Gateway {
         }
     }
 
-    /// Pre-flight subscription-quota check (AUTH). Refuses the call with
-    /// [`GatewayError::QuotaExceeded`] before any provider is contacted when the
-    /// request's subject has exhausted an applicable configured limit.
+    /// Pre-flight subscription-quota reservation (AUTH, gh#198). Resolves the
+    /// request's tier constraints into effective limits and atomically holds
+    /// this call's pre-call deltas against every one of them via
+    /// [`GatewayStore::reserve`], refusing the call with
+    /// [`GatewayError::QuotaExceeded`] BEFORE any provider is contacted when
+    /// a limit would be crossed. The caller ends the returned reservation
+    /// with `commit` (its row recorded) or `release` (nothing recorded).
     ///
-    /// No-op (`Ok`) when there is no store, no `request.auth`, or no matching
-    /// tier constraints — so unauthenticated callers and unconfigured tiers
-    /// behave exactly as before. Soft/advisory under concurrency (D3): usage is
-    /// read then checked, so concurrent calls can overshoot by ~the in-flight
-    /// count. `OutputTokens`/`CostUsdMillis` have no pre-call estimate, so those
-    /// caps engage once the recorded usage already crosses the line.
-    async fn check_quota(
+    /// No-op (`Ok(None)`) when there is no `request.auth`, no matching tier
+    /// constraints, or no limits — so unauthenticated callers and
+    /// unconfigured tiers behave exactly as before (quota is per-subject;
+    /// a subject-less request has nothing to charge). FAILS CLOSED instead
+    /// of passing silently when limits ARE configured but no store is
+    /// attached: such a gateway can never enforce its own declared hard
+    /// limits, and the checked constructors refuse to build it
+    /// ([`Gateway::try_new_with_store`]) — the unchecked `Gateway::new`
+    /// path reaches here instead, and must fail loudly rather than serve
+    /// unenforced (gh#198). `OutputTokens`/`CostUsdMillis` have no pre-call
+    /// estimate (delta 0), so those caps engage once the recorded usage
+    /// already crosses the line — unchanged from the soft check.
+    async fn reserve_quota(
         &self,
         config: &GatewayConfig,
         request: &InferenceRequest,
         input_tokens: u32,
-    ) -> Result<(), GatewayError> {
-        let Some(store) = &self.store else {
-            return Ok(());
-        };
+    ) -> Result<Option<Reservation>, GatewayError> {
         let Some(auth) = &request.auth else {
-            return Ok(());
+            return Ok(None);
         };
 
         // Resolve the tier's constraints: the named tier, else the default.
@@ -924,7 +935,7 @@ impl Gateway {
             .and_then(|t| config.constraints.tiers.get(t))
             .or(config.constraints.default.as_ref());
         let Some(constraints) = constraints else {
-            return Ok(());
+            return Ok(None);
         };
 
         // Effective limits = tier-wide quota + this capability's overrides.
@@ -933,33 +944,58 @@ impl Gateway {
             limits.extend(extra.iter());
         }
         if limits.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
-        // One usage read per distinct window, reused across its limits.
-        let now = Utc::now();
-        let windows: HashSet<Window> = limits.iter().map(|l| l.window).collect();
-        let mut usage_by_window: HashMap<Window, UsageTotals> = HashMap::new();
-        for w in windows {
-            let usage = store
-                .get_usage_since(auth.subject_id, window_start(now, w))
-                .await?;
-            usage_by_window.insert(w, usage);
-        }
+        // Limits configured, nothing to enforce them against: fail closed.
+        // (Before gh#198 this returned `Ok` — a hard limit that silently
+        // never engaged, the #198 fail-open.)
+        let Some(store) = &self.store else {
+            return Err(GatewayError::InvalidConfig(
+                "quota constraints are configured but no GatewayStore is attached — attach one \
+                 (see Gateway::try_new_with_store) or remove the limits"
+                    .to_string(),
+            ));
+        };
 
-        for limit in &limits {
-            let used = usage_value(&usage_by_window[&limit.window], limit.unit);
-            let this_call = call_estimate(limit.unit, input_tokens);
-            if used.saturating_add(this_call) > limit.limit {
-                return Err(GatewayError::QuotaExceeded {
-                    unit: limit.unit,
-                    window: limit.window,
-                    limit: limit.limit,
-                    used,
-                });
-            }
-        }
-        Ok(())
+        // One pre-call delta per effective limit; the store's `reserve`
+        // checks the whole set atomically (a hold for impls that override
+        // it, the soft read-then-check for those that don't).
+        let deltas: Vec<(MeterUnit, Window, u64)> = limits
+            .iter()
+            .map(|l| (l.unit, l.window, call_estimate(l.unit, input_tokens)))
+            .collect();
+        let owned_limits: Vec<QuotaLimit> = limits.into_iter().cloned().collect();
+        let reservation = store
+            .reserve(auth.subject_id, &deltas, &owned_limits)
+            .await?;
+        Ok(Some(reservation))
+    }
+
+    /// Like [`Gateway::new`], but with a store: validate `config` first and
+    /// tie configured quota constraints to the store's presence.
+    ///
+    /// Returns [`GatewayError::InvalidConfig`] if the config fails the same
+    /// rules enforced by [`GatewayBuilder`](crate::config::GatewayBuilder)
+    /// (at least one router, non-empty router URLs, chain model references
+    /// resolve, model providers have a router) — OR if the config declares
+    /// quota limits but `store` is `None`. A gateway with hard limits and
+    /// nothing to enforce them against fails open silently (gh#198), so the
+    /// pairing is refused at the checked build site. `None` with NO quota
+    /// constraints stays legal (the common store-less configuration).
+    pub fn try_new_with_store(
+        config: GatewayConfig,
+        adapters: AdapterRegistry,
+        circuit_breaker: CircuitBreakerManager,
+        store: Option<Arc<dyn GatewayStore>>,
+    ) -> Result<Self, GatewayError> {
+        crate::config::validate_config(&config)?;
+        crate::config::validate_quota_store_pair(&config.constraints, store.is_some())?;
+        let gateway = Self::new(config, adapters, circuit_breaker);
+        Ok(match store {
+            Some(store) => gateway.with_store(store),
+            None => gateway,
+        })
     }
 
     /// Like [`Gateway::new`], but validates `config` first.
@@ -968,6 +1004,9 @@ impl Gateway {
     /// rules enforced by [`GatewayBuilder`](crate::config::GatewayBuilder)
     /// (at least one router, non-empty router URLs, chain model references
     /// resolve, model providers have a router). `new` remains unchecked.
+    /// Note this does NOT see the store (attached later via
+    /// [`Gateway::with_store`]), so it cannot tie quotas to store presence —
+    /// use [`Gateway::try_new_with_store`] for that.
     pub fn try_new(
         config: GatewayConfig,
         adapters: AdapterRegistry,
@@ -1112,6 +1151,48 @@ impl Gateway {
     ) -> Option<crate::gates::performance::EndpointStats> {
         use crate::gates::performance::EndpointPerformanceRead;
         self.performance.stats(endpoint)
+    }
+}
+
+/// End a quota reservation after its call row was recorded (gh#198).
+/// Best-effort, like `record_call`: a store error is warned, never fails
+/// the user's inference — metering must not take down the hot path.
+///
+/// Free functions (not `Gateway` methods) because BOTH entry points end
+/// reservations and the streaming closure owns a cloned `store`, not a
+/// `&self`.
+pub(super) async fn commit_quota(
+    store: &Option<Arc<dyn GatewayStore>>,
+    reservation: &Option<Reservation>,
+    recorded: &InferenceCall,
+) {
+    let (Some(store), Some(r)) = (store, reservation) else {
+        return;
+    };
+    let actual = UsageTotals {
+        requests: 1,
+        input_tokens: recorded.input_tokens.unwrap_or(0) as u64,
+        output_tokens: recorded.output_tokens.unwrap_or(0) as u64,
+        total_tokens: recorded.input_tokens.unwrap_or(0) as u64
+            + recorded.output_tokens.unwrap_or(0) as u64,
+        cost_usd_millis: (recorded.cost_usd.max(0.0) * 1000.0).round() as u64,
+    };
+    if let Err(e) = store.commit(r, &actual).await {
+        tracing::warn!(error = %e, "failed to commit quota reservation (metering is best-effort)");
+    }
+}
+
+/// End a quota reservation whose call recorded NOTHING (gh#198).
+/// Best-effort, like [`commit_quota`].
+pub(super) async fn release_quota(
+    store: &Option<Arc<dyn GatewayStore>>,
+    reservation: &Option<Reservation>,
+) {
+    let (Some(store), Some(r)) = (store, reservation) else {
+        return;
+    };
+    if let Err(e) = store.release(r).await {
+        tracing::warn!(error = %e, "failed to release quota reservation (metering is best-effort)");
     }
 }
 

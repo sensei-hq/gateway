@@ -549,6 +549,299 @@ async fn execute_enforces_per_capability_override() {
     );
 }
 
+// --- gh#198: fail-closed construction + reserved quota under concurrency ---
+#[test]
+fn try_new_with_store_rejects_quota_constraints_without_a_store() {
+    // A config that declares hard limits with nothing to enforce them against
+    // is silently unenforced — the exact fail-open #198 names. Construction
+    // must refuse it at the checked build site.
+    let mut config = test_config_with_noop();
+    config.constraints = ConstraintsConfig {
+        tiers: HashMap::new(),
+        default: Some(TierConstraints {
+            quota: requests_per_day(1),
+            per_capability: HashMap::new(),
+        }),
+    };
+    let err = match Gateway::try_new_with_store(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        None,
+    ) {
+        Ok(_) => panic!("quota constraints without a store must fail construction"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, GatewayError::InvalidConfig(_)),
+        "expected InvalidConfig, got {err:?}"
+    );
+}
+
+#[test]
+fn try_new_with_store_accepts_no_quota_without_a_store() {
+    // Back-compat: no quota constraints and no store stays legal — the
+    // unchecked-then-checked pair must not grow a new refusal for the common
+    // store-less metering configuration.
+    let config = test_config_with_noop();
+    Gateway::try_new_with_store(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        None,
+    )
+    .expect("no quota constraints and no store stays legal");
+}
+
+#[test]
+fn try_new_with_store_accepts_quota_constraints_with_a_store() {
+    let mut config = test_config_with_noop();
+    config.constraints = ConstraintsConfig {
+        tiers: HashMap::new(),
+        default: Some(TierConstraints {
+            quota: requests_per_day(1),
+            per_capability: HashMap::new(),
+        }),
+    };
+    let store: Arc<dyn crate::store::GatewayStore> = Arc::new(InMemoryStore::default());
+    Gateway::try_new_with_store(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        Some(store),
+    )
+    .expect("quota constraints with a store builds");
+}
+
+#[tokio::test]
+async fn execute_fails_closed_when_quotas_are_configured_but_no_store_is_attached() {
+    // The unchecked `Gateway::new` path can still assemble the bad state
+    // (quotas, no store) — but the first authed request must fail loudly
+    // instead of silently serving unenforced.
+    let mut config = test_config_with_noop();
+    config.constraints = ConstraintsConfig {
+        tiers: HashMap::new(),
+        default: Some(TierConstraints {
+            quota: requests_per_day(1),
+            per_capability: HashMap::new(),
+        }),
+    };
+    let gw = Gateway::new(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    );
+    register_noop(&gw).await;
+
+    let err = gw
+        .execute(&authed(Uuid::new_v4(), None))
+        .await
+        .expect_err("quota + no store must fail closed, not silently pass");
+    assert!(
+        matches!(err, GatewayError::InvalidConfig(_)),
+        "expected InvalidConfig, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_reserved_calls_cannot_exceed_a_hard_limit() {
+    // Twenty concurrent authed calls against a 5/day limit: exactly the
+    // limit may pass, the rest must be refused pre-flight, and the recorded
+    // requests must equal the limit — no TOCTOU overshoot.
+    let store = Arc::new(InMemoryStore::default());
+    let constraints = ConstraintsConfig {
+        tiers: HashMap::new(),
+        default: Some(TierConstraints {
+            quota: requests_per_day(5),
+            per_capability: HashMap::new(),
+        }),
+    };
+    let gw = constrained_gateway(constraints, store.clone());
+    register_noop(&gw).await;
+    let gw = Arc::new(gw);
+
+    let subject = Uuid::new_v4();
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let gw = gw.clone();
+        let req = authed(subject, None);
+        tasks.push(tokio::spawn(async move { gw.execute(&req).await }));
+    }
+    let (mut ok, mut quota) = (0, 0);
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(_) => ok += 1,
+            Err(GatewayError::QuotaExceeded { .. }) => quota += 1,
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert_eq!(ok, 5, "exactly the limit may pass");
+    assert_eq!(quota, 15);
+    let usage = store
+        .get_usage_since(subject, Utc::now() - chrono::Duration::hours(1))
+        .await
+        .unwrap();
+    assert_eq!(usage.requests, 5);
+}
+
+/// A store that does NOT override `reserve`/`commit`/`release` — the default
+/// trait bodies (soft path) serve it. Pins that pre-existing implementors
+/// keep compiling AND keep working: sequential quota enforcement still
+/// refuses the over-limit call, exactly as the soft check did before.
+struct SoftOnlyStore(Arc<InMemoryStore>);
+
+#[async_trait::async_trait]
+impl crate::store::GatewayStore for SoftOnlyStore {
+    async fn insert_inference_call(
+        &self,
+        call: &crate::store::InferenceCall,
+    ) -> Result<Uuid, GatewayError> {
+        self.0.insert_inference_call(call).await
+    }
+
+    async fn get_inference_calls_by_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<crate::store::InferenceCall>, GatewayError> {
+        self.0.get_inference_calls_by_session(session_id).await
+    }
+
+    async fn get_spend_since(&self, since: chrono::DateTime<Utc>) -> Result<f64, GatewayError> {
+        self.0.get_spend_since(since).await
+    }
+
+    async fn get_spend_by_model_since(
+        &self,
+        since: chrono::DateTime<Utc>,
+    ) -> Result<Vec<(String, f64)>, GatewayError> {
+        self.0.get_spend_by_model_since(since).await
+    }
+
+    async fn get_usage_since(
+        &self,
+        subject_id: Uuid,
+        since: chrono::DateTime<Utc>,
+    ) -> Result<crate::store::UsageTotals, GatewayError> {
+        self.0.get_usage_since(subject_id, since).await
+    }
+
+    async fn insert_execution_trace(
+        &self,
+        trace: &crate::store::StoredTrace,
+    ) -> Result<Uuid, GatewayError> {
+        self.0.insert_execution_trace(trace).await
+    }
+
+    async fn get_execution_trace(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<crate::store::StoredTrace>, GatewayError> {
+        self.0.get_execution_trace(id).await
+    }
+
+    async fn get_traces_by_call(
+        &self,
+        inference_call_id: Uuid,
+    ) -> Result<Vec<crate::store::StoredTrace>, GatewayError> {
+        self.0.get_traces_by_call(inference_call_id).await
+    }
+}
+
+#[tokio::test]
+async fn default_reserve_falls_back_to_the_soft_check() {
+    let soft: Arc<dyn crate::store::GatewayStore> =
+        Arc::new(SoftOnlyStore(Arc::new(InMemoryStore::default())));
+    let mut config = test_config_with_noop();
+    config.constraints = ConstraintsConfig {
+        tiers: HashMap::new(),
+        default: Some(TierConstraints {
+            quota: requests_per_day(1),
+            per_capability: HashMap::new(),
+        }),
+    };
+    let gw = Gateway::new(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(soft);
+    register_noop(&gw).await;
+
+    let req = authed(Uuid::new_v4(), None);
+    gw.execute(&req).await.unwrap();
+    let err = gw.execute(&req).await.unwrap_err();
+    assert!(
+        matches!(err, GatewayError::QuotaExceeded { .. }),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn in_memory_holds_count_against_the_limit_until_released_or_committed() {
+    use crate::store::GatewayStore;
+    let store = InMemoryStore::default();
+    let subject = Uuid::new_v4();
+    let limits = requests_per_day(1);
+    let deltas = [(MeterUnit::Requests, Window::Day, 1_u64)];
+
+    // First reservation holds the slot.
+    let first = store.reserve(subject, &deltas, &limits).await.unwrap();
+    assert_eq!(first.subject_id, subject);
+
+    // A second concurrent reservation against the same limit is refused
+    // while the first hold is live.
+    let err = store.reserve(subject, &deltas, &limits).await.unwrap_err();
+    assert!(
+        matches!(err, GatewayError::QuotaExceeded { .. }),
+        "held capacity must count, got {err:?}"
+    );
+
+    // Releasing the hold frees the slot again.
+    store.release(&first).await.unwrap();
+    let second = store.reserve(subject, &deltas, &limits).await.unwrap();
+
+    // Committing drops the hold; the recorded call row is what counts from
+    // here on, so the next reservation still fails against the limit.
+    store
+        .commit(&second, &crate::store::UsageTotals::default())
+        .await
+        .unwrap();
+    store
+        .insert_inference_call(&crate::store::InferenceCall {
+            id: Uuid::new_v4(),
+            session_id: None,
+            project_id: None,
+            capability: Capability::TextChat,
+            chain_id: None,
+            adapter: "noop".to_string(),
+            model: "noop".to_string(),
+            api_model_id: None,
+            input_tokens: Some(1),
+            output_tokens: Some(1),
+            cost_usd: 0.0,
+            cost_estimated: None,
+            duration_ms: 1,
+            status: crate::store::CallStatus::Success,
+            error_type: None,
+            fallback_sequence: 0,
+            recorded_at: Utc::now(),
+            subject_id: Some(subject),
+            tier: None,
+            run_id: None,
+        })
+        .await
+        .unwrap();
+    let err = store.reserve(subject, &deltas, &limits).await.unwrap_err();
+    assert!(
+        matches!(err, GatewayError::QuotaExceeded { .. }),
+        "recorded usage must count, got {err:?}"
+    );
+
+    // Release is idempotent — releasing an already-committed reservation is
+    // a no-op, not an error.
+    store.release(&second).await.unwrap();
+}
+
 #[tokio::test]
 async fn reserved_capability_returns_unsupported_not_no_adapter() {
     // A model may declare a reserved capability (e.g. ImageEdit); a request

@@ -74,7 +74,7 @@ Feature: Quota demote-to-tier
 
 - Distinguish `quota_exhausted` (resets on a window → demote + `resume_after`) from `credits_exhausted` (terminal until top-up → human-action hint). See [model lockout](model-lockout.md) classification.
 - Depends on the tier model in [catalog/tiers-and-chains](../catalog/tiers-and-chains.md) for "next tier" semantics.
-- **Precedence with the subscription hard-stop.** The subscription `GatewayError::QuotaExceeded` (subject hard-stop, raised by `check_quota` before the candidate walk) is distinct from provider-side limits. When a subject is over-quota AND its providers are also all-gated at selection, the all-gated path currently surfaces first — the empty-candidate `AllGated` check runs before `check_quota`. Both mean "cannot serve now", so this is a deliberate precedence, to revisit if the subject hard-stop should always win.
+- **Precedence with the subscription hard-stop.** The subscription `GatewayError::QuotaExceeded` (subject hard-stop, raised by `reserve_quota` before the candidate walk) is distinct from provider-side limits. When a subject is over-quota AND its providers are also all-gated at selection, the all-gated path currently surfaces first — the empty-candidate `AllGated` check runs before `reserve_quota`. Both mean "cannot serve now", so this is a deliberate precedence, to revisit if the subject hard-stop should always win.
 
 ### Scenarios — added from design review
 
