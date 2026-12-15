@@ -85,6 +85,146 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+  # Feature matrix (gh#206): the `test` job covers default features, `local`,
+  # and no-default. This job covers every REMAINING feature the workspace
+  # exposes — one leg per feature, on the crate that declares it. Gateway's
+  # `local-*` pass-throughs pull local-engine and local-providers in
+  # transitively, so a gateway leg compiles the whole chain below it; vault
+  # and kokoro are legs of their own. Consumers enable these features (torii
+  # builds vault with `sqlx` and the local engines), so an unexercised
+  # feature is a break that ships in a tag.
+  #
+  # - Light features run check + clippy + test: `local`, `metrics`, `coldboot`,
+  #   `sqlx`, `test-support`. (`local` and no-default already *execute* in
+  #   `test`; they are legs here for clippy coverage, the former runs tests
+  #   again for matrix completeness. No-default here is clippy-only for the
+  #   same reason.)
+  # - Heavy native features run check + clippy only (build-only): the
+  #   `*-hf-download` / `*-ort` / `*-llama-cpp` / `*-kokoro` / `onnx` legs.
+  #   Compiling them needs the C++ toolchain / ORT / model downloads, and
+  #   their test suites need real model weights, so no tests run. `--all-targets`
+  #   still type-checks their unit tests, which is where a struct-extension
+  #   break hides (see `embedded_llama.rs` before gh#206).
+  #
+  # Two leg shapes, both needed: a gateway leg proves the consumer-facing build
+  # (`sensei-gateway --features local-X`) including the `lib.rs` re-exports,
+  # which only compile at that level; a direct leg on the crate that declares
+  # the feature proves that crate's feature AND its unit tests compile
+  # (`cargo clippy -p sensei-gateway` never compiles local-providers' test
+  # target, so a gateway-only matrix misses breakage there).
+  #
+  # `fastembed` (gateway `local-fastembed`, local-engine / local-providers
+  # `fastembed`) is deliberately NOT a leg: the dep is disabled (gh#7 — it
+  # pins hf-hub 0.5) and the feature does not compile until it is restored.
+  # Legs must enumerate features explicitly; a bare --all-features check is red
+  # on main for the same reason. Add the fastembed legs when gh#7 lands.
+  #
+  # Ubuntu only: the heavy legs build native deps, and default-features
+  # coverage already runs on macOS via the `test` job.
+  features:
+    name: features (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gateway/local
+            package: sensei-gateway
+            feature_args: --features local
+            test: "true"
+          - name: gateway/no-default
+            package: sensei-gateway
+            feature_args: --no-default-features
+            test: "false"
+          - name: gateway/metrics
+            package: sensei-gateway
+            feature_args: --features metrics
+            test: "true"
+          - name: gateway/local-hf-download
+            package: sensei-gateway
+            feature_args: --features local-hf-download
+            test: "false"
+          - name: gateway/local-ort
+            package: sensei-gateway
+            feature_args: --features local-ort
+            test: "false"
+          - name: gateway/local-llama-cpp
+            package: sensei-gateway
+            feature_args: --features local-llama-cpp
+            test: "false"
+          - name: gateway/local-kokoro
+            package: sensei-gateway
+            feature_args: --features local-kokoro
+            test: "false"
+          - name: local-engine/hf-download
+            package: sensei-local-engine
+            feature_args: --features hf-download
+            test: "false"
+          - name: local-engine/coldboot
+            package: sensei-local-engine
+            feature_args: --features coldboot
+            test: "true"
+          - name: local-engine/llama-cpp
+            package: sensei-local-engine
+            feature_args: --features llama-cpp
+            test: "false"
+          - name: local-engine/ort
+            package: sensei-local-engine
+            feature_args: --features ort
+            test: "false"
+          - name: local-engine/kokoro
+            package: sensei-local-engine
+            feature_args: --features kokoro
+            test: "false"
+          - name: local-providers/llama-cpp
+            package: sensei-local-providers
+            feature_args: --features llama-cpp
+            test: "false"
+          - name: local-providers/ort
+            package: sensei-local-providers
+            feature_args: --features ort
+            test: "false"
+          - name: local-providers/kokoro
+            package: sensei-local-providers
+            feature_args: --features kokoro
+            test: "false"
+          - name: kokoro/onnx
+            package: sensei-kokoro
+            feature_args: --features onnx
+            test: "false"
+          - name: vault/sqlx
+            package: sensei-vault
+            feature_args: --features sqlx
+            test: "true"
+          - name: orchestrator/test-support
+            package: sensei-orchestrator
+            feature_args: --features test-support
+            test: "true"
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+
+      # Check + clippy in one: `--all-targets` lints the lib, tests and benches,
+      # so this also proves the feature compiles. `-D warnings` matches the
+      # `lint` job. `--locked` matches every other cargo invocation here.
+      - name: Clippy (feature leg)
+        run: cargo clippy -p "${{ matrix.package }}" ${{ matrix.feature_args }} --all-targets --locked -- -D warnings
+
+      - name: Test (feature leg)
+        if: matrix.test == 'true'
+        run: cargo test -p "${{ matrix.package }}" ${{ matrix.feature_args }} --locked
+
   # Gates that were previously enforced ONLY by the local pre-commit hook, so they held
   # exactly as long as every contributor ran it (#56). A separate job from `test` so a
   # formatting failure and a test failure are distinguishable at a glance, and so this
