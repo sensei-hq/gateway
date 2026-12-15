@@ -9514,3 +9514,390 @@ async fn chains_follows_update_config_and_reads_empty() {
         "no chains configured ⇒ no chains"
     );
 }
+
+/// gh#204: the labelled metric series beside the three unlabelled gh#106
+/// counters — per-attempt counters with router/model labels, the latency
+/// histogram, token/cost series, the fallback counter, and gate decisions —
+/// plus the `correlation_id` span fields, pinned through a test recorder and
+/// a span capture (the metrics crate's `Recorder` + `with_local_recorder`
+/// pattern).
+#[cfg(feature = "metrics")]
+mod metrics_observability_tests {
+    use super::*;
+    use metrics::{
+        Counter, CounterFn, Gauge, Histogram, HistogramFn, Key, KeyName, Label, Metadata, Recorder,
+        SharedString, Unit,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[derive(Debug, Default)]
+    struct RecorderState {
+        counters: std::sync::Mutex<HashMap<Key, u64>>,
+        histograms: std::sync::Mutex<HashMap<Key, Vec<f64>>>,
+    }
+
+    struct TestRecorder {
+        state: Arc<RecorderState>,
+    }
+
+    impl TestRecorder {
+        fn new() -> Self {
+            Self {
+                state: Arc::default(),
+            }
+        }
+
+        fn counter_value(&self, key: &Key) -> u64 {
+            self.state
+                .counters
+                .lock()
+                .unwrap()
+                .get(key)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn histogram_values(&self, key: &Key) -> Vec<f64> {
+            self.state
+                .histograms
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+
+    fn key(name: &str, labels: &[(&str, &str)]) -> Key {
+        Key::from_parts(
+            name.to_string(),
+            labels
+                .iter()
+                .map(|(k, v)| Label::new((*k).to_string(), (*v).to_string()))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    struct CounterOp {
+        state: Arc<RecorderState>,
+        key: Key,
+    }
+
+    impl CounterFn for CounterOp {
+        fn increment(&self, value: u64) {
+            *self
+                .state
+                .counters
+                .lock()
+                .unwrap()
+                .entry(self.key.clone())
+                .or_insert(0) += value;
+        }
+
+        fn absolute(&self, value: u64) {
+            *self
+                .state
+                .counters
+                .lock()
+                .unwrap()
+                .entry(self.key.clone())
+                .or_insert(0) = value;
+        }
+    }
+
+    struct HistogramOp {
+        state: Arc<RecorderState>,
+        key: Key,
+    }
+
+    impl HistogramFn for HistogramOp {
+        fn record(&self, value: f64) {
+            self.state
+                .histograms
+                .lock()
+                .unwrap()
+                .entry(self.key.clone())
+                .or_default()
+                .push(value);
+        }
+    }
+
+    impl Recorder for TestRecorder {
+        fn describe_counter(&self, _key: KeyName, _unit: Option<Unit>, _description: SharedString) {
+        }
+
+        fn describe_gauge(&self, _key: KeyName, _unit: Option<Unit>, _description: SharedString) {}
+
+        fn describe_histogram(
+            &self,
+            _key: KeyName,
+            _unit: Option<Unit>,
+            _description: SharedString,
+        ) {
+        }
+
+        fn register_counter(&self, key: &Key, _metadata: &Metadata<'_>) -> Counter {
+            Counter::from_arc(Arc::new(CounterOp {
+                state: self.state.clone(),
+                key: key.clone(),
+            }))
+        }
+
+        fn register_gauge(&self, _key: &Key, _metadata: &Metadata<'_>) -> Gauge {
+            Gauge::noop()
+        }
+
+        fn register_histogram(&self, key: &Key, _metadata: &Metadata<'_>) -> Histogram {
+            Histogram::from_arc(Arc::new(HistogramOp {
+                state: self.state.clone(),
+                key: key.clone(),
+            }))
+        }
+    }
+
+    #[test]
+    fn labelled_metrics_and_latency_histogram_are_emitted_per_attempt() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let recorder = TestRecorder::new();
+        let response = metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
+                let gw = Gateway::new(priced_gateway_config(), AdapterRegistry::new(), cb);
+                gw.adapters.register_chat(Arc::new(UsageAdapter)).await;
+                let mut request = priced_chat_request();
+                request.correlation_id = Some("corr-204".to_string());
+                gw.execute(&request).await.unwrap()
+            })
+        });
+        assert!(response.success);
+
+        // Back-compat (gh#106): the three unlabelled counters still fire.
+        assert_eq!(recorder.counter_value(&key("gateway.calls", &[])), 1);
+        assert_eq!(
+            recorder.counter_value(&key("gateway.calls.success", &[])),
+            1
+        );
+        assert_eq!(recorder.counter_value(&key("gateway.calls.failed", &[])), 0);
+
+        // Labelled per-attempt counter: router/model/status.
+        assert_eq!(
+            recorder.counter_value(&key(
+                "gateway.attempts",
+                &[
+                    ("router", "priced"),
+                    ("model", "priced"),
+                    ("status", "success")
+                ]
+            )),
+            1
+        );
+
+        // Token counters by kind (input 1000 / output 500 / total 1500).
+        for (kind, expected) in [("input", 1000), ("output", 500), ("total", 1500)] {
+            assert_eq!(
+                recorder.counter_value(&key(
+                    "gateway.tokens_total",
+                    &[("router", "priced"), ("model", "priced"), ("kind", kind)]
+                )),
+                expected,
+                "tokens_total{{router=priced, model=priced, kind={kind}}}"
+            );
+        }
+
+        // Latency histogram: one value, per attempt, with labels.
+        let latency = recorder.histogram_values(&key(
+            "gateway.attempt_latency_ms",
+            &[
+                ("router", "priced"),
+                ("model", "priced"),
+                ("status", "success"),
+            ],
+        ));
+        assert_eq!(latency.len(), 1, "one latency value per attempt");
+        assert!(latency[0] >= 0.0);
+
+        // Cost counter in micro-dollars (`metrics` counters are u64):
+        // 1000/1000 * 0.0008 + 500/1000 * 0.004 = 0.0028 USD = 2800 micro-USD.
+        assert_eq!(
+            recorder.counter_value(&key(
+                "gateway.cost_micro_usd_total",
+                &[("router", "priced"), ("model", "priced")]
+            )),
+            2800
+        );
+
+        // No fallback, no gates on the happy path.
+        assert_eq!(
+            recorder.counter_value(&key(
+                "gateway.fallbacks",
+                &[("router", "priced"), ("model", "priced")]
+            )),
+            0
+        );
+        assert_eq!(
+            recorder.counter_value(&key("gateway.gates.decisions", &[])),
+            0
+        );
+    }
+}
+
+/// gh#204: spans around `execute` and each candidate attempt carry the
+/// caller's `correlation_id`, so a trace exporter can join span trees back
+/// to the `ExecutionTrace::request_id` the same value lands on.
+mod span_observability_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id};
+    use tracing::{Metadata, Subscriber};
+
+    #[derive(Debug)]
+    struct CapturedSpan {
+        name: String,
+        fields: HashMap<String, String>,
+    }
+
+    #[derive(Clone, Default)]
+    struct SpanCapture {
+        spans: Arc<std::sync::Mutex<HashMap<u64, CapturedSpan>>>,
+        next_id: Arc<AtomicU64>,
+    }
+
+    /// Install a fresh capture as this thread's default subscriber, and return it
+    /// with the guard that uninstalls it. Same construction as the orchestrator's
+    /// `CapturingSubscriber::install`, which measures why a bare `set_default`
+    /// is not enough: `tracing`'s callsite `Interest` rebuilder takes a `JustOne`
+    /// fast path while at most one `Dispatch` is registered process-wide, and
+    /// that path resolves interest from the CURRENT THREAD's subscriber — so a
+    /// subscriber-less test touching `execute`'s callsite first caches
+    /// `Interest::never()` for the life of the process and blinds this capture.
+    /// One always-alive `Dispatch` disarms the fast path for the whole install
+    /// window (two live registrations force the registry path, which rebuilds
+    /// interest against all live dispatchers on each `Dispatch::new`).
+    fn install_capture() -> (SpanCapture, tracing::subscriber::DefaultGuard) {
+        static KEEPALIVE: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEEPALIVE.get_or_init(|| tracing::Dispatch::new(SpanCapture::default()));
+        let capture = SpanCapture::default();
+        let guard = tracing::subscriber::set_default(capture.clone());
+        (capture, guard)
+    }
+
+    impl SpanCapture {
+        fn field_of(&self, name: &str, field: &str) -> Option<String> {
+            self.spans
+                .lock()
+                .unwrap()
+                .values()
+                .find(|span| span.name == name)
+                .and_then(|span| span.fields.get(field).cloned())
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<_> = self
+                .spans
+                .lock()
+                .unwrap()
+                .values()
+                .map(|s| s.name.clone())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    struct Fields(HashMap<String, String>);
+
+    impl Visit for Fields {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_i64(&mut self, field: &Field, value: i64) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_bool(&mut self, field: &Field, value: bool) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+    }
+
+    impl Subscriber for SpanCapture {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut fields = Fields(HashMap::new());
+            attrs.record(&mut fields);
+            self.spans.lock().unwrap().insert(
+                id,
+                CapturedSpan {
+                    name: attrs.metadata().name().to_string(),
+                    fields: fields.0,
+                },
+            );
+            Id::from_u64(id)
+        }
+
+        fn record(&self, _span: &Id, values: &tracing::span::Record<'_>) {
+            let _ = values;
+        }
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, _event: &tracing::Event<'_>) {}
+
+        fn enter(&self, _span: &Id) {}
+
+        fn exit(&self, _span: &Id) {}
+    }
+
+    #[test]
+    fn execute_and_attempt_spans_carry_the_callers_correlation_id() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (capture, _guard) = install_capture();
+        runtime.block_on(async {
+            let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
+            let gw = Gateway::new(priced_gateway_config(), AdapterRegistry::new(), cb);
+            gw.adapters.register_chat(Arc::new(UsageAdapter)).await;
+            let mut request = priced_chat_request();
+            request.correlation_id = Some("corr-204-span".to_string());
+            let response = gw.execute(&request).await.unwrap();
+            assert!(response.success);
+        });
+
+        assert_eq!(
+            capture.field_of("execute", "correlation_id").as_deref(),
+            Some("corr-204-span"),
+            "captured spans: {:?}",
+            capture.names()
+        );
+        assert_eq!(
+            capture
+                .field_of("attempt_candidate", "correlation_id")
+                .as_deref(),
+            Some("corr-204-span"),
+            "captured spans: {:?}",
+            capture.names()
+        );
+    }
+}
