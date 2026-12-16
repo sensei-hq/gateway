@@ -456,6 +456,20 @@ impl AdmissionGate for ModelLockoutGate {
         "model_lockout"
     }
     fn evaluate(&self, c: &CandidateView<'_>, x: &SelectionCtx<'_>) -> GateVerdict {
+        // Caller-credential bypass (gh#240 S7): a candidate admitted via a
+        // caller credential does not read the lock — locks are keyed by
+        // endpoint, not by credential, so a lock a caller key wrote would
+        // otherwise gate the NEXT caller keyed attempt (a different
+        // tenant's key) indefinitely. Admission via a caller credential
+        // means `CallerOnly` with this router in the caller's set; every
+        // other candidate reads the lock as before. The WRITE side is
+        // unchanged: a caller-key 401 still writes the lock an operator
+        // attempt then reads, and still records to the circuit breaker.
+        if x.caller_credentials.policy == crate::types::credential::CredentialPolicy::CallerOnly
+            && x.caller_credentials.routers.contains(c.router)
+        {
+            return GateVerdict::Admit;
+        }
         match x.model_lockout.locked(&c.endpoint) {
             Some(v) => match v.until {
                 None => GateVerdict::Skip(SkipReason::LockedOut {
