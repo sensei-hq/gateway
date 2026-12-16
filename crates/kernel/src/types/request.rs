@@ -800,6 +800,15 @@ pub struct InferenceRequest {
     pub project_id: Option<Uuid>,
 }
 
+impl InferenceRequest {
+    /// Inherit `request`'s per-caller credentials and credential policy
+    /// (gh#240 S8), and nothing else: compound paths (addressed consensus
+    /// legs) present the caller's credential, while `auth`, `budget`,
+    /// `session_id`, `project_id`, `correlation_id`, `timeout_ms` and
+    /// `routing` stay this request's own.
+    pub fn inherit_caller_credentials(&mut self, _request: &InferenceRequest) {}
+}
+
 /// Manual `Serialize` (gh#240 S6): mirrors the derive's output exactly —
 /// same field order, same `skip_serializing_if` conditions — with one
 /// refusal: a request carrying per-request credentials cannot be serialized
@@ -1343,6 +1352,39 @@ mod tests {
             r#"{"capability":"text_chat","model":"claude-sonnet","payload":{"type":"chat","messages":[{"role":"user","content":{"type":"text","text":"Hello"}}],"system":"You are helpful.","max_tokens":1024,"temperature":0.7},"budget":1.0,"allow_fallback":true}"#,
             "the manual Serialize impl mirrors the derive output byte for byte"
         );
+    }
+
+    #[test]
+    fn inherit_caller_credentials_copies_credentials_and_policy_and_nothing_else() {
+        let mut source = pin_request();
+        source
+            .credentials
+            .insert("openai".to_string(), "sk-live-secret-value".to_string());
+        source.credential_policy = CredentialPolicy::CallerOnly;
+        source.budget = Some(9.0);
+        source.timeout_ms = Some(1234);
+        source.correlation_id = Some("corr-source".to_string());
+        source.session_id = Some(uuid::Uuid::new_v4());
+        source.project_id = Some(uuid::Uuid::new_v4());
+
+        let mut target = pin_request();
+        target.budget = Some(1.0);
+        target.timeout_ms = None;
+        target.correlation_id = Some("corr-target".to_string());
+        let (budget, correlation) = (target.budget, target.correlation_id.clone());
+
+        target.inherit_caller_credentials(&source);
+
+        assert_eq!(target.credentials, source.credentials);
+        assert_eq!(target.credential_policy, CredentialPolicy::CallerOnly);
+        // Nothing else is inherited.
+        assert_eq!(target.budget, budget);
+        assert_eq!(target.timeout_ms, None);
+        assert_eq!(target.correlation_id, correlation);
+        assert_eq!(target.session_id, None);
+        assert_eq!(target.project_id, None);
+        assert!(target.auth.is_none(), "auth is not inherited");
+        assert_eq!(target.routing, None);
     }
 
     #[test]

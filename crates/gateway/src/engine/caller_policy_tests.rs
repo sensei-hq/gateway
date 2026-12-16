@@ -1253,3 +1253,328 @@ async fn a_per_call_credential_is_never_serialized_by_the_engine() {
         "nothing to leak without a credential"
     );
 }
+
+/// Consensus config for the S8 tests: debaters on A/B, synthesizer on S,
+/// judge(s) on J — every router carrying the operator's key — plus two
+/// addressed specs, `debate` (single judge) and `debate-q` (judge quorum).
+fn consensus_config() -> (
+    GatewayConfig,
+    crate::types::config::ConsensusConfig,
+    crate::types::config::ConsensusConfig,
+) {
+    use crate::types::config::{ConsensusConfig, DistinctBy, PanelConfig, PanelSlot, RoleSpec};
+
+    let mut config = ab_chain_config(vec![]);
+    for r in [A, B] {
+        config.routers.get_mut(r).unwrap().api_key = Some(operator_key());
+    }
+    for r in ["S", "J"] {
+        let mut rc = config.routers.get(A).unwrap().clone();
+        rc.api_key = Some(operator_key());
+        config.routers.insert(r.to_string(), rc);
+    }
+    config
+        .models
+        .insert("s-model".to_string(), chat_model("s-model", "S", "fam-s"));
+    config
+        .models
+        .insert("j-model".to_string(), chat_model("j-model", "J", "fam-j"));
+    config.models.insert(
+        "j2-model".to_string(),
+        chat_model("j2-model", "J", "fam-j2"),
+    );
+    config
+        .chains
+        .insert("c-s".to_string(), one_model_chain("c-s", "s-model", "S"));
+    config
+        .chains
+        .insert("c-j".to_string(), one_model_chain("c-j", "j-model", "J"));
+    config
+        .chains
+        .insert("c-j2".to_string(), one_model_chain("c-j2", "j2-model", "J"));
+
+    let panel = PanelConfig {
+        id: "debate-panel".to_string(),
+        capability: Capability::TextChat,
+        distinct_by: DistinctBy::Family,
+        strict: false,
+        slots: vec![
+            PanelSlot {
+                chain: "chat_chain".to_string(),
+                label: Some("proposer".to_string()),
+                system_prompt: None,
+            },
+            PanelSlot {
+                chain: "chat_chain".to_string(),
+                label: Some("challenger".to_string()),
+                system_prompt: None,
+            },
+        ],
+    };
+    let _ = panel;
+    // NOTE: debate slots need per-router chains; build specs below with
+    // the AB chain's routers split by model pin instead.
+    let debate_panel = PanelConfig {
+        id: "debate-panel".to_string(),
+        capability: Capability::TextChat,
+        distinct_by: DistinctBy::Family,
+        strict: false,
+        slots: vec![
+            PanelSlot {
+                chain: "c-a".to_string(),
+                label: Some("proposer".to_string()),
+                system_prompt: None,
+            },
+            PanelSlot {
+                chain: "c-b".to_string(),
+                label: Some("challenger".to_string()),
+                system_prompt: None,
+            },
+        ],
+    };
+    let spec_judge = ConsensusConfig {
+        id: "debate".to_string(),
+        capability: Capability::TextChat,
+        panel: debate_panel.clone(),
+        synthesizer: RoleSpec {
+            chain: "c-s".to_string(),
+            system_prompt: Some("Merge.".to_string()),
+        },
+        judge: Some(RoleSpec {
+            chain: "c-j".to_string(),
+            system_prompt: Some("Judge.".to_string()),
+        }),
+        judge_quorum: None,
+    };
+    let spec_quorum = ConsensusConfig {
+        id: "debate-q".to_string(),
+        capability: Capability::TextChat,
+        panel: debate_panel,
+        synthesizer: RoleSpec {
+            chain: "c-s".to_string(),
+            system_prompt: Some("Merge.".to_string()),
+        },
+        judge: None,
+        judge_quorum: Some(PanelConfig {
+            id: "judge-panel".to_string(),
+            capability: Capability::TextChat,
+            distinct_by: DistinctBy::Family,
+            strict: false,
+            slots: vec![
+                PanelSlot {
+                    chain: "c-j".to_string(),
+                    label: None,
+                    system_prompt: None,
+                },
+                PanelSlot {
+                    chain: "c-j2".to_string(),
+                    label: None,
+                    system_prompt: None,
+                },
+            ],
+        }),
+    };
+    config
+        .consensus
+        .insert("debate".to_string(), spec_judge.clone());
+    config
+        .consensus
+        .insert("debate-q".to_string(), spec_quorum.clone());
+    // Per-router debate chains over the AB models.
+    config
+        .chains
+        .insert("c-a".to_string(), one_model_chain("c-a", "a-model", A));
+    config
+        .chains
+        .insert("c-b".to_string(), one_model_chain("c-b", "b-model", B));
+    (config, spec_judge, spec_quorum)
+}
+
+fn addressed_consensus_request(id: &str, routers: &[&str]) -> InferenceRequest {
+    let mut request = chat_request();
+    request.consensus = Some(id.to_string());
+    for r in routers {
+        request.credentials.insert(r.to_string(), caller_key());
+    }
+    request
+}
+
+#[tokio::test]
+async fn an_addressed_consensus_presents_the_callers_credentials_on_every_leg() {
+    // Single-judge spec: debate (A, B), synthesizer (S), judge (J).
+    let (config, _spec_judge, _spec_quorum) = consensus_config();
+    let gw = ab_gateway(config);
+    let a = register_counting(&gw, A, Behavior::Serve).await;
+    let b = register_counting(&gw, B, Behavior::Serve).await;
+    let s = register_counting(&gw, "S", Behavior::Serve).await;
+    let j = register_counting(&gw, "J", Behavior::Serve).await;
+
+    let request = addressed_consensus_request("debate", &[A, B, "S", "J"]);
+    gw.execute_consensus_addressed(&request)
+        .await
+        .expect("the addressed consensus runs on the caller's credentials");
+
+    for (name, counter) in [("A", &a), ("B", &b), ("S", &s), ("J", &j)] {
+        assert_eq!(
+            seen_keys(counter),
+            [Some(caller_key())],
+            "leg {name} presented the caller's key"
+        );
+    }
+
+    // Quorum spec: both judge legs (same router J) present it too.
+    let (config, _spec_judge, _spec_quorum) = consensus_config();
+    let gw = ab_gateway(config);
+    let a = register_counting(&gw, A, Behavior::Serve).await;
+    let b = register_counting(&gw, B, Behavior::Serve).await;
+    let s = register_counting(&gw, "S", Behavior::Serve).await;
+    let j = register_counting(&gw, "J", Behavior::Serve).await;
+
+    let request = addressed_consensus_request("debate-q", &[A, B, "S", "J"]);
+    gw.execute_consensus_addressed(&request)
+        .await
+        .expect("the quorum consensus runs on the caller's credentials");
+
+    assert_eq!(seen_keys(&a), [Some(caller_key())], "debater A");
+    assert_eq!(seen_keys(&b), [Some(caller_key())], "debater B");
+    assert_eq!(seen_keys(&s), [Some(caller_key())], "synthesizer");
+    assert_eq!(
+        seen_keys(&j),
+        [Some(caller_key()), Some(caller_key())],
+        "both quorum judges presented the caller's key"
+    );
+}
+
+#[tokio::test]
+async fn a_caller_only_consensus_never_dispatches_a_leg_on_the_operator_key() {
+    let (config, _spec_judge, _spec_quorum) = consensus_config();
+    let gw = ab_gateway(config);
+    let a = register_counting(&gw, A, Behavior::Serve).await;
+    let b = register_counting(&gw, B, Behavior::Serve).await;
+    let s = register_counting(&gw, "S", Behavior::Serve).await;
+    let j = register_counting(&gw, "J", Behavior::Serve).await;
+
+    let mut request = addressed_consensus_request("debate", &[A, B]);
+    request.credential_policy = CredentialPolicy::CallerOnly;
+    let err = gw.execute_consensus_addressed(&request).await.unwrap_err();
+
+    assert!(
+        all_gated_provide(&err),
+        "the synthesizer leg fails closed for want of a caller key: {err}"
+    );
+    assert_eq!(calls(&a), 1, "the debate ran on caller keys");
+    assert_eq!(calls(&b), 1);
+    assert_eq!(calls(&s), 0, "the synthesizer never dispatched");
+    assert_eq!(calls(&j), 0, "the judge never dispatched");
+}
+
+#[tokio::test]
+async fn consensus_legs_are_attributed_to_the_caller_credential() {
+    let store = Arc::new(RecordingStore::default());
+    let (config, _spec_judge, _spec_quorum) = consensus_config();
+    let gw = ab_gateway(config).with_store(store.clone());
+    register_counting(&gw, A, Behavior::Serve).await;
+    register_counting(&gw, B, Behavior::Serve).await;
+    register_counting(&gw, "S", Behavior::Serve).await;
+    register_counting(&gw, "J", Behavior::Serve).await;
+
+    let request = addressed_consensus_request("debate", &[A, B, "S", "J"]);
+    gw.execute_consensus_addressed(&request)
+        .await
+        .expect("the addressed consensus runs");
+
+    for router in [A, B, "S", "J"] {
+        let rows = store.calls_for(router);
+        assert!(!rows.is_empty(), "a ledger row exists for leg {router}");
+        assert!(
+            rows.iter()
+                .all(|r| r.credential_source
+                    == Some(crate::types::credential::CredentialSource::Caller)),
+            "every row for {router} names the caller credential: {rows:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn execute_consensus_without_a_caller_behaves_as_before() {
+    let (config, spec_judge, _spec_quorum) = consensus_config();
+    let gw = ab_gateway(config);
+    let a = register_counting(&gw, A, Behavior::Serve).await;
+    let s = register_counting(&gw, "S", Behavior::Serve).await;
+    let j = register_counting(&gw, "J", Behavior::Serve).await;
+
+    gw.execute_consensus(&spec_judge, "hi")
+        .await
+        .expect("the unaddressed consensus runs on operator keys");
+
+    assert_eq!(
+        seen_keys(&a),
+        [Some(operator_key())],
+        "debater on the operator key"
+    );
+    assert_eq!(
+        seen_keys(&s),
+        [Some(operator_key())],
+        "synthesizer on the operator key"
+    );
+    assert_eq!(
+        seen_keys(&j),
+        [Some(operator_key())],
+        "judge on the operator key"
+    );
+}
+
+#[tokio::test]
+async fn a_panel_presents_the_callers_credentials_in_every_slot() {
+    let mut config = ab_chain_config(vec![]);
+    for r in [A, B] {
+        config.routers.get_mut(r).unwrap().api_key = Some(operator_key());
+    }
+    config.chains = HashMap::from([
+        ("c-a".to_string(), one_model_chain("c-a", "a-model", A)),
+        ("c-b".to_string(), one_model_chain("c-b", "b-model", B)),
+    ]);
+    let gw = ab_gateway(config);
+    let a = register_counting(&gw, A, Behavior::Serve).await;
+    let b = register_counting(&gw, B, Behavior::Serve).await;
+
+    let panel = PanelConfig {
+        id: "p".to_string(),
+        capability: Capability::TextChat,
+        distinct_by: DistinctBy::Family,
+        strict: false,
+        slots: vec![
+            PanelSlot {
+                chain: "c-a".to_string(),
+                label: Some("a-slot".to_string()),
+                system_prompt: None,
+            },
+            PanelSlot {
+                chain: "c-b".to_string(),
+                label: Some("b-slot".to_string()),
+                system_prompt: None,
+            },
+        ],
+    };
+
+    let resp = gw
+        .execute_panel(&caller_only_with_keys(&[A, B]), &panel)
+        .await
+        .expect("both slots serve");
+
+    assert!(
+        resp.slots.iter().all(|s| s.result.is_ok()),
+        "both slots ok: {:?}",
+        resp.slots
+    );
+    assert_eq!(
+        seen_keys(&a),
+        [Some(caller_key())],
+        "slot A presented the caller's key"
+    );
+    assert_eq!(
+        seen_keys(&b),
+        [Some(caller_key())],
+        "slot B presented the caller's key"
+    );
+}
