@@ -27,7 +27,6 @@ use crate::types::request::{InferenceRequest, InferenceResponse, StreamEvent};
 use crate::types::trace::AttemptStatus;
 
 mod consensus;
-#[cfg_attr(not(test), expect(dead_code, reason = "wired in the next commit"))]
 mod credential;
 mod dispatch;
 mod execute;

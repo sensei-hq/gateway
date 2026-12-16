@@ -743,11 +743,13 @@ pub struct InferenceRequest {
     /// `true` (absent ⇒ walk the chain, preserving prior behaviour).
     #[serde(default = "default_true")]
     pub allow_fallback: bool,
-    /// Per-call provider credential overrides (router → api_key), opaque to the
-    /// engine. When an entry matches the dispatched router, it is injected as
-    /// that call's `RouterConfig.api_key` (preferred over config/env). The
-    /// tenant-aware consumer resolves the caller's key and fills this per
-    /// request, so the engine stays tenant-agnostic. Redacted in `Debug`.
+    /// Per-call provider credentials (router id → key), opaque to the engine.
+    /// An entry for the dispatched router replaces that router's own credential
+    /// for that attempt, unary or streamed: it lands in `RouterConfig.bearer_token`
+    /// on a bearer-marked router, else in `RouterConfig.api_key` (preferred over
+    /// `api_key_env`). The tenant-aware consumer resolves the caller's key and
+    /// fills this per request, so the engine stays tenant-agnostic. Redacted in
+    /// `Debug`.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub credentials: HashMap<String, String>,
     /// Per-request provider-routing preferences (SP-ROUTE-1). `None` ⇒ the

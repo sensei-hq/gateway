@@ -261,19 +261,20 @@ impl super::Gateway {
                             fail_error = Some(e);
                         }
                         Ok(chat_req) => {
-                            // Per-call credential override (see `execute`): tenant-aware
-                            // consumer injects the key; engine stays tenant-agnostic.
-                            let cfg_override;
-                            let cfg = match request.credentials.get(&candidate.router) {
-                                Some(key) => {
-                                    let mut c = candidate.router_config.clone();
-                                    c.api_key = Some(key.clone());
-                                    cfg_override = c;
-                                    &cfg_override
-                                }
-                                None => &candidate.router_config,
-                            };
-                            match m.chat_stream(cfg, &chat_req).await {
+                            // What this attempt presents, resolved exactly as in
+                            // `execute` (gh#240): the router's own credential, or the
+                            // caller's in the slot the router's kind calls for. A 401
+                            // on a bearer-marked router comes back as `TokenExpired`
+                            // (gh#36), which neither locks nor falls over.
+                            let opened =
+                                match super::credential::AttemptAuth::resolve(&request, candidate) {
+                                    Ok(auth) => {
+                                        super::dispatch::dispatch_chat_stream(&*m, &auth, &chat_req)
+                                            .await
+                                    }
+                                    Err(e) => Err(e),
+                                };
+                            match opened {
                                 Ok(s) => got_stream = Some(s),
                                 Err(e) => {
                                     fail_code = stream_error_code(&e);

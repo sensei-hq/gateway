@@ -3,7 +3,10 @@
 //! A request may carry a provider credential for a router
 //! ([`InferenceRequest::credentials`]). [`AttemptAuth`] is the one place that
 //! entry becomes the [`RouterConfig`] an adapter is called with, for a unary
-//! call and for a stream alike.
+//! call and for a stream alike. The two adapter call sites in
+//! `engine/dispatch.rs` take an `AttemptAuth`, read the config out through
+//! [`AttemptAuth::for_adapter`] and pass what the adapter returns through
+//! [`AttemptAuth::sanitize`].
 
 use std::borrow::Cow;
 
@@ -18,17 +21,38 @@ pub(super) struct AttemptAuth<'a> {
     /// What the adapter is called with: the candidate's own config, or a copy
     /// of it carrying the caller's credential.
     cfg: Cow<'a, RouterConfig>,
+    /// The candidate's own config. Its `bearer_token` is what marks the router
+    /// bearer-kind, whoever's credential the attempt presents.
+    operator: &'a RouterConfig,
 }
 
 impl<'a> AttemptAuth<'a> {
     /// Work out what `candidate`'s attempt presents for `request`.
+    ///
+    /// An entry for the candidate's router in `request.credentials` replaces the
+    /// router's own credential on a copy of its config, for this attempt only:
+    /// in the bearer slot on a bearer-marked router (gh#36), where the adapter
+    /// reads it ahead of everything else, and in the api-key slot on any other.
+    /// With no entry the attempt runs on the candidate's config as it stands.
+    /// The candidate's config is never written.
     pub(super) fn resolve(
-        _request: &'a InferenceRequest,
+        request: &'a InferenceRequest,
         candidate: &'a SelectedModel,
     ) -> Result<Self, GatewayError> {
-        Ok(Self {
-            cfg: Cow::Borrowed(&candidate.router_config),
-        })
+        let operator = &candidate.router_config;
+        let cfg = match request.credentials.get(&candidate.router) {
+            Some(credential) => {
+                let mut cfg = operator.clone();
+                if cfg.bearer_token.is_some() {
+                    cfg.bearer_token = Some(credential.clone());
+                } else {
+                    cfg.api_key = Some(credential.clone());
+                }
+                Cow::Owned(cfg)
+            }
+            None => Cow::Borrowed(operator),
+        };
+        Ok(Self { cfg, operator })
     }
 
     /// The config to call `adapter` with. The only way to read it out.
@@ -37,6 +61,24 @@ impl<'a> AttemptAuth<'a> {
         _adapter: &M,
     ) -> Result<&RouterConfig, GatewayError> {
         Ok(&self.cfg)
+    }
+
+    /// Applied to every error this attempt's dispatch returns, before anything
+    /// records, classifies or returns it.
+    ///
+    /// A 401 (`Authentication`) on a bearer-marked router (gh#36) is a stale
+    /// token, not a bad key: it becomes `TokenExpired`, so the recorders write
+    /// no lockout and the walk does not fall over. The consumer refreshes its
+    /// bearer and calls again. Every other error passes through unchanged.
+    pub(super) fn sanitize(&self, err: GatewayError) -> GatewayError {
+        match err {
+            GatewayError::Authentication { adapter, message }
+                if self.operator.bearer_token.is_some() =>
+            {
+                GatewayError::TokenExpired { adapter, message }
+            }
+            other => other,
+        }
     }
 }
 
