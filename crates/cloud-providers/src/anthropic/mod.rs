@@ -561,4 +561,14 @@ mod tests {
         };
         assert_missing_model(&err);
     }
+
+    #[test]
+    fn anthropic_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = AnthropicAdapter::new().expect("an anthropic adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
+    }
 }

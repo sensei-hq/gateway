@@ -19,6 +19,16 @@ use crate::types::request::StreamChunk;
 /// Identity shared by every adapter regardless of capability.
 pub trait Model: Send + Sync {
     fn id(&self) -> &str;
+    /// Whether this adapter authenticates with the key on the per-call
+    /// `RouterConfig` the engine hands it (resolved from `bearer_token`,
+    /// then `api_key`, then `api_key_env`). The engine hands a per-request
+    /// credential only to adapters that return `true`, and refuses it for
+    /// every other adapter instead of dropping it (gh#240). Defaults to
+    /// `false`: an adapter that authenticates another way, or not at all,
+    /// needs no override.
+    fn uses_router_credential(&self) -> bool {
+        false
+    }
 }
 
 type ChunkStream = Pin<Box<dyn Stream<Item = Result<StreamChunk, GatewayError>> + Send>>;
@@ -113,4 +123,36 @@ pub trait RerankModel: Model {
         cfg: &RouterConfig,
         req: &RerankRequest,
     ) -> Result<RerankResponse, GatewayError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Plain;
+    impl Model for Plain {
+        fn id(&self) -> &str {
+            "plain"
+        }
+    }
+
+    struct Declaring;
+    impl Model for Declaring {
+        fn id(&self) -> &str {
+            "declaring"
+        }
+        fn uses_router_credential(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_model_does_not_present_router_credentials_unless_it_says_so() {
+        assert!(
+            !Plain.uses_router_credential(),
+            "the default is fail-closed: an adapter that ignores the config key \
+             must never silently serve a caller-keyed attempt on ambient auth"
+        );
+        assert!(Declaring.uses_router_credential());
+    }
 }

@@ -225,6 +225,19 @@ mod tests {
         fn id(&self) -> &str {
             ROUTER
         }
+
+        fn uses_router_credential(&self) -> bool {
+            true
+        }
+    }
+
+    /// An adapter that reads no per-call key and does not say so (gh#240 S4).
+    struct UndeclaredAdapter;
+
+    impl Model for UndeclaredAdapter {
+        fn id(&self) -> &str {
+            ROUTER
+        }
     }
 
     /// What an adapter would be called with for this attempt.
@@ -388,6 +401,43 @@ mod tests {
             ),
             _ => panic!("CallerOnly without a credential for the router is refused structurally"),
         }
+    }
+
+    #[test]
+    fn a_caller_credential_for_an_adapter_that_does_not_declare_it_is_rejected() {
+        let candidate = candidate(api_key_router());
+        let request = request_with_a_key_for(ROUTER);
+        let auth = resolved(&request, &candidate);
+
+        match auth.for_adapter(&UndeclaredAdapter) {
+            Err(GatewayError::InputRejected { message, .. }) => {
+                assert!(
+                    message.contains(ROUTER),
+                    "the refusal names the adapter: {message}"
+                );
+                assert!(
+                    !message.contains(&caller_key()),
+                    "the refusal never names the key: {message}"
+                );
+            }
+            Ok(_) => panic!("a caller credential is refused, never silently dropped"),
+            Err(other) => panic!("expected InputRejected, got {other}"),
+        }
+    }
+
+    #[test]
+    fn an_operator_configured_key_on_such_an_adapter_is_left_alone() {
+        let candidate = candidate(api_key_router());
+        let request = chat_request();
+        let auth = resolved(&request, &candidate);
+
+        let cfg = presented(&auth);
+        assert_eq!(
+            cfg.api_key.as_deref(),
+            Some(operator_key().as_str()),
+            "the refusal applies only to a caller's credential; the operator's \
+             configured key still reaches an adapter that does not declare it"
+        );
     }
 
     #[test]

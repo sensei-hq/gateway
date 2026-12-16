@@ -486,4 +486,14 @@ mod tests {
             .unwrap_err();
         assert_missing_model(&err);
     }
+
+    #[test]
+    fn fal_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = FalAdapter::new().expect("a fal adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
+    }
 }

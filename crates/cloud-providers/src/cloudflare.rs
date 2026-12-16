@@ -91,3 +91,17 @@ impl kernel::adapters::RegisterInto for CloudflareAdapter {
         reg.register_decision(self).await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use kernel::adapters::capability::Model as _;
+
+    #[test]
+    fn cloudflare_presents_router_credentials() {
+        let adapter = super::CloudflareAdapter::new().expect("a cloudflare adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
+    }
+}

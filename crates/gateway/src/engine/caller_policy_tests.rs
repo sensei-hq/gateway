@@ -52,18 +52,28 @@ type SeenKeys = Arc<Mutex<Vec<Option<String>>>>;
 struct Counting {
     id: String,
     behavior: Behavior,
+    #[expect(
+        dead_code,
+        reason = "read by uses_router_credential in the S4 green commit"
+    )]
+    declares: bool,
     calls: Counter,
     seen_api_keys: SeenKeys,
 }
 
 impl Counting {
     fn new(id: &str, behavior: Behavior) -> (Self, Counter, SeenKeys) {
+        Self::with_declaration(id, behavior, true)
+    }
+
+    fn with_declaration(id: &str, behavior: Behavior, declares: bool) -> (Self, Counter, SeenKeys) {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::new(Mutex::new(Vec::new()));
         (
             Self {
                 id: id.to_string(),
                 behavior,
+                declares,
                 calls: calls.clone(),
                 seen_api_keys: seen.clone(),
             },
@@ -182,6 +192,14 @@ type Counters = (Counter, SeenKeys);
 
 async fn register_counting(gw: &Gateway, router: &str, behavior: Behavior) -> Counters {
     let (adapter, calls, seen) = Counting::new(router, behavior);
+    gw.adapters.register_chat(Arc::new(adapter)).await;
+    (calls, seen)
+}
+
+/// Register a counting adapter that does NOT declare it can present a
+/// per-request credential (gh#240 S4's undeclared adapter).
+async fn register_undeclared(gw: &Gateway, router: &str, behavior: Behavior) -> Counters {
+    let (adapter, calls, seen) = Counting::with_declaration(router, behavior, false);
     gw.adapters.register_chat(Arc::new(adapter)).await;
     (calls, seen)
 }
@@ -648,4 +666,77 @@ async fn a_malformed_per_call_credential_never_reaches_the_wire_or_cools_the_rou
         gw.circuit_breaker.can_execute("A:a-model"),
         "the breaker stays closed"
     );
+}
+
+#[tokio::test]
+async fn a_per_call_credential_for_an_undeclared_adapter_falls_back_and_casts_no_health_vote() {
+    let gw = ab_gateway(ab_config_with_operator_keys());
+    let a = register_undeclared(&gw, A, Behavior::Serve).await;
+    let b = register_counting(&gw, B, Behavior::Serve).await;
+
+    let mut request = chat_request();
+    request.credentials.insert(A.to_string(), caller_key());
+    let resp = gw.execute(&request).await.expect("B serves the call");
+
+    assert!(resp.success);
+    assert_eq!(calls(&a), 0, "the undeclared adapter is never invoked");
+    assert_eq!(calls(&b), 1, "the walk fell back to B");
+    assert!(
+        gw.circuit_breaker.can_execute("A:a-model"),
+        "the refusal casts no breaker vote"
+    );
+    assert!(
+        gw.model_lockout.get("A:a-model").is_none(),
+        "the refusal writes no lock"
+    );
+}
+
+#[tokio::test]
+async fn a_per_call_credential_for_an_undeclared_adapter_falls_back_on_stream_and_casts_no_health_vote()
+ {
+    let gw = ab_gateway(ab_config_with_operator_keys());
+    let a = register_undeclared(&gw, A, Behavior::Serve).await;
+    let b = register_counting(&gw, B, Behavior::Serve).await;
+
+    let mut request = chat_request();
+    request.credentials.insert(A.to_string(), caller_key());
+    let events = collect_stream(&gw, &request).await;
+
+    assert!(
+        events.iter().any(|e| matches!(e, StreamEvent::Done { .. })),
+        "B serves the stream: {events:?}"
+    );
+    assert_eq!(calls(&a), 0, "the undeclared adapter is never invoked");
+    assert_eq!(calls(&b), 1, "the walk fell back to B");
+    assert!(
+        gw.circuit_breaker.can_execute("A:a-model"),
+        "the refusal casts no breaker vote"
+    );
+    assert!(
+        gw.model_lockout.get("A:a-model").is_none(),
+        "the refusal writes no lock"
+    );
+}
+
+#[tokio::test]
+async fn caller_only_never_serves_from_an_adapter_that_ignores_the_key() {
+    let gw = ab_gateway(ab_config_with_operator_keys());
+    let a = register_undeclared(&gw, A, Behavior::Serve).await;
+
+    // Only A is eligible under CallerOnly (B has no caller key and is
+    // selection-skipped); A cannot present the credential.
+    let request = caller_only_with_keys(&[A]);
+    let err = gw.execute(&request).await.unwrap_err();
+
+    assert!(
+        matches!(
+            &err,
+            GatewayError::AllAttemptsFailed {
+                retryable: false,
+                ..
+            }
+        ),
+        "alone, the undeclared adapter exhausts as non-retryable InputRejected: {err}"
+    );
+    assert_eq!(calls(&a), 0, "the adapter is never invoked");
 }

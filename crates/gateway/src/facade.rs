@@ -1028,6 +1028,92 @@ mod cloud_tests {
             "the adapter must not silently register under the kind id"
         );
     }
+    /// Every adapter kind the facade builds declares that it presents the
+    /// per-call credential (gh#240 S4) — including the SystemOne kinds and
+    /// any kind an `openai_compat` macro generates. A key-reading adapter
+    /// missed here would serve caller-keyed attempts on ambient auth.
+    #[tokio::test]
+    async fn every_adapter_the_facade_builds_presents_router_credentials() {
+        // (router id == kind, capability map that holds it)
+        let chat_kinds = [
+            "anthropic",
+            "openai",
+            "gemini",
+            "grok",
+            "ollama",
+            "huggingface",
+            "together",
+            "cloudflare",
+            "openrouter",
+            "typesafe",
+            "llamacpp",
+            "sglang",
+            "laya",
+        ];
+        let image_kinds = ["fal", "flux", "stability", "recraft", "replicate"];
+        let video_kinds = ["kling", "luma", "runway"];
+
+        let mut routers = HashMap::new();
+        for kind in chat_kinds
+            .iter()
+            .chain(image_kinds.iter())
+            .chain(video_kinds.iter())
+        {
+            routers.insert(kind.to_string(), router());
+        }
+        let config = GatewayConfig {
+            routers,
+            models: HashMap::new(),
+            chains: HashMap::new(),
+            constraints: Default::default(),
+            panels: Default::default(),
+            consensus: Default::default(),
+        };
+
+        let facade = FacadeBuilder::new(config).build().await;
+        assert!(
+            facade.skipped.is_empty(),
+            "every kind builds: {:?}",
+            facade.skipped.routers
+        );
+
+        for kind in chat_kinds {
+            let adapter = facade
+                .gateway
+                .adapters
+                .chat(kind)
+                .await
+                .unwrap_or_else(|| panic!("facade registered a chat adapter for {kind}"));
+            assert!(
+                adapter.uses_router_credential(),
+                "facade kind {kind} must declare it presents the per-call credential"
+            );
+        }
+        for kind in image_kinds {
+            let adapter = facade
+                .gateway
+                .adapters
+                .image(kind)
+                .await
+                .unwrap_or_else(|| panic!("facade registered an image adapter for {kind}"));
+            assert!(
+                adapter.uses_router_credential(),
+                "facade kind {kind} must declare it presents the per-call credential"
+            );
+        }
+        for kind in video_kinds {
+            let adapter = facade
+                .gateway
+                .adapters
+                .video(kind)
+                .await
+                .unwrap_or_else(|| panic!("facade registered a video adapter for {kind}"));
+            assert!(
+                adapter.uses_router_credential(),
+                "facade kind {kind} must declare it presents the per-call credential"
+            );
+        }
+    }
 }
 
 /// SP-ROUTE-1.1 Task 4 — the production path drops a model whose price cannot be
@@ -1251,7 +1337,9 @@ mod pricing_tests {
             Err(GatewayError::AllAttemptsFailed {
                 attempts_detail, ..
             }) => attempts_detail.iter().map(|a| a.model.clone()).collect(),
-            other => panic!("expected AllAttemptsFailed carrying the walk order, got: {other:?}"),
+            other => {
+                panic!("expected AllAttemptsFailed carrying the walk order, got: {other:?}")
+            }
         };
 
         assert_eq!(

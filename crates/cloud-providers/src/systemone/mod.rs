@@ -737,4 +737,14 @@ mod tests {
             Err(GatewayError::InvalidConfig(m)) if m.contains("llamacpp")
         ));
     }
+
+    #[test]
+    fn systemone_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = SystemOneAdapter::with_id("systemone").expect("a systemone adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
+    }
 }

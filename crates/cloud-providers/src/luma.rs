@@ -271,4 +271,14 @@ mod tests {
             other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
         }
     }
+
+    #[test]
+    fn luma_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = LumaAdapter::new().expect("a luma adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
+    }
 }
