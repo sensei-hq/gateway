@@ -1198,6 +1198,81 @@ mod tests {
         assert_eq!(back.credential_policy, CredentialPolicy::OperatorFallback);
     }
 
+    fn pin_request() -> InferenceRequest {
+        InferenceRequest {
+            capability: Capability::TextChat,
+            model: Some("claude-sonnet".to_string()),
+            router: None,
+            chain: None,
+            payload: Payload::Chat {
+                messages: vec![Message::text(MessageRole::User, "Hello")],
+                system: Some("You are helpful.".to_string()),
+                max_tokens: Some(1024),
+                temperature: Some(0.7),
+                tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
+                cacheable: false,
+                thinking: None,
+            },
+            budget: Some(1.0),
+            auth: None,
+            panel: None,
+            consensus: None,
+            allow_fallback: true,
+            credentials: Default::default(),
+            credential_policy: Default::default(),
+            routing: None,
+            correlation_id: None,
+            timeout_ms: None,
+            session_id: None,
+            project_id: None,
+        }
+    }
+
+    #[test]
+    fn serializing_a_request_with_credentials_is_refused() {
+        let mut request = pin_request();
+        request
+            .credentials
+            .insert("openai".to_string(), "sk-live-secret-value".to_string());
+        let err = serde_json::to_string(&request).expect_err("credentials refuse serialization");
+        assert!(
+            err.to_string()
+                .contains("`credentials` is not serializable: InferenceRequest carries per-request credentials"),
+            "refusal names the reason: {err}"
+        );
+        assert!(
+            !err.to_string().contains("sk-live-secret-value"),
+            "the refusal never echoes the credential: {err}"
+        );
+    }
+
+    #[test]
+    fn serializing_a_request_without_credentials_is_unchanged() {
+        let wire = serde_json::to_string(&pin_request()).unwrap();
+        assert_eq!(
+            wire,
+            r#"{"capability":"text_chat","model":"claude-sonnet","payload":{"type":"chat","messages":[{"role":"user","content":{"type":"text","text":"Hello"}}],"system":"You are helpful.","max_tokens":1024,"temperature":0.7},"budget":1.0,"allow_fallback":true}"#,
+            "the manual Serialize impl mirrors the derive output byte for byte"
+        );
+    }
+
+    #[test]
+    fn serializing_a_caller_only_request_without_credentials_is_unimpeded() {
+        let mut request = pin_request();
+        request.credential_policy = CredentialPolicy::CallerOnly;
+        let wire =
+            serde_json::to_string(&request).expect("no credentials: policy alone serializes");
+        assert!(
+            wire.contains(r#""credential_policy":"caller_only""#),
+            "the policy travels without credentials: {wire}"
+        );
+    }
+
     #[test]
     fn chat_request_serde() {
         let request = InferenceRequest {

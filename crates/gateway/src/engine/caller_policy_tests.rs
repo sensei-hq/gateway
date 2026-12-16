@@ -1229,3 +1229,27 @@ async fn a_caller_401_still_records_to_the_breaker() {
         "five caller-key 401s open the breaker, exactly as operator-keyed ones do"
     );
 }
+
+#[tokio::test]
+async fn a_per_call_credential_is_never_serialized_by_the_engine() {
+    // The mount for S6's kernel refusal in the engine suite: it runs on
+    // every feature leg, and the refusal is the kernel's on all of them.
+    let mut request = chat_request();
+    request.credentials.insert(A.to_string(), caller_key());
+
+    let err = serde_json::to_string(&request).expect_err("credentials refuse serialization");
+    assert!(
+        err.to_string().contains("not serializable"),
+        "the refusal fires: {err}"
+    );
+    assert!(
+        !err.to_string().contains(&caller_key()),
+        "the refusal never echoes the credential: {err}"
+    );
+
+    let wire = serde_json::to_string(&chat_request()).expect("no credentials serializes");
+    assert!(
+        !wire.contains(&caller_key()),
+        "nothing to leak without a credential"
+    );
+}
