@@ -328,6 +328,114 @@ async fn fal_result_maps_status_like_submit() {
 }
 
 // ---------------------------------------------------------------------------
+// A throttled poll or result fetch says nothing about the job: it was accepted
+// (and by the result fetch, finished). The adapter waits and asks again.
+// ---------------------------------------------------------------------------
+
+/// [`router_config`] polling every 20ms, so a throttle that carries no `Retry-After`
+/// is waited out quickly.
+fn fast_polling_config(url: &str) -> kernel::types::config::RouterConfig {
+    let mut config = router_config(url);
+    config
+        .headers
+        .insert("x-poll-interval-ms".to_string(), "20".to_string());
+    config
+}
+
+/// A server that accepts one job for `model` and answers 429 once on `leg`, then serves
+/// it. The submit is expected exactly once: a second one is a second paid job.
+async fn server_throttling_once_at(leg: Leg, model: &str, result: serde_json::Value) -> MockServer {
+    const REQUEST_ID: &str = "req-throttled-1";
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path(format!("/{model}")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"request_id": REQUEST_ID})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let throttled_path = match leg {
+        Leg::Poll => format!("/requests/{REQUEST_ID}/status"),
+        Leg::Result => format!("/requests/{REQUEST_ID}"),
+        Leg::Submit => panic!("a throttled submit started no job to wait for"),
+    };
+    // Mounted first, so it answers first; spent after one request.
+    Mock::given(method("GET"))
+        .and(path(throttled_path))
+        .respond_with(ResponseTemplate::new(429).set_body_string("slow down"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/requests/{REQUEST_ID}/status")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"status": "COMPLETED"})),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/requests/{REQUEST_ID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(result))
+        .mount(&server)
+        .await;
+
+    server
+}
+
+/// Both capabilities return the job after `leg` was throttled once.
+async fn assert_a_throttle_is_waited_out_at(leg: Leg) {
+    let server = server_throttling_once_at(
+        leg,
+        VIDEO_MODEL,
+        serde_json::json!({"video": {"url": "https://fal.media/throttled.mp4"}}),
+    )
+    .await;
+    let config = fast_polling_config(&server.uri());
+    let video = FalAdapter::from_config(&config)
+        .unwrap()
+        .generate_video(&config, &video_request(Some(VIDEO_MODEL)))
+        .await
+        .unwrap_or_else(|err| panic!("video {}: the job was abandoned: {err:?}", leg.name()));
+    assert_eq!(
+        video.videos[0].url.as_deref(),
+        Some("https://fal.media/throttled.mp4"),
+    );
+
+    let server = server_throttling_once_at(
+        leg,
+        IMAGE_MODEL,
+        serde_json::json!({"images": [{"url": "https://fal.media/throttled.png"}]}),
+    )
+    .await;
+    let config = fast_polling_config(&server.uri());
+    let image = FalAdapter::from_config(&config)
+        .unwrap()
+        .generate_image(&config, &image_request(Some(IMAGE_MODEL)))
+        .await
+        .unwrap_or_else(|err| panic!("image {}: the job was abandoned: {err:?}", leg.name()));
+    assert_eq!(
+        image.images[0].url.as_deref(),
+        Some("https://fal.media/throttled.png"),
+    );
+}
+
+#[tokio::test]
+async fn fal_waits_out_a_throttled_poll_and_returns_the_job() {
+    assert_a_throttle_is_waited_out_at(Leg::Poll).await;
+}
+
+#[tokio::test]
+async fn fal_waits_out_a_throttled_result_fetch_and_returns_the_finished_job() {
+    assert_a_throttle_is_waited_out_at(Leg::Result).await;
+}
+
+// ---------------------------------------------------------------------------
 // Submit returns a body that isn't a valid queue response -> ProviderError
 // ("failed to parse queue response").
 // ---------------------------------------------------------------------------
