@@ -322,6 +322,7 @@ impl super::Gateway {
             subject_id: request.auth.as_ref().map(|a| a.subject_id),
             tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
             run_id: None,
+            credential_source: None,
         });
         if let Some(call) = &failed_call {
             self.record_call(call).await;
@@ -477,6 +478,7 @@ impl super::Gateway {
                     )),
                     fallback_triggered: false,
                     location: Some(candidate_location(candidate)),
+                    credential_source: None,
                 });
                 // A missing adapter is a hard/structural failure, not a gate — so
                 // it vetoes all-gated (`[A(no adapter), B(locked)]` ⇒
@@ -541,6 +543,7 @@ impl super::Gateway {
                     error: None,
                     fallback_triggered: false,
                     location: Some(candidate_location(candidate)),
+                    credential_source: None,
                 });
 
                 response.attempts = std::mem::take(attempts);
@@ -573,6 +576,7 @@ impl super::Gateway {
                     subject_id: request.auth.as_ref().map(|a| a.subject_id),
                     tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
                     run_id: None,
+                    credential_source: None,
                 };
                 self.record_call(&call).await;
 
@@ -640,6 +644,7 @@ impl super::Gateway {
                     error: Some(err.to_string()),
                     fallback_triggered: will_fall_back,
                     location: Some(candidate_location(candidate)),
+                    credential_source: None,
                 });
                 contributions.push(super::exhaustion::contribution_for(&err, written_until));
 

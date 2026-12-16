@@ -1866,6 +1866,7 @@ async fn in_memory_holds_count_against_the_limit_until_released_or_committed() {
             subject_id: Some(subject),
             tier: None,
             run_id: None,
+            credential_source: None,
         })
         .await
         .unwrap();
@@ -7565,6 +7566,7 @@ pub(super) fn seed_request_call(subject: Uuid) -> crate::store::InferenceCall {
         subject_id: Some(subject),
         tier: Some("free".to_string()),
         run_id: None,
+        credential_source: None,
     }
 }
 

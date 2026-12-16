@@ -757,6 +757,7 @@ mod tests {
             error: Some(error.into()),
             fallback_triggered: false,
             location: None,
+            credential_source: None,
         }
     }
 

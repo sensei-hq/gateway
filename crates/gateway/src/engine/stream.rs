@@ -480,6 +480,7 @@ impl super::Gateway {
                                     subject_id: request.auth.as_ref().map(|a| a.subject_id),
                                     tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
                                     run_id: None,
+                                    credential_source: None,
                                 });
                                 record_call_bounded(&store, failed_call.clone()).await;
                                 // The failed row was recorded (or nothing was
@@ -592,6 +593,7 @@ impl super::Gateway {
                         subject_id: request.auth.as_ref().map(|a| a.subject_id),
                         tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
                         run_id: None,
+                        credential_source: None,
                     });
                     // Before the `yield`, for the reason spelled out above the
                     // completion dispatch: a consumer that stops polling at the
@@ -744,6 +746,7 @@ impl super::Gateway {
                     subject_id: request.auth.as_ref().map(|a| a.subject_id),
                     tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
                     run_id: None,
+                    credential_source: None,
                 });
                 record_call_bounded(&store, exhausted_call.clone()).await;
                 // The exhaustion row was recorded (or nothing was — no
