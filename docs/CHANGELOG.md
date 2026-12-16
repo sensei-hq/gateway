@@ -60,18 +60,31 @@ carries its own copy, so bump both together.
   a 401 or a 429 from them for what it was. On the submit, the poll and fal's result fetch a
   401 is now `Authentication`, a 429 is `RateLimit` carrying `Retry-After`, and every other
   code is a `ProviderError` carrying its status, with the response body as the message as
-  before. `base::post_json_bearer` and `base::get_json_bearer` map the same way. What
-  changes for a router on the operator's key:
+  before. `base::post_json_bearer` and `base::get_json_bearer` map the same way. Those
+  variants, and the wire codes `authentication` and `rate_limit`, are what a caller of the
+  adapter traits or of the `base` helpers gets. `Gateway::execute` never returns one
+  attempt's error: it classifies it and ends the walk in `AllGated` or `AllAttemptsFailed`.
+  What changes there, for a router on the operator's key:
   - a 401 locks the endpoint until the key is fixed, skips the same router's remaining
     candidates and tries the other routers. It used to lock nothing and fall over only
     under `FallbackTrigger::ProviderError`. On a bearer-marked router it is `TokenExpired`,
-    with no lock and no fallover. `Authentication` is not retryable and its wire code is
-    `authentication`, where the old `ProviderError` was retryable with code `provider_error`;
+    with no lock and no fallover, and the request still ends in `AllAttemptsFailed`;
   - a 429 writes a timed lock that honours `Retry-After` and falls over on that request
     whatever `fallback_triggers` holds. It used to write no lock and fall over only under
-    `FallbackTrigger::ProviderError`. Its wire code is `rate_limit`;
+    `FallbackTrigger::ProviderError`;
   - a 402 or 403 on a poll locks the endpoint as one on a submit already did;
-  - a 4xx on a poll no longer counts against the endpoint's circuit breaker.
+  - a request that no other candidate serves ends in `AllGated` (wire code `all_gated`)
+    where it ended in `AllAttemptsFailed { retryable: true }` (wire code
+    `all_attempts_failed`). After a 401 it carries `human_action: RotateCredential` and no
+    `resume_after`; after a 429 it carries a `resume_after` taken from `Retry-After`; after
+    a 402 or 403 on a poll it carries what a submit's already did. `is_retryable()` is false
+    for `AllGated`, so a caller that retried `AllAttemptsFailed` now reads `resume_after`
+    and `human_action` to learn when, or whether, to call again;
+  - a 401 or a 429 counts as a failure against the endpoint's circuit breaker. On a poll it
+    always did. On a submit it is new: a `ProviderError` with a 4xx status casts no breaker
+    vote, and that is what a submit's 401 or 429 used to be. Any other 4xx on a poll (400,
+    402, 403, 404 and so on) no longer counts, because it was a `ProviderError` with no
+    status, which does. A 5xx counts on both, as before.
 
   A 429 on a poll, or on fal's result fetch, is waited out before it is returned. The
   provider has accepted the job and bills for it, and the gateway answers a `RateLimit` by
