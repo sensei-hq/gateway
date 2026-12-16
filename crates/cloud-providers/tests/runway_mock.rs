@@ -8,12 +8,11 @@
 //! (`PENDING`/`RUNNING`), every mocked poll endpoint here returns a terminal
 //! status on its FIRST response so the tests stay sub-second.
 //!
-//! NOTE on error mappings: unlike some adapters, the Runway adapter does NOT
-//! route the submit path through the shared `http_json` helper. It checks
-//! `resp.status().is_success()` directly and maps EVERY non-success submit
-//! response — including 401/403 and 429 — to
-//! `GatewayError::ProviderError { status: Some(code), .. }`. These tests assert
-//! that ACTUAL behaviour rather than the generic auth/rate-limit mappings.
+//! A non-success HTTP status on the submit or the poll is mapped like every
+//! other adapter's: 401 is `Authentication`, 429 is `RateLimit`, and any other
+//! code is a `ProviderError` carrying the status. A task that ends `"FAILED"`
+//! and a poll body that cannot be parsed are not HTTP failures and carry no
+//! status.
 
 use kernel::types::io::VideoRequest;
 
@@ -23,9 +22,10 @@ use kernel::adapters::capability::VideoModel;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[macro_use]
 mod common;
-use common::{assert_provider_error_status, router_config};
+use common::{
+    STATUS_TABLE, StatusTable, assert_provider_error_status, router_config, status_response,
+};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -55,10 +55,10 @@ async fn mount_submit(server: &MockServer, task_id: &str) {
         .await;
 }
 
-/// Submit succeeds, then the poll endpoint returns `poll`; assert the adapter maps it to a
-/// ProviderError (status `None` — the poll phase doesn't attach an HTTP status). The only
-/// axis that varies is that poll response — a terminal `"FAILED"` status, a 5xx, or an
-/// unparseable 200 body.
+/// Submit succeeds, then the poll endpoint answers 200 with `poll`; assert the adapter maps
+/// it to a ProviderError with status `None` (the HTTP exchange succeeded, the job or its body
+/// did not). The only axis that varies is that poll response — a terminal `"FAILED"` status
+/// or an unparseable body.
 async fn assert_poll_error(task_id: &str, poll: ResponseTemplate) {
     let server = MockServer::start().await;
     mount_submit(&server, task_id).await;
@@ -113,21 +113,54 @@ async fn runway_generate_video_happy_path() {
 }
 
 // ---------------------------------------------------------------------------
-// Submit error mappings — all non-success maps to ProviderError.
+// HTTP status mapping, submit and poll.
 // ---------------------------------------------------------------------------
 
-http_error_tests! {
-    call: |config| async move {
-        RunwayAdapter::new().unwrap().generate_video(&config, &video_request()).await
-    },
-    method: "POST",
-    path: "/tasks",
-    cases: {
-        runway_submit_401_maps_to_provider_error => (401, "invalid api key", common::ErrKind::Provider(Some(401))),
-        runway_submit_403_maps_to_provider_error => (403, "forbidden", common::ErrKind::Provider(Some(403))),
-        runway_submit_429_maps_to_provider_error => (429, "rate limited", common::ErrKind::Provider(Some(429))),
-        runway_submit_500_maps_to_provider_error => (500, "internal server error", common::ErrKind::Provider(Some(500))),
+#[tokio::test]
+async fn runway_submit_maps_status_like_every_other_adapter() {
+    let mut table = StatusTable::new("runway");
+    for status in STATUS_TABLE {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/tasks"))
+            .respond_with(status_response(status))
+            .mount(&server)
+            .await;
+
+        table.row(
+            "submit",
+            status,
+            RunwayAdapter::new()
+                .unwrap()
+                .generate_video(&router_config(&server.uri()), &video_request())
+                .await,
+        );
     }
+    table.finish();
+}
+
+#[tokio::test]
+async fn runway_poll_maps_status_like_submit() {
+    let mut table = StatusTable::new("runway");
+    for status in STATUS_TABLE {
+        let server = MockServer::start().await;
+        mount_submit(&server, TASK_ID).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/tasks/{TASK_ID}")))
+            .respond_with(status_response(status))
+            .mount(&server)
+            .await;
+
+        table.row(
+            "poll",
+            status,
+            RunwayAdapter::new()
+                .unwrap()
+                .generate_video(&router_config(&server.uri()), &video_request())
+                .await,
+        );
+    }
+    table.finish();
 }
 
 #[tokio::test]
@@ -164,16 +197,6 @@ async fn runway_poll_failed_status_maps_to_provider_error() {
             "output": null,
             "failure": "content policy violation"
         })),
-    )
-    .await;
-}
-
-/// The poll endpoint itself returns a non-success HTTP status.
-#[tokio::test]
-async fn runway_poll_http_error_maps_to_provider_error() {
-    assert_poll_error(
-        "task-fail-2",
-        ResponseTemplate::new(500).set_body_string("poll server error"),
     )
     .await;
 }

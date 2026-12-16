@@ -18,7 +18,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[macro_use]
 mod common;
-use common::{assert_is_provider_error, router_config};
+use common::{STATUS_TABLE, StatusTable, assert_is_provider_error, router_config, status_response};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -81,9 +81,8 @@ async fn flux_generate_image_happy_path() {
 
 // ---------------------------------------------------------------------------
 // Submit error mappings — FLUX maps 401 → Authentication, 429 → RateLimit,
-// and every other code (including 403) → ProviderError carrying the status
-// (unlike the fal/kling/luma/runway/replicate adapters, which route every
-// submit status through ProviderError including 401).
+// and every other code (including 403) → ProviderError carrying the status,
+// like every other adapter.
 // ---------------------------------------------------------------------------
 
 http_error_tests! {
@@ -98,6 +97,41 @@ http_error_tests! {
         flux_submit_429_maps_to_rate_limit => (429, "rate limited", common::ErrKind::RateLimit),
         flux_submit_500_maps_to_provider_error => (500, "internal server error", common::ErrKind::Provider(Some(500))),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Poll HTTP status mapping
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn flux_poll_maps_status_like_submit() {
+    let mut table = StatusTable::new("flux");
+    for status in STATUS_TABLE {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/{DEFAULT_MODEL}")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "task-poll-1"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/get_result"))
+            .and(query_param("id", "task-poll-1"))
+            .respond_with(status_response(status))
+            .mount(&server)
+            .await;
+
+        table.row(
+            "poll",
+            status,
+            FluxAdapter::new()
+                .unwrap()
+                .generate_image(&router_config(&server.uri()), &image_request())
+                .await,
+        );
+    }
+    table.finish();
 }
 
 // ---------------------------------------------------------------------------

@@ -9,12 +9,10 @@
 //! returns "still processing", every mocked poll endpoint here returns a
 //! terminal status on its FIRST response so the tests stay sub-second.
 //!
-//! NOTE: unlike the FLUX adapter (which routes submit errors through
-//! `http_json` and thus maps 401 -> Authentication, 403 -> ProviderError{status},
-//! and 429 -> RateLimit), Kling's `generate_video()` maps EVERY non-success
-//! submit status directly to
-//! `GatewayError::ProviderError { status: Some(code), .. }`. These tests assert
-//! that ACTUAL behavior.
+//! A non-success HTTP status on the submit or the poll is mapped like every
+//! other adapter's: 401 is `Authentication`, 429 is `RateLimit`, and any other
+//! code is a `ProviderError` carrying the status. A task that ends `"failed"`
+//! and a body that cannot be parsed are not HTTP failures.
 
 use kernel::types::io::VideoRequest;
 
@@ -24,9 +22,8 @@ use kernel::adapters::capability::VideoModel;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[macro_use]
 mod common;
-use common::{assert_is_provider_error, router_config};
+use common::{STATUS_TABLE, StatusTable, assert_is_provider_error, router_config, status_response};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -59,7 +56,7 @@ async fn mount_submit_ok(server: &MockServer, task_id: &str) {
 
 /// Submit succeeds, then the poll endpoint returns `poll`; assert the adapter maps it to a
 /// ProviderError. The only axis that varies across the poll-failure cases is that poll
-/// response — a terminal `"failed"` status, a 5xx, or an unparseable 200 body.
+/// response — a terminal `"failed"` status or an unparseable 200 body.
 async fn assert_poll_error(task_id: &str, poll: ResponseTemplate) {
     let server = MockServer::start().await;
     mount_submit_ok(&server, task_id).await;
@@ -151,25 +148,54 @@ async fn kling_generate_video_succeed_without_video_falls_back() {
 }
 
 // ---------------------------------------------------------------------------
-// Submit error mappings
-//
-// Kling's generate_video() maps ALL non-success submit statuses directly to
-// ProviderError { status: Some(code) }. There is no Authentication/RateLimit
-// special-casing on this path.
+// HTTP status mapping, submit and poll.
 // ---------------------------------------------------------------------------
 
-http_error_tests! {
-    call: |config| async move {
-        KlingAdapter::new().unwrap().generate_video(&config, &video_request()).await
-    },
-    method: "POST",
-    path: SUBMIT_PATH,
-    cases: {
-        kling_submit_401_maps_to_provider_error => (401, "invalid api key", common::ErrKind::Provider(Some(401))),
-        kling_submit_403_maps_to_provider_error => (403, "forbidden", common::ErrKind::Provider(Some(403))),
-        kling_submit_429_maps_to_provider_error => (429, "rate limited", common::ErrKind::Provider(Some(429))),
-        kling_submit_500_maps_to_provider_error => (500, "internal server error", common::ErrKind::Provider(Some(500))),
+#[tokio::test]
+async fn kling_submit_maps_status_like_every_other_adapter() {
+    let mut table = StatusTable::new("kling");
+    for status in STATUS_TABLE {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(SUBMIT_PATH))
+            .respond_with(status_response(status))
+            .mount(&server)
+            .await;
+
+        table.row(
+            "submit",
+            status,
+            KlingAdapter::new()
+                .unwrap()
+                .generate_video(&router_config(&server.uri()), &video_request())
+                .await,
+        );
     }
+    table.finish();
+}
+
+#[tokio::test]
+async fn kling_poll_maps_status_like_submit() {
+    let mut table = StatusTable::new("kling");
+    for status in STATUS_TABLE {
+        let server = MockServer::start().await;
+        mount_submit_ok(&server, "task-poll-1").await;
+        Mock::given(method("GET"))
+            .and(path(format!("{SUBMIT_PATH}/task-poll-1")))
+            .respond_with(status_response(status))
+            .mount(&server)
+            .await;
+
+        table.row(
+            "poll",
+            status,
+            KlingAdapter::new()
+                .unwrap()
+                .generate_video(&router_config(&server.uri()), &video_request())
+                .await,
+        );
+    }
+    table.finish();
 }
 
 /// A 200 submit response whose body can't be parsed as the task envelope must
@@ -206,16 +232,6 @@ async fn kling_poll_failed_status_maps_to_provider_error() {
         ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "data": { "task_status": "failed", "task_result": null }
         })),
-    )
-    .await;
-}
-
-/// A non-success HTTP status on the poll endpoint -> mapped ProviderError.
-#[tokio::test]
-async fn kling_poll_http_error_maps_to_provider_error() {
-    assert_poll_error(
-        "task-poll-500",
-        ResponseTemplate::new(500).set_body_string("poll blew up"),
     )
     .await;
 }
