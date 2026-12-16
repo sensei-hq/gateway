@@ -36,8 +36,18 @@ carries its own copy, so bump both together.
   `execute`. It used to open a stream that walked the candidates and ended in
   `Error { code: "provider_error" }` ("expected chat payload for this capability"). Only a
   decision payload sent under a chat capability reaches the check: `Capability::Decision` is
-  still `Unsupported` on a stream, and a well-formed decision payload under a chat capability
-  still ends in that stream error.
+  still `Unsupported` on a stream. A well-formed decision payload under a chat capability is
+  refused too, by the next entry.
+- **Behaviour change: a payload of the wrong kind for the capability is refused up front.**
+  Each capability takes one kind of payload (`TextChat` and `TextComplete` take `chat`,
+  `TextEmbed` takes `embed`, and so on). A request whose `payload` is another kind is
+  `GatewayError::InvalidRequest` from `execute` and `execute_stream`, before selection and
+  before a stream exists. It used to be tried on every candidate and fail there as a provider
+  error with no status ("expected chat payload for this capability"), which ended in
+  `AllAttemptsFailed { retryable: true }` or a stream `Error { code: "provider_error" }`
+  and, worse, counted as a failure against each candidate's circuit breaker: one caller
+  repeating a malformed request could open the breakers of a whole chain for every other
+  caller. No attempt is made, nothing is recorded and no breaker is touched now.
 
 ### Structured output (#239)
 

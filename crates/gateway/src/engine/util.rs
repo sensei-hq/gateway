@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 
 use crate::store::UsageTotals;
+use crate::types::capability::Capability;
 use crate::types::config::{GatewayConfig, MeterUnit, Window};
 use crate::types::decision::{DecisionContent, DecisionQuestion, DecisionQuestions};
 use crate::types::error::GatewayError;
@@ -14,8 +15,9 @@ use crate::types::request::{InferenceRequest, MediaAttachment, Payload, RoutingP
 /// fault whichever entry point it came through:
 ///
 /// 1. the decision payload is well formed ([`validate_decision_payload`]);
-/// 2. routing carries one ordering ([`validate_routing`]);
-/// 3. a chain request names no model of its own ([`validate_model_pin`]).
+/// 2. the payload is the kind the capability takes ([`validate_payload_kind`]);
+/// 3. routing carries one ordering ([`validate_routing`]);
+/// 4. a chain request names no model of its own ([`validate_model_pin`]).
 ///
 /// `execute` and `execute_stream` each call this once, and it is the only way
 /// to run these checks: they are private to this module, so a check added here
@@ -33,10 +35,10 @@ use crate::types::request::{InferenceRequest, MediaAttachment, Payload, RoutingP
 ///
 /// Where a new check goes is settled for the 0.17.0 work (gh#239, gh#240,
 /// gh#241): caller identity ahead of everything, so that an anonymous caller's
-/// payload is never compiled or priced; then the three checks above; then
+/// payload is never compiled or priced; then the four checks above; then
 /// credentials, the output contract and limits. `config` is the snapshot the
 /// call runs on, for the checks that depend on what is configured; none of the
-/// three above reads it.
+/// four above reads it.
 pub(super) fn preflight(
     _config: &GatewayConfig,
     request: &InferenceRequest,
@@ -69,10 +71,67 @@ fn validate_decision_payload(payload: &Payload) -> Result<(), GatewayError> {
     Ok(())
 }
 
-/// Refuse a payload of the wrong kind for the request's capability. Admits
-/// everything until the check itself lands.
-fn validate_payload_kind(_request: &InferenceRequest) -> Result<(), GatewayError> {
+/// Refuse a payload of the wrong kind for the request's capability.
+///
+/// A capability's adapters are handed one kind of payload, and dispatch cannot
+/// build their request from any other. Left to the walk, the mismatch fails
+/// inside every candidate's attempt as a provider error: it reads as the
+/// providers' fault, it is retried down the chain, and the circuit breaker
+/// counts it against each endpoint, so one caller repeating a malformed request
+/// could open the breakers of a whole chain for everyone else. It is the
+/// caller's mistake and no candidate can serve it, so it is refused here, where
+/// nothing has been selected and nothing is blamed.
+///
+/// A deprecated capability has no payload of its own and passes: dispatch
+/// reports it as `Unsupported`.
+fn validate_payload_kind(request: &InferenceRequest) -> Result<(), GatewayError> {
+    let Some(expected) = payload_kind_for(&request.capability) else {
+        return Ok(());
+    };
+    let got = payload_kind(&request.payload);
+    if got != expected {
+        return Err(GatewayError::InvalidRequest {
+            message: format!(
+                "capability {:?} takes a `{expected}` payload, but the request carries a \
+                 `{got}` payload",
+                request.capability
+            ),
+        });
+    }
     Ok(())
+}
+
+/// The kind of payload `engine::dispatch` converts for `capability`, by its
+/// wire name, or `None` for a capability with no payload and no dispatch route.
+///
+/// Exhaustive (no `_`), like the dispatch match it mirrors, so a new
+/// `Capability` variant has to be given its payload here to compile.
+fn payload_kind_for(capability: &Capability) -> Option<&'static str> {
+    match capability {
+        Capability::TextChat | Capability::TextComplete => Some("chat"),
+        Capability::TextEmbed => Some("embed"),
+        Capability::TextRerank => Some("rerank"),
+        Capability::AudioTranscribe => Some("stt"),
+        Capability::AudioGenerate => Some("tts"),
+        Capability::ImageGenerate => Some("image_generate"),
+        Capability::VideoGenerate => Some("video_generate"),
+        Capability::Decision => Some("decision"),
+        Capability::TextModerate | Capability::ImageEdit | Capability::ImageAnalyze => None,
+    }
+}
+
+/// A payload's kind by its wire name (the `type` tag it serializes under).
+fn payload_kind(payload: &Payload) -> &'static str {
+    match payload {
+        Payload::Chat { .. } => "chat",
+        Payload::Embed { .. } => "embed",
+        Payload::Rerank { .. } => "rerank",
+        Payload::Stt { .. } => "stt",
+        Payload::Tts { .. } => "tts",
+        Payload::ImageGenerate { .. } => "image_generate",
+        Payload::VideoGenerate { .. } => "video_generate",
+        Payload::Decision { .. } => "decision",
+    }
 }
 
 /// Refuse a request that carries TWO orderings.
@@ -727,7 +786,6 @@ pub(super) fn request_input_text(payload: &Payload) -> Option<String> {
 mod tests {
     use super::*;
     use crate::skip_reason::SkipReason;
-    use crate::types::capability::Capability;
     use crate::types::request::{Message, MessageContent, MessageRole, ToolCall, ToolDefinition};
 
     /// One payload of every kind, under the name its serde tag gives it.

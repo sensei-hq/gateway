@@ -32,9 +32,11 @@ Sources:
 
    **Check the request.** `engine::util::preflight` then runs every check that
    needs no candidate, in one fixed order, and returns the first failure as
-   `GatewayError::InvalidRequest`: a malformed decision payload, two orderings
-   in `routing` (`order` and `ranking`), a `chain` beside a `model` with no
-   `router`.
+   `GatewayError::InvalidRequest`: a malformed decision payload, a payload of
+   the wrong kind for the capability, two orderings in `routing` (`order` and
+   `ranking`), a `chain` beside a `model` with no `router`. The second matters
+   for more than the message: left to the walk, a wrong payload failed inside
+   every candidate's attempt and counted against each one's circuit breaker.
    `execute_stream` calls the same function at the same point, after it has
    settled that the capability can stream, so a request wrong in several ways
    reports the same fault on either entry point. `preflight` judges one call. A

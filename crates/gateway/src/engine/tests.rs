@@ -744,8 +744,9 @@ async fn a_direct_stream_sends_the_resolved_api_model_id() {
 // --- The request checks, at every entry point ---
 //
 // What each entry point does with a request that is wrong before any candidate
-// is looked at: a malformed decision payload, two orderings, a chain beside a
-// model. `execute` and `execute_stream` refuse it themselves; a panel and a
+// is looked at: a malformed decision payload, a payload of the wrong kind, two
+// orderings, a chain beside a model. `execute` and `execute_stream` refuse it
+// themselves; a panel and a
 // consensus never judge the request they are handed, only the requests they
 // build for their legs.
 //
@@ -873,8 +874,8 @@ async fn two_orderings_are_refused_at_both_call_entry_points() {
 }
 
 /// A request wrong in more than one way reports ONE of its faults, and which
-/// one is part of the contract: the decision payload, then the orderings, then
-/// the chain beside a model.
+/// one is part of the contract: the decision payload, then the payload's kind,
+/// then the orderings, then the chain beside a model.
 #[tokio::test]
 async fn a_request_wrong_in_several_ways_reports_the_earliest_check() {
     let (gw, _hits) = counting_gateway(test_config_with_noop()).await;
@@ -898,6 +899,24 @@ async fn a_request_wrong_in_several_ways_reports_the_earliest_check() {
         "execute_stream reports the orderings ahead of chain + model: {err:?}"
     );
 
+    let [(_, embed), _] = payloads_a_chat_capability_does_not_take();
+    request.payload = embed;
+    let err = gw
+        .execute(&request)
+        .await
+        .expect_err("execute must refuse the request");
+    assert!(
+        refuses_the_payload_kind(&err),
+        "execute reports the payload's kind ahead of the orderings: {err:?}"
+    );
+    let err = stream_refusal(&gw, &request).await;
+    assert!(
+        refuses_the_payload_kind(&err),
+        "execute_stream reports the payload's kind ahead of the orderings: {err:?}"
+    );
+
+    // A malformed decision under a chat capability is also the wrong kind of
+    // payload. What is wrong inside it is reported first.
     request.payload = decision_without_questions();
     let err = gw
         .execute(&request)
@@ -905,7 +924,7 @@ async fn a_request_wrong_in_several_ways_reports_the_earliest_check() {
         .expect_err("execute must refuse the request");
     assert!(
         refuses_the_decision(&err),
-        "execute reports the decision payload ahead of the orderings: {err:?}"
+        "execute reports the decision payload ahead of its kind: {err:?}"
     );
 }
 
@@ -2001,25 +2020,17 @@ async fn execute_no_candidates_errors() {
     let gw = test_gateway();
     register_noop(&gw).await;
 
-    // VoiceStt has no chain configured
+    // AudioTranscribe has no chain configured. The payload is the kind the
+    // capability takes, so the request reaches selection.
     let request = InferenceRequest {
         capability: Capability::AudioTranscribe,
         model: None,
         router: None,
         chain: None,
-        payload: Payload::Chat {
-            messages: vec![Message::text(MessageRole::User, "transcribe".to_string())],
-            system: None,
-            max_tokens: None,
-            temperature: None,
-            tools: Vec::new(),
-            response_format: None,
-            tool_choice: None,
-            top_p: None,
-            stop: Vec::new(),
-            seed: None,
-            cacheable: false,
-            thinking: None,
+        payload: Payload::Stt {
+            audio: vec![0, 1, 2],
+            language: None,
+            format: "wav".to_string(),
         },
         budget: None,
         auth: None,

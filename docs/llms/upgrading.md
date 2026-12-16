@@ -11,6 +11,12 @@ lists only what you must touch.
 Not tagged yet. gh#239, gh#240 and gh#241 ship together as one release, so this is the
 only section for all three: each issue lists what you must touch under its own heading.
 
+### Request checks (foundation for all three)
+
+| Area | Change | Action |
+|---|---|---|
+| Payload and capability | **Behaviour change.** A request whose `payload` is not the kind its `capability` takes (an `embed` payload under `TextChat`, say) is refused with `GatewayError::InvalidRequest` by `execute` and `execute_stream`, before selection. It used to be tried on every candidate and end in `AllAttemptsFailed { retryable: true }`, or in a stream that opened and finished with `Error { code: "provider_error" }`, and each try counted against the candidate's circuit breaker | none for a well-formed request. If you retried on `AllAttemptsFailed` or matched the "expected … payload for this capability" text, stop: `InvalidRequest` is not retryable. A service that builds the request from caller input should answer it with a 4xx |
+
 ### gh#239 — structured output
 
 ### gh#240 — BYOK caller credentials
