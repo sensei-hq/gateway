@@ -686,6 +686,16 @@ struct TraceOutcome<'a> {
     routing: Option<RoutingDecision>,
 }
 
+/// Where a candidate's attempt ran (gh#37): the chain entry's plane. Region is
+/// `None` — no config surface carries one yet; the field exists so a future
+/// region-aware routing can fill it without another trace migration.
+fn candidate_location(candidate: &SelectedModel) -> ExecutionLocation {
+    ExecutionLocation {
+        plane: candidate.plane,
+        region: None,
+    }
+}
+
 /// Snapshot one recorded call as an [`ExecutionTrace`], linked to the ledger row
 /// `call` names.
 ///
@@ -706,16 +716,6 @@ struct TraceOutcome<'a> {
 /// `request_id` is the call's own id, matching the API's
 /// `routes::chat::build_trace`: this describes deliberately the same call the
 /// sibling ledger row records, not a second event. The two are linked explicitly
-/// Where a candidate's attempt ran (gh#37): the chain entry's plane. Region is
-/// `None` — no config surface carries one yet; the field exists so a future
-/// region-aware routing can fill it without another trace migration.
-fn candidate_location(candidate: &SelectedModel) -> ExecutionLocation {
-    ExecutionLocation {
-        plane: candidate.plane,
-        region: None,
-    }
-}
-
 /// by `inference_call_id` for the readers that walk from a call to its trace.
 fn build_trace(
     call: &InferenceCall,
