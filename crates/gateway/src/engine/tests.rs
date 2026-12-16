@@ -941,6 +941,125 @@ async fn a_malformed_decision_is_refused_before_a_stream_opens() {
     );
 }
 
+/// A payload of each kind a chat capability is most likely to be handed by
+/// mistake: another capability's, and a well-formed decision.
+pub(super) fn payloads_a_chat_capability_does_not_take() -> [(&'static str, Payload); 2] {
+    use crate::types::decision::{DecisionQuestion, DecisionQuestions};
+    [
+        (
+            "embed",
+            Payload::Embed {
+                texts: vec!["hello".to_string()],
+            },
+        ),
+        (
+            "decision",
+            Payload::Decision {
+                state: serde_json::json!("a ticket"),
+                questions: DecisionQuestions::from([(
+                    "refund".to_string(),
+                    DecisionQuestion::Noul {
+                        instructions: serde_json::json!("Is this a refund request?"),
+                        criteria: None,
+                    },
+                )]),
+                images: Vec::new(),
+                keep_alive: None,
+            },
+        ),
+    ]
+}
+
+pub(super) fn refuses_the_payload_kind(err: &GatewayError) -> bool {
+    matches!(
+        err,
+        GatewayError::InvalidRequest { message }
+            if message.contains("payload") && message.contains("`chat`")
+    )
+}
+
+/// A payload of the wrong kind for the capability cannot be served by any
+/// candidate, and it is the caller's mistake. `execute` says so before
+/// selection instead of walking the chain to a failure that reads as the
+/// providers' fault.
+#[tokio::test]
+async fn a_payload_of_the_wrong_kind_is_refused_before_selection() {
+    use std::sync::atomic::Ordering;
+
+    let (gw, hits) = counting_gateway(test_config_with_noop()).await;
+
+    for (kind, payload) in payloads_a_chat_capability_does_not_take() {
+        let mut request = chat_request();
+        request.payload = payload;
+
+        let err = match gw.execute(&request).await {
+            Ok(response) => panic!("execute served a `{kind}` payload as chat: {response:?}"),
+            Err(err) => err,
+        };
+        assert!(
+            refuses_the_payload_kind(&err),
+            "execute must refuse a `{kind}` payload under a chat capability as \
+             InvalidRequest: {err:?}"
+        );
+    }
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "a refused request must never reach a provider"
+    );
+}
+
+/// The streaming half: the refusal comes back from `execute_stream` itself,
+/// before a stream exists.
+#[tokio::test]
+async fn a_payload_of_the_wrong_kind_never_opens_a_stream() {
+    let (gw, _hits) = counting_gateway(test_config_with_noop()).await;
+
+    for (kind, payload) in payloads_a_chat_capability_does_not_take() {
+        let mut request = chat_request();
+        request.payload = payload;
+
+        let err = stream_refusal(&gw, &request).await;
+        assert!(
+            refuses_the_payload_kind(&err),
+            "execute_stream must refuse a `{kind}` payload under a chat capability as \
+             InvalidRequest: {err:?}"
+        );
+    }
+}
+
+/// A wrong payload says nothing about an endpoint's health, so it must not
+/// count against one. It used to fail inside every candidate's attempt as a
+/// provider error with no status, which the circuit breaker counts: a caller
+/// repeating one malformed request could open the breaker on every candidate
+/// of a chain, for every other caller.
+#[tokio::test]
+async fn a_payload_of_the_wrong_kind_casts_no_breaker_vote() {
+    use crate::circuit_breaker::BreakerState;
+    use futures::StreamExt;
+
+    let (gw, _hits) = counting_gateway(test_config_with_noop()).await;
+
+    for (_kind, payload) in payloads_a_chat_capability_does_not_take() {
+        let mut request = chat_request();
+        request.payload = payload;
+
+        // Whatever each entry point answers, run it to its end: a stream casts
+        // its vote when it finishes.
+        let _ = gw.execute(&request).await;
+        if let Ok(mut stream) = gw.execute_stream(&request).await {
+            while stream.next().await.is_some() {}
+        }
+    }
+
+    let state = gw.circuit_breaker.get_state("noop:noop");
+    assert!(
+        matches!(state, BreakerState::Closed { failure_count: 0 }),
+        "the one candidate must have no failure counted against it, got {state:?}"
+    );
+}
+
 /// An unconfigured gateway says so, whatever else is wrong with the request.
 #[tokio::test]
 async fn an_empty_config_is_reported_ahead_of_every_request_check() {

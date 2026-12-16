@@ -42,6 +42,7 @@ pub(super) fn preflight(
     request: &InferenceRequest,
 ) -> Result<(), GatewayError> {
     validate_decision_payload(&request.payload)?;
+    validate_payload_kind(request)?;
     validate_routing(request.routing.as_ref())?;
     validate_model_pin(request)?;
     Ok(())
@@ -65,6 +66,12 @@ fn validate_decision_payload(payload: &Payload) -> Result<(), GatewayError> {
         crate::types::decision::validate_decision(state, questions)
             .map_err(|message| GatewayError::InvalidRequest { message })?;
     }
+    Ok(())
+}
+
+/// Refuse a payload of the wrong kind for the request's capability. Admits
+/// everything until the check itself lands.
+fn validate_payload_kind(_request: &InferenceRequest) -> Result<(), GatewayError> {
     Ok(())
 }
 
@@ -720,7 +727,132 @@ pub(super) fn request_input_text(payload: &Payload) -> Option<String> {
 mod tests {
     use super::*;
     use crate::skip_reason::SkipReason;
+    use crate::types::capability::Capability;
     use crate::types::request::{Message, MessageContent, MessageRole, ToolCall, ToolDefinition};
+
+    /// One payload of every kind, under the name its serde tag gives it.
+    fn a_payload_of_every_kind() -> Vec<Payload> {
+        vec![
+            chat(Vec::new()),
+            Payload::Embed {
+                texts: vec!["hello".into()],
+            },
+            Payload::Rerank {
+                query: "hello".into(),
+                documents: vec!["a".into(), "b".into()],
+                top_n: None,
+            },
+            Payload::Stt {
+                audio: vec![0, 1, 2],
+                language: None,
+                format: "wav".into(),
+            },
+            Payload::Tts {
+                text: "hello".into(),
+                voice: None,
+                speed: None,
+                output_format: crate::types::request::AudioFormat::Mp3,
+            },
+            Payload::ImageGenerate {
+                prompt: "a cat".into(),
+                size: None,
+                quality: None,
+                style: None,
+                n: 1,
+            },
+            Payload::VideoGenerate {
+                prompt: "a cat".into(),
+                duration_secs: None,
+                resolution: None,
+            },
+            Payload::Decision {
+                state: serde_json::json!("a ticket"),
+                questions: DecisionQuestions::from([(
+                    "refund".to_string(),
+                    DecisionQuestion::Noul {
+                        instructions: serde_json::json!("Is this a refund request?"),
+                        criteria: None,
+                    },
+                )]),
+                images: Vec::new(),
+                keep_alive: None,
+            },
+        ]
+    }
+
+    /// The name a payload goes by on the wire: its serde tag.
+    fn wire_kind(payload: &Payload) -> String {
+        serde_json::to_value(payload).expect("a payload serializes")["type"]
+            .as_str()
+            .expect("a payload is tagged by `type`")
+            .to_string()
+    }
+
+    fn request_for(capability: Capability, payload: Payload) -> InferenceRequest {
+        let mut request = crate::engine::tests::chat_request();
+        request.capability = capability;
+        request.payload = payload;
+        request
+    }
+
+    /// Each capability that dispatches takes exactly one kind of payload, the
+    /// one `engine::dispatch` converts for it, and refuses every other kind as
+    /// the caller's mistake, naming both kinds by their wire names.
+    #[test]
+    fn a_capability_takes_its_own_kind_of_payload_and_no_other() {
+        let takes = [
+            (Capability::TextChat, "chat"),
+            (Capability::TextComplete, "chat"),
+            (Capability::TextEmbed, "embed"),
+            (Capability::TextRerank, "rerank"),
+            (Capability::AudioTranscribe, "stt"),
+            (Capability::AudioGenerate, "tts"),
+            (Capability::ImageGenerate, "image_generate"),
+            (Capability::VideoGenerate, "video_generate"),
+            (Capability::Decision, "decision"),
+        ];
+        for (capability, expected) in takes {
+            for payload in a_payload_of_every_kind() {
+                let got = wire_kind(&payload);
+                let result = validate_payload_kind(&request_for(capability.clone(), payload));
+                if got == expected {
+                    assert!(
+                        result.is_ok(),
+                        "{capability:?} must take a `{got}` payload: {result:?}"
+                    );
+                    continue;
+                }
+                match result {
+                    Err(GatewayError::InvalidRequest { message }) => assert!(
+                        message.contains(&format!("`{expected}`"))
+                            && message.contains(&format!("`{got}`")),
+                        "{capability:?} with a `{got}` payload must name both kinds: {message}"
+                    ),
+                    other => panic!(
+                        "{capability:?} must refuse a `{got}` payload as InvalidRequest, \
+                         got {other:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// A deprecated capability has no payload of its own and no dispatch route.
+    /// The check has nothing to compare, so it lets every payload through to
+    /// dispatch, which reports the capability as `Unsupported`.
+    #[test]
+    fn a_capability_with_no_payload_of_its_own_is_left_to_dispatch() {
+        for capability in [
+            Capability::TextModerate,
+            Capability::ImageEdit,
+            Capability::ImageAnalyze,
+        ] {
+            for payload in a_payload_of_every_kind() {
+                let result = validate_payload_kind(&request_for(capability.clone(), payload));
+                assert!(result.is_ok(), "{capability:?}: {result:?}");
+            }
+        }
+    }
 
     #[test]
     fn stream_error_code_names_input_rejected() {
