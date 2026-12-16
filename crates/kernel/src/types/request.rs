@@ -746,10 +746,11 @@ pub struct InferenceRequest {
     /// Per-call provider credentials (router id → key), opaque to the engine.
     /// An entry for the dispatched router replaces that router's own credential
     /// for that attempt, unary or streamed: it lands in `RouterConfig.bearer_token`
-    /// on a bearer-marked router, else in `RouterConfig.api_key` (preferred over
-    /// `api_key_env`). The tenant-aware consumer resolves the caller's key and
-    /// fills this per request, so the engine stays tenant-agnostic. Redacted in
-    /// `Debug`.
+    /// on a bearer-marked router, else in `RouterConfig.api_key`, and the config
+    /// the adapter is called with for that attempt has the router's other key
+    /// slots (`api_key`, `api_key_env`) empty. The tenant-aware consumer resolves
+    /// the caller's key and fills this per request, so the engine stays
+    /// tenant-agnostic. Redacted in `Debug`.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub credentials: HashMap<String, String>,
     /// Per-request provider-routing preferences (SP-ROUTE-1). `None` ⇒ the
