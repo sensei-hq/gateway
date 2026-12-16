@@ -100,6 +100,23 @@ carries its own copy, so bump both together.
 
   A job that ends in a failure state, and a poll body that cannot be parsed, are not HTTP
   failures: they are still a `ProviderError` with no status.
+- **Fix, with a behaviour change: a stream presents a per-request credential the way a
+  unary call does.** `execute_stream` wrote an entry of `InferenceRequest.credentials` to
+  the attempt's `api_key` whatever the router, and never read a 401 as a stale bearer. On a
+  bearer-marked router (one with `RouterConfig.bearer_token` set, gh#36) that went wrong
+  twice, and `execute` already did both correctly:
+  - the caller's credential was not the one sent. An adapter reads `bearer_token` ahead of
+    `api_key`, so the stream went out on the operator's bearer while the caller's sat unused
+    in `api_key`. The credential is now written to `bearer_token`, so it is what is sent;
+  - a 401 before the first chunk was treated as a rejected key. It locked the endpoint until
+    `Gateway::clear_lockout`, skipped that router's other candidates, and switched the
+    stream to the next router or ended it in `Error { code: "all_gated" }`. It is now
+    `TokenExpired`: the stream ends in `Error { code: "token_expired" }`, nothing is locked
+    and no other candidate is tried. The consumer refreshes its bearer and calls again.
+
+  A router with no `bearer_token` streams as before, and nothing changes on `execute`. A
+  401 that arrives in a chunk after the stream has started is not covered: it still ends
+  the stream in `Error { code: "authentication" }` and locks the endpoint.
 
 ### Cost attribution and caller caps (#241)
 
