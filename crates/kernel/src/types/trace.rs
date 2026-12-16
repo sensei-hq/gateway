@@ -51,7 +51,9 @@ pub struct Attempt {
     pub location: Option<ExecutionLocation>,
     /// Whose credential this attempt was configured to present (gh#240).
     /// `None` on traces written before gh#240, and on an attempt refused
-    /// before its credential was resolved.
+    /// before its credential was resolved. Omitted from JSON when `None`, so a
+    /// trace without one is written as it was before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_source: Option<CredentialSource>,
 }
 

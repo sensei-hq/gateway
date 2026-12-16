@@ -69,7 +69,12 @@ pub struct InferenceCall {
     /// Whose credential the call was served on (gh#240): the serving attempt's
     /// source, and for a failed row the last attempt's. `None` on rows written
     /// before gh#240, and when the row's attempt was refused before its
-    /// credential was resolved.
+    /// credential was resolved. Omitted from JSON when `None`, so a row without
+    /// one is written as it was before the field existed.
+    ///
+    /// A store that persists rows column by column has to add a column for
+    /// this, or the value is dropped without an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_source: Option<CredentialSource>,
 }
 

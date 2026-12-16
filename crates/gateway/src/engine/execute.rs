@@ -322,7 +322,8 @@ impl super::Gateway {
             subject_id: request.auth.as_ref().map(|a| a.subject_id),
             tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
             run_id: None,
-            credential_source: None,
+            // The last attempt's, as every other column of this row is.
+            credential_source: last.credential_source,
         });
         if let Some(call) = &failed_call {
             self.record_call(call).await;
@@ -424,7 +425,11 @@ impl super::Gateway {
         // tenant-aware consumer resolves the caller's key and sends it with the
         // request, so the engine stays tenant-agnostic. An attempt that cannot
         // be given a credential fails like any other and is recorded below.
-        let outcome = match super::credential::AttemptAuth::resolve(request, candidate) {
+        let auth = super::credential::AttemptAuth::resolve(request, candidate);
+        // Whose credential that is, for the attempt and the ledger row. `None`
+        // only when the attempt was refused before it had one.
+        let credential_source = auth.as_ref().ok().map(|auth| auth.source());
+        let outcome = match auth {
             Err(e) => Some(Err(e)),
             // Dispatch by capability to the matching registry map + typed
             // method. `None` means no adapter is registered for this
@@ -478,7 +483,7 @@ impl super::Gateway {
                     )),
                     fallback_triggered: false,
                     location: Some(candidate_location(candidate)),
-                    credential_source: None,
+                    credential_source,
                 });
                 // A missing adapter is a hard/structural failure, not a gate — so
                 // it vetoes all-gated (`[A(no adapter), B(locked)]` ⇒
@@ -543,7 +548,7 @@ impl super::Gateway {
                     error: None,
                     fallback_triggered: false,
                     location: Some(candidate_location(candidate)),
-                    credential_source: None,
+                    credential_source,
                 });
 
                 response.attempts = std::mem::take(attempts);
@@ -576,7 +581,7 @@ impl super::Gateway {
                     subject_id: request.auth.as_ref().map(|a| a.subject_id),
                     tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
                     run_id: None,
-                    credential_source: None,
+                    credential_source,
                 };
                 self.record_call(&call).await;
 
@@ -644,7 +649,7 @@ impl super::Gateway {
                     error: Some(err.to_string()),
                     fallback_triggered: will_fall_back,
                     location: Some(candidate_location(candidate)),
-                    credential_source: None,
+                    credential_source,
                 });
                 contributions.push(super::exhaustion::contribution_for(&err, written_until));
 

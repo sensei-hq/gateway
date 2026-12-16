@@ -13,14 +13,18 @@ use std::borrow::Cow;
 use crate::adapters::Model;
 use crate::selection::SelectedModel;
 use crate::types::config::RouterConfig;
+use crate::types::credential::CredentialSource;
 use crate::types::error::GatewayError;
 use crate::types::request::InferenceRequest;
 
-/// The [`RouterConfig`] one attempt dispatches with.
+/// The [`RouterConfig`] one attempt dispatches with, and whose credential it
+/// carries.
 pub(super) struct AttemptAuth<'a> {
     /// What the adapter is called with: the candidate's own config, or a copy
     /// of it carrying the caller's credential.
     cfg: Cow<'a, RouterConfig>,
+    /// Whose credential `cfg` carries.
+    source: CredentialSource,
     /// The candidate's own config. Its `bearer_token` is what marks the router
     /// bearer-kind, whoever's credential the attempt presents.
     operator: &'a RouterConfig,
@@ -47,7 +51,7 @@ impl<'a> AttemptAuth<'a> {
         candidate: &'a SelectedModel,
     ) -> Result<Self, GatewayError> {
         let operator = &candidate.router_config;
-        let cfg = match request.credentials.get(&candidate.router) {
+        let (cfg, source) = match request.credentials.get(&candidate.router) {
             Some(credential) => {
                 let mut cfg = operator.clone();
                 if cfg.bearer_token.is_some() {
@@ -57,11 +61,23 @@ impl<'a> AttemptAuth<'a> {
                     cfg.api_key = Some(credential.clone());
                 }
                 cfg.api_key_env = None;
-                Cow::Owned(cfg)
+                (Cow::Owned(cfg), CredentialSource::Caller)
             }
-            None => Cow::Borrowed(operator),
+            None => (Cow::Borrowed(operator), CredentialSource::Operator),
         };
-        Ok(Self { cfg, operator })
+        Ok(Self {
+            cfg,
+            source,
+            operator,
+        })
+    }
+
+    /// Whose credential this attempt presents: the caller's, when the request
+    /// carried one for the candidate's router, and otherwise the router's own,
+    /// whatever that is (a key, an ambient chain, or nothing). It is what the
+    /// attempt and the call's ledger row record.
+    pub(super) fn source(&self) -> CredentialSource {
+        self.source
     }
 
     /// The config to call `adapter` with. The only way to read it out.

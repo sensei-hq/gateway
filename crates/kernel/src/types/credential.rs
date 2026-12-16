@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 /// row of the call, so a platform can tell a call served on a caller's own key
 /// from one served on the operator's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum CredentialSource {
     /// The router's own configuration: a literal key, a key read from the
