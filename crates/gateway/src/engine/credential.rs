@@ -33,6 +33,13 @@ impl<'a> AttemptAuth<'a> {
     /// router's own credential on a copy of its config, for this attempt only:
     /// in the bearer slot on a bearer-marked router (gh#36), where the adapter
     /// reads it ahead of everything else, and in the api-key slot on any other.
+    /// The copy's other key slots are cleared, so it holds the caller's
+    /// credential and none of the operator's: an adapter that reads `api_key`
+    /// or `api_key_env` itself, not in the order `bearer_token`, `api_key`,
+    /// `api_key_env`, still cannot present the operator's key on a caller's
+    /// attempt. `headers` are copied as configured: the engine cannot tell
+    /// which of them are credentials.
+    ///
     /// With no entry the attempt runs on the candidate's config as it stands.
     /// The candidate's config is never written.
     pub(super) fn resolve(
@@ -45,9 +52,11 @@ impl<'a> AttemptAuth<'a> {
                 let mut cfg = operator.clone();
                 if cfg.bearer_token.is_some() {
                     cfg.bearer_token = Some(credential.clone());
+                    cfg.api_key = None;
                 } else {
                     cfg.api_key = Some(credential.clone());
                 }
+                cfg.api_key_env = None;
                 Cow::Owned(cfg)
             }
             None => Cow::Borrowed(operator),
