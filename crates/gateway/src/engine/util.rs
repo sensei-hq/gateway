@@ -22,11 +22,14 @@ use crate::types::request::{InferenceRequest, MediaAttachment, Payload, RoutingP
 /// reaches both entry points and none can be added to one alone. Selection
 /// cannot do this work, since it has no way to return an error.
 ///
-/// A panel and a consensus do not preflight the request they are handed. They
-/// build a request for every leg and each leg comes through `execute`, so a
-/// fault the legs share is reported once per leg (a panel returns it inside
-/// each slot), and a field the workflow overwrites, such as `chain` and `model`
-/// on a panel, is never judged.
+/// This judges one call. A panel and a consensus do not pass the request they
+/// are handed through it: they build a request for every leg and each leg comes
+/// through `execute`, so a fault the legs share is reported once per leg (a
+/// panel returns it inside each slot), and a field the workflow overwrites,
+/// such as `chain` and `model` on a panel, is never judged. A check that has to
+/// refuse a workflow as a whole, before any leg is built, does not belong here:
+/// it is a call of its own at the top of `execute_panel` or of the consensus.
+/// None exists yet.
 ///
 /// Where a new check goes is settled for the 0.17.0 work (gh#239, gh#240,
 /// gh#241): caller identity ahead of everything, so that an anonymous caller's

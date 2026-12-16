@@ -37,11 +37,12 @@ Sources:
    `router`.
    `execute_stream` calls the same function at the same point, after it has
    settled that the capability can stream, so a request wrong in several ways
-   reports the same fault on either entry point. A panel and a consensus do not
-   check the request they are handed: every leg goes through `execute`, so a
-   fault the legs share comes back once per leg (inside each slot of an `Ok`
-   panel), and a panel overwrites `chain`, `model` and `router` before any leg
-   is checked.
+   reports the same fault on either entry point. `preflight` judges one call. A
+   panel and a consensus do not check the request they are handed: every leg
+   goes through `execute`, so a fault the legs share comes back once per leg
+   (inside each slot of an `Ok` panel), and a panel overwrites `chain`, `model`
+   and `router` before any leg is checked. Nothing refuses a workflow as a
+   whole for a request fault today.
 2. **Build `SelectionCriteria`.** The request's `capability`, `model`, `router`,
    `chain`, `budget`, and `routing` (as `preferences`) are copied across.
    `input_tokens` is filled from a rough `estimate_input_tokens` heuristic
