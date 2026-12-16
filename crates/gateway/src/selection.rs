@@ -287,7 +287,9 @@ impl<'a> ModelSelectionService<'a> {
                 // is "either structural or health", and that is simply false: `OverBudget`
                 // is `Terminal(RaiseBudget)` and a `CreditsExhausted`/auth lockout is
                 // `Terminal(TopUpCredits/RotateCredential)`. `all_gated_error` keeps the
-                // FIRST terminal remedy it meets, so a request that is over budget AND
+                // FIRST terminal remedy it meets (the one exception is
+                // `ProvideCredential`, which yields to any other remedy — gh#240 S3c),
+                // so a request that is over budget AND
                 // over every window is reported as `RaiseBudget` and says nothing about
                 // the window: the operator raises the cap, retries, and only then learns
                 // the prompt does not fit. Accepted deliberately — money is the

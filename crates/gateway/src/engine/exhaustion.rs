@@ -82,6 +82,23 @@ pub(crate) fn render_skipped(skipped: &[SkippedCandidate]) -> Vec<String> {
         .collect()
 }
 
+/// Offer `h` as the reported remedy, keeping the first offered — with ONE
+/// exception (gh#240 S3c): `ProvideCredential` never displaces another
+/// remedy and is displaced by any other. Under `CallerOnly` with a mixed
+/// chain, routers without a caller key are selection skips carrying
+/// `ProvideCredential`; reporting it first would hide a later caller-key
+/// 401's `RotateCredential` from the caller who must act on it. Every
+/// other ordering is unchanged.
+fn offer_remedy(human: &mut Option<HumanAction>, h: HumanAction) {
+    match (*human, h) {
+        (None, h) => *human = Some(h),
+        (Some(HumanAction::ProvideCredential), h) if h != HumanAction::ProvideCredential => {
+            *human = Some(h);
+        }
+        _ => {}
+    }
+}
+
 /// Build the terminal error at chain exhaustion. `Some(AllGated)` iff every
 /// candidate was gated (health-skip or classified limit) and none hard-failed
 /// (an input rejection is neutral — it neither vetoes nor counts as a gate);
@@ -113,7 +130,7 @@ pub(crate) fn all_gated_error(
             }
             GateStatus::Terminal(h) => {
                 any_gate = true;
-                let _ = human.get_or_insert(h);
+                offer_remedy(&mut human, h);
             }
             GateStatus::Structural => {}
         }
@@ -126,7 +143,7 @@ pub(crate) fn all_gated_error(
             }
             GateContribution::Terminal(h) => {
                 any_gate = true;
-                let _ = human.get_or_insert(*h);
+                offer_remedy(&mut human, *h);
             }
             // `HardFailure` vetoed above; `InputRejected` is neutral — not a gate,
             // so it alone never makes `any_gate` true. Listed so a new variant must

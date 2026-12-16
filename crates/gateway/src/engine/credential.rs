@@ -44,8 +44,11 @@ impl<'a> AttemptAuth<'a> {
     /// attempt. `headers` are copied as configured: the engine cannot tell
     /// which of them are credentials.
     ///
-    /// With no entry the attempt runs on the candidate's config as it stands.
-    /// The candidate's config is never written.
+    /// With no entry the attempt runs on the candidate's config as it stands,
+    /// unless the request is `CallerOnly` — then resolve refuses with
+    /// `InputRejected`: selection normally skips such a candidate first, and
+    /// this is the structural guard behind it. The candidate's config is
+    /// never written.
     pub(super) fn resolve(
         request: &'a InferenceRequest,
         candidate: &'a SelectedModel,
@@ -62,6 +65,21 @@ impl<'a> AttemptAuth<'a> {
                 }
                 cfg.api_key_env = None;
                 (Cow::Owned(cfg), CredentialSource::Caller)
+            }
+            None if request.credential_policy
+                == crate::types::credential::CredentialPolicy::CallerOnly =>
+            {
+                // Structural guard (gh#240 S3c): selection normally skips
+                // this candidate first; reaching resolve means it was
+                // admitted some other way, and the operator's slots must
+                // still never be presented.
+                return Err(GatewayError::InputRejected {
+                    adapter: candidate.router.clone(),
+                    message: format!(
+                        "request requires a caller credential for router '{}'",
+                        candidate.router
+                    ),
+                });
             }
             None => (Cow::Borrowed(operator), CredentialSource::Operator),
         };
