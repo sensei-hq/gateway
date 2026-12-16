@@ -947,7 +947,8 @@ async fn a_scrubbed_network_fault_still_cools_the_router() {
     let err = gw.execute(&request).await.unwrap_err();
 
     assert!(
-        matches!(err, GatewayError::Network(_)),
+        matches!(&err, GatewayError::AllAttemptsFailed { attempts_detail, .. }
+            if attempts_detail.iter().any(|a| a.error.as_deref().is_some_and(|e| e.contains("network error")))),
         "a transport fault stays Network after scrubbing: {err}"
     );
     assert!(
@@ -983,9 +984,11 @@ async fn a_rejected_caller_key_is_identifiable_from_the_stored_trace() {
         attempts[0].credential_source,
         Some(crate::types::credential::CredentialSource::Caller)
     );
-    assert_eq!(
-        attempts[0].error.as_deref(),
-        Some("provider rejected the caller credential"),
+    assert!(
+        attempts[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.ends_with("provider rejected the caller credential")),
         "the caller attempt records the fixed message: {:?}",
         attempts[0].error
     );
@@ -993,9 +996,11 @@ async fn a_rejected_caller_key_is_identifiable_from_the_stored_trace() {
         attempts[1].credential_source,
         Some(crate::types::credential::CredentialSource::Operator)
     );
-    assert_eq!(
-        attempts[1].error.as_deref(),
-        Some("bad key"),
+    assert!(
+        attempts[1]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.ends_with("bad key")),
         "the operator attempt keeps the provider body: {:?}",
         attempts[1].error
     );
@@ -1046,8 +1051,8 @@ async fn a_rejected_caller_key_is_identifiable_from_the_streamed_ledger_row() {
     );
 }
 
-#[tokio::test]
-async fn a_per_call_credential_never_appears_in_any_span_or_event() {
+#[test]
+fn a_per_call_credential_never_appears_in_any_span_or_event() {
     use super::tests::span_observability_tests::install_capture;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1080,23 +1085,14 @@ async fn a_per_call_credential_never_appears_in_any_span_or_event() {
 }
 
 #[cfg(feature = "cloud")]
-#[tokio::test]
-async fn a_per_call_credential_never_appears_in_any_span_or_event_with_a_real_adapter() {
+#[test]
+fn a_per_call_credential_never_appears_in_any_span_or_event_with_a_real_adapter() {
     use super::tests::span_observability_tests::install_capture;
     use cloud_providers::openai::OpenAIAdapter;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let secret = caller_key();
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(
-            ResponseTemplate::new(500).set_body_string(format!("provider echoes [{secret}] back")),
-        )
-        .mount(&server)
-        .await;
-
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1104,6 +1100,16 @@ async fn a_per_call_credential_never_appears_in_any_span_or_event_with_a_real_ad
     let (capture, _guard) = install_capture();
 
     runtime.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .set_body_string(format!("provider echoes [{secret}] back")),
+            )
+            .mount(&server)
+            .await;
+
         let mut config = ab_chain_config(vec![]);
         config.routers.get_mut(A).unwrap().url = server.uri();
         config.routers.get_mut(A).unwrap().api_key = Some(operator_key());

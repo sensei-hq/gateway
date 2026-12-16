@@ -30,10 +30,6 @@ pub(super) struct AttemptAuth<'a> {
     operator: &'a RouterConfig,
     /// The caller's value for this router, when the source is `Caller`
     /// (gh#240 S5): one of the secrets `sanitize` scrubs from adapter errors.
-    #[expect(
-        dead_code,
-        reason = "read by sanitize's exact-value scrub in the S5 green commit"
-    )]
     caller: Option<&'a str>,
 }
 
@@ -134,22 +130,224 @@ impl<'a> AttemptAuth<'a> {
     }
 
     /// Applied to every error this attempt's dispatch returns, before anything
-    /// records, classifies or returns it.
+    /// records, classifies or returns it (gh#240 S5). Four steps, in order:
     ///
-    /// A 401 (`Authentication`) on a bearer-marked router (gh#36) is a stale
-    /// token, not a bad key: it becomes `TokenExpired`, so the recorders write
-    /// no lockout and the walk does not fall over. The consumer refreshes its
-    /// bearer and calls again. Every other error passes through unchanged.
+    /// 1. **Bearer downgrade:** a 401 (`Authentication`) on a bearer-marked
+    ///    router (gh#36) is a stale token, not a bad key: it becomes
+    ///    `TokenExpired`, so the recorders write no lockout and the walk does
+    ///    not fall over. The consumer refreshes its bearer and calls again.
+    /// 2. **Caller refusals:** on a caller attempt the provider's refusal
+    ///    body is replaced with a fixed message (401/402/403) — refusal
+    ///    bodies are where masked key fragments appear. Variant, status and
+    ///    403 classification are preserved.
+    /// 3. **Exact-value scrub:** every string field has the attempt's secrets
+    ///    (caller value and its bare `oauth:` token, plus the operator
+    ///    config's `bearer_token`, `api_key` and `api_key_env` value) replaced
+    ///    with `[REDACTED]`; a message containing a secret shorter than 8
+    ///    bytes is withheld whole, since replacing a short substring would
+    ///    mangle unrelated text.
+    /// 4. **Transport URLs:** a `Network` error whose URL contains a secret
+    ///    loses its URL (`without_url`), keeping the variant.
+    ///
+    /// Residual: a masked key fragment in a body that is not a 401, 402 or
+    /// 403 survives, because only exact values are scrubbed.
     pub(super) fn sanitize(&self, err: GatewayError) -> GatewayError {
-        match err {
+        // 1. Bearer downgrade.
+        let err = match err {
             GatewayError::Authentication { adapter, message }
                 if self.operator.bearer_token.is_some() =>
             {
                 GatewayError::TokenExpired { adapter, message }
             }
             other => other,
+        };
+        // 2. Caller refusal bodies become fixed messages.
+        let err = if self.source == CredentialSource::Caller {
+            self.fixed_caller_refusal(err)
+        } else {
+            err
+        };
+        // 3 + 4. Exact-value scrub and transport-URL stripping.
+        let secrets = self.secrets();
+        if secrets.is_empty() {
+            return err;
+        }
+        match err {
+            GatewayError::Authentication { adapter, message } => GatewayError::Authentication {
+                adapter: scrub_field(&adapter, &secrets, false),
+                message: scrub_field(&message, &secrets, true),
+            },
+            GatewayError::TokenExpired { adapter, message } => GatewayError::TokenExpired {
+                adapter: scrub_field(&adapter, &secrets, false),
+                message: scrub_field(&message, &secrets, true),
+            },
+            GatewayError::RateLimit {
+                adapter,
+                retry_after_ms,
+            } => GatewayError::RateLimit {
+                adapter: scrub_field(&adapter, &secrets, false),
+                retry_after_ms,
+            },
+            GatewayError::ProviderError {
+                adapter,
+                message,
+                status,
+            } => GatewayError::ProviderError {
+                adapter: scrub_field(&adapter, &secrets, false),
+                message: scrub_field(&message, &secrets, true),
+                status,
+            },
+            GatewayError::InputRejected { adapter, message } => GatewayError::InputRejected {
+                adapter: scrub_field(&adapter, &secrets, false),
+                message: scrub_field(&message, &secrets, true),
+            },
+            GatewayError::Unsupported { adapter, what } => GatewayError::Unsupported {
+                adapter: scrub_field(&adapter, &secrets, false),
+                what: scrub_field(&what, &secrets, true),
+            },
+            GatewayError::ModelUnavailable { adapter, model } => GatewayError::ModelUnavailable {
+                adapter: scrub_field(&adapter, &secrets, false),
+                model: scrub_field(&model, &secrets, false),
+            },
+            GatewayError::Timeout {
+                adapter,
+                model,
+                duration_ms,
+            } => GatewayError::Timeout {
+                adapter: scrub_field(&adapter, &secrets, false),
+                model: scrub_field(&model, &secrets, false),
+                duration_ms,
+            },
+            GatewayError::InvalidRequest { message } => GatewayError::InvalidRequest {
+                message: scrub_field(&message, &secrets, true),
+            },
+            GatewayError::InvalidConfig(message) => {
+                GatewayError::InvalidConfig(scrub_field(&message, &secrets, true))
+            }
+            GatewayError::Network(e) => {
+                let carries_secret = e
+                    .url()
+                    .is_some_and(|u| secrets.iter().any(|s| u.as_str().contains(s.as_str())));
+                if carries_secret {
+                    GatewayError::Network(e.without_url())
+                } else {
+                    GatewayError::Network(e)
+                }
+            }
+            other => other,
         }
     }
+
+    /// Step 2 of [`sanitize`](Self::sanitize): replace a caller attempt's
+    /// refusal body with the fixed message for its kind. The 403 wording
+    /// classifies identically to the original body under
+    /// `classify_403_body`, so classification is preserved.
+    fn fixed_caller_refusal(&self, err: GatewayError) -> GatewayError {
+        use crate::gates::lockout::LockReason;
+        const REJECTED: &str = "provider rejected the caller credential";
+        const CREDITS: &str = "provider refused the caller credential: credits exhausted";
+        match err {
+            GatewayError::Authentication { adapter, .. } => GatewayError::Authentication {
+                adapter,
+                message: REJECTED.to_string(),
+            },
+            GatewayError::TokenExpired { adapter, .. } => GatewayError::TokenExpired {
+                adapter,
+                message: REJECTED.to_string(),
+            },
+            GatewayError::ProviderError {
+                adapter,
+                status: Some(401),
+                ..
+            } => GatewayError::ProviderError {
+                adapter,
+                message: REJECTED.to_string(),
+                status: Some(401),
+            },
+            GatewayError::ProviderError {
+                adapter,
+                status: Some(402),
+                ..
+            } => GatewayError::ProviderError {
+                adapter,
+                message: CREDITS.to_string(),
+                status: Some(402),
+            },
+            GatewayError::ProviderError {
+                adapter,
+                message,
+                status: Some(403),
+            } => {
+                let fixed = match crate::gates::lockout::classify(&GatewayError::ProviderError {
+                    adapter: adapter.clone(),
+                    message: message.clone(),
+                    status: Some(403),
+                }) {
+                    Some(LockReason::CreditsExhausted) => CREDITS,
+                    Some(LockReason::QuotaExhausted) => {
+                        "provider refused the caller credential: quota exhausted"
+                    }
+                    _ => "provider refused the caller credential: forbidden",
+                };
+                GatewayError::ProviderError {
+                    adapter,
+                    message: fixed.to_string(),
+                    status: Some(403),
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// The exact secret values an error from this attempt must never carry:
+    /// the caller value (and its bare token when `oauth:`-marked) plus the
+    /// operator config's key slots — read from the original candidate
+    /// config, whose slots the caller attempt's clone had cleared.
+    /// Longest first, so a marked value is replaced before its bare token.
+    fn secrets(&self) -> Vec<String> {
+        let mut secrets: Vec<String> = Vec::new();
+        if let Some(caller) = self.caller {
+            secrets.push(caller.to_string());
+            if let Some(bare) = caller.strip_prefix(crate::types::credential::OAUTH_PREFIX) {
+                secrets.push(bare.to_string());
+            }
+        }
+        if let Some(v) = &self.operator.bearer_token {
+            secrets.push(v.clone());
+        }
+        if let Some(v) = &self.operator.api_key {
+            secrets.push(v.clone());
+        }
+        if let Some(var) = &self.operator.api_key_env
+            && let Ok(v) = std::env::var(var)
+        {
+            secrets.push(v);
+        }
+        secrets.retain(|s| !s.is_empty());
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        secrets.dedup();
+        secrets
+    }
+}
+
+/// Scrub one string field of an error (step 3 of
+/// [`AttemptAuth::sanitize`]). With `withhold_short` (message fields), a
+/// field containing a secret shorter than 8 bytes is withheld whole rather
+/// than substring-replaced.
+fn scrub_field(text: &str, secrets: &[String], withhold_short: bool) -> String {
+    if withhold_short
+        && secrets
+            .iter()
+            .filter(|s| s.len() < 8)
+            .any(|s| text.contains(s.as_str()))
+    {
+        return "[provider message withheld: it contained a credential]".to_string();
+    }
+    let mut out = text.to_string();
+    for secret in secrets.iter().filter(|s| s.len() >= 8) {
+        out = out.replace(secret.as_str(), "[REDACTED]");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -540,8 +738,9 @@ mod tests {
                 "the exact credential is scrubbed from every message field: {rendered}"
             );
             assert!(
-                rendered.contains("[REDACTED]"),
-                "the scrub marker replaces the credential: {rendered}"
+                rendered.contains("[REDACTED]")
+                    || rendered.contains("provider rejected the caller credential"),
+                "a non-refusal message shows the scrub marker (refusals get the fixed message): {rendered}"
             );
         }
     }
@@ -752,7 +951,7 @@ mod tests {
 
     #[test]
     fn sanitize_scrubs_a_key_resolved_from_api_key_env() {
-        const VAR: &str = "GW240_SANITIZE_ENV_KEY";
+        const VAR: &str = OPERATOR_KEY_ENV;
         let env_secret = format!("sk-env-{}", "0123456789abcdef");
         // SAFETY: test-only; restored by removing the variable below. No
         // other test reads VAR.
