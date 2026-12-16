@@ -806,7 +806,10 @@ impl InferenceRequest {
     /// legs) present the caller's credential, while `auth`, `budget`,
     /// `session_id`, `project_id`, `correlation_id`, `timeout_ms` and
     /// `routing` stay this request's own.
-    pub fn inherit_caller_credentials(&mut self, _request: &InferenceRequest) {}
+    pub fn inherit_caller_credentials(&mut self, request: &InferenceRequest) {
+        self.credentials = request.credentials.clone();
+        self.credential_policy = request.credential_policy;
+    }
 }
 
 /// Manual `Serialize` (gh#240 S6): mirrors the derive's output exactly —

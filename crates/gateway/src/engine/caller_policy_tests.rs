@@ -1293,27 +1293,7 @@ fn consensus_config() -> (
         .chains
         .insert("c-j2".to_string(), one_model_chain("c-j2", "j2-model", "J"));
 
-    let panel = PanelConfig {
-        id: "debate-panel".to_string(),
-        capability: Capability::TextChat,
-        distinct_by: DistinctBy::Family,
-        strict: false,
-        slots: vec![
-            PanelSlot {
-                chain: "chat_chain".to_string(),
-                label: Some("proposer".to_string()),
-                system_prompt: None,
-            },
-            PanelSlot {
-                chain: "chat_chain".to_string(),
-                label: Some("challenger".to_string()),
-                system_prompt: None,
-            },
-        ],
-    };
-    let _ = panel;
-    // NOTE: debate slots need per-router chains; build specs below with
-    // the AB chain's routers split by model pin instead.
+    // Debate slots need per-router chains (`c-a`/`c-b`, inserted below).
     let debate_panel = PanelConfig {
         id: "debate-panel".to_string(),
         capability: Capability::TextChat,
