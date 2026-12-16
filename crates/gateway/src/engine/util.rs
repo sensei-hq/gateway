@@ -788,7 +788,7 @@ mod tests {
     use crate::skip_reason::SkipReason;
     use crate::types::request::{Message, MessageContent, MessageRole, ToolCall, ToolDefinition};
 
-    /// One payload of every kind, under the name its serde tag gives it.
+    /// One payload of every kind.
     fn a_payload_of_every_kind() -> Vec<Payload> {
         vec![
             chat(Vec::new()),
