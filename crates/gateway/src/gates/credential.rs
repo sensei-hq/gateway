@@ -1,4 +1,6 @@
 use super::{AdmissionGate, CandidateView, GateVerdict, SelectionCtx};
+use crate::skip_reason::SkipReason;
+use crate::types::credential::CredentialPolicy;
 
 /// Gate: under [`CredentialPolicy::CallerOnly`] a candidate is admitted only
 /// when the request carries a caller credential for its router (gh#240).
@@ -11,7 +13,12 @@ impl AdmissionGate for CallerCredentialGate {
         "caller_credential"
     }
 
-    fn evaluate(&self, _cand: &CandidateView<'_>, _ctx: &SelectionCtx<'_>) -> GateVerdict {
+    fn evaluate(&self, cand: &CandidateView<'_>, x: &SelectionCtx<'_>) -> GateVerdict {
+        if x.caller_credentials.policy == CredentialPolicy::CallerOnly
+            && !x.caller_credentials.routers.contains(cand.router)
+        {
+            return GateVerdict::Skip(SkipReason::CallerCredentialRequired);
+        }
         GateVerdict::Admit
     }
 }

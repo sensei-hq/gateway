@@ -186,13 +186,14 @@ pub struct SelectionResult {
 /// Resolves which model(s) to use for a given request via 3-tier resolution
 /// (direct, named chain, capability). Structural resolution (router/model
 /// lookup) happens per path; the shared admission pipeline then runs the
-/// ordered [`AdmissionGate`]s (routing policy, capability, connection cooldown,
+/// ordered [`AdmissionGate`]s (routing policy, capability, caller credential, connection cooldown,
 /// circuit breaker, model lockout, budget, context window) and the
 /// [`RoutingStrategy`] orders the admitted candidates. The list below is the one
 /// place these are registered — keep every enumeration in this file in step with it.
 pub struct ModelSelectionService<'a> {
     config: &'a GatewayConfig,
-    /// Ordered admission gates: routing policy, capability, connection cooldown,
+    /// Ordered admission gates: routing policy, capability, caller credential,
+    /// connection cooldown,
     /// circuit breaker, model lockout, budget, context window.
     gates: Vec<Box<dyn AdmissionGate>>,
     /// Endpoint health read port (the circuit breaker implements it).
@@ -246,6 +247,14 @@ impl<'a> ModelSelectionService<'a> {
                 // FIRST, deliberately — see `RoutingPolicyGate`'s doc comment.
                 Box::new(crate::gates::routing_policy::RoutingPolicyGate),
                 Box::new(CapabilityGate),
+                // Ahead of the three HEALTH gates, deliberately — an exception to
+                // the health-first rule the ContextWindowGate comment below states.
+                // That rule exists because a breaker closes by itself, so reporting
+                // the Timed reason wakes the caller when the candidate becomes
+                // servable unaided. A candidate without a caller credential never
+                // becomes servable by waiting, so reporting a timed pause for it
+                // would wake the caller for nothing (gh#240). Pinned by
+                // `the_caller_credential_gate_reports_ahead_of_the_health_gates`.
                 Box::new(crate::gates::credential::CallerCredentialGate),
                 Box::new(ConnectionCooldownGate),
                 Box::new(CircuitBreakerGate),
@@ -519,8 +528,8 @@ impl<'a> ModelSelectionService<'a> {
     /// `RouterDisabled`), then the model (missing → `ModelNotFound`). No
     /// provider fallback. `priority = 1`; `api_model_id` is 2-level
     /// (model_config override else model id). The shared gate pipeline
-    /// (routing policy, capability, connection cooldown, circuit breaker, model
-    /// lockout, budget, context window) runs in [`Self::admit`].
+    /// (routing policy, capability, caller credential, connection cooldown,
+    /// circuit breaker, model lockout, budget, context window) runs in [`Self::admit`].
     fn validate_direct(
         &self,
         router_name: &str,
@@ -716,9 +725,9 @@ impl<'a> ModelSelectionService<'a> {
     /// (falling back to the model's provider), then validate it (missing →
     /// `RouterNotFound`, disabled → `RouterDisabled`). `priority = entry.priority`;
     /// `api_model_id` is 3-level (entry override → model_config → model id). The
-    /// shared gate pipeline (routing policy, capability, connection cooldown,
-    /// circuit breaker, model lockout, budget, context window) runs in
-    /// [`Self::admit`].
+    /// shared gate pipeline (routing policy, capability, caller credential,
+    /// connection cooldown, circuit breaker, model lockout, budget, context
+    /// window) runs in [`Self::admit`].
     fn validate_chain_entry(
         &self,
         entry: &ChainEntry,

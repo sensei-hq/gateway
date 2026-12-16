@@ -15,7 +15,7 @@ use crate::dispatch::{
     to_stt_request, to_tts_request, to_video_request,
 };
 use crate::pruning::{Availability, ChainWarning};
-use crate::selection::{ModelSelectionService, SelectionCriteria};
+use crate::selection::{CallerCredentialScope, ModelSelectionService, SelectionCriteria};
 use crate::store::{
     CallStatus, GatewayStore, InferenceCall, Reservation, StoredTrace, UsageTotals,
 };
@@ -275,7 +275,10 @@ impl Gateway {
             // reached the `RoutingPolicyGate` and no `sort` selected anything.
             // Pinned by `tests::a_requests_routing_preferences_reach_selection`.
             preferences: request.routing.clone(),
-            caller_credentials: Default::default(),
+            caller_credentials: CallerCredentialScope {
+                routers: request.credentials.keys().cloned().collect(),
+                policy: request.credential_policy,
+            },
         }
     }
 
