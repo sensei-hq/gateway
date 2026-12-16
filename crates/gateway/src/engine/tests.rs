@@ -587,27 +587,19 @@ pub(super) fn direct_aliased_noop_request() -> InferenceRequest {
 }
 
 /// gh#241 I0: the model that is priced, held and attributed is the model that
-/// is sent. A chain names its own candidates, so a request that names a chain
-/// AND a model asks the provider for a model the walk neither selected nor
-/// priced. Refused at both entry points, with or without a router, before any
-/// provider call.
+/// is sent. Without a router a request that names a chain AND a model walks the
+/// chain, so the model it names is one the walk neither selected nor priced.
+/// Refused at both entry points, before any provider call.
 #[tokio::test]
 async fn a_chain_request_cannot_pin_a_different_model() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
 
     let mut config = test_config_with_noop();
     config.chains.insert(
         "cheap".to_string(),
         one_model_chain("cheap", "noop", "noop"),
     );
-    let gw = gw_from(config);
-    let hits = Arc::new(AtomicUsize::new(0));
-    gw.adapters
-        .register_chat(Arc::new(CountingOkAdapter {
-            id: "noop".to_string(),
-            hits: hits.clone(),
-        }))
-        .await;
+    let (gw, hits) = counting_gateway(config).await;
 
     let names_both = |err: &GatewayError| {
         matches!(
@@ -617,42 +609,83 @@ async fn a_chain_request_cannot_pin_a_different_model() {
         )
     };
 
-    for router in [None, Some("noop".to_string())] {
-        let mut request = chat_request();
-        request.chain = Some("cheap".to_string());
-        request.model = Some("dear-id".to_string());
-        request.router = router.clone();
+    let mut request = chat_request();
+    request.chain = Some("cheap".to_string());
+    request.model = Some("dear-id".to_string());
 
-        let err = match gw.execute(&request).await {
-            Ok(response) => panic!(
-                "execute served a chain request that pins a model (router {router:?}): \
-                 {response:?}"
-            ),
-            Err(err) => err,
-        };
-        assert!(
-            names_both(&err),
-            "execute must refuse chain + model as InvalidRequest (router {router:?}): {err:?}"
-        );
+    let err = match gw.execute(&request).await {
+        Ok(response) => panic!("execute served a chain request that pins a model: {response:?}"),
+        Err(err) => err,
+    };
+    assert!(
+        names_both(&err),
+        "execute must refuse chain + model as InvalidRequest: {err:?}"
+    );
 
-        let stream_err = match gw.execute_stream(&request).await {
-            Ok(_) => panic!(
-                "execute_stream opened a stream for a chain request that pins a model \
-                 (router {router:?})"
-            ),
-            Err(err) => err,
-        };
-        assert!(
-            names_both(&stream_err),
-            "execute_stream must refuse chain + model as InvalidRequest (router {router:?}): \
-             {stream_err:?}"
-        );
-    }
+    let stream_err = stream_refusal(&gw, &request).await;
+    assert!(
+        names_both(&stream_err),
+        "execute_stream must refuse chain + model as InvalidRequest: {stream_err:?}"
+    );
 
     assert_eq!(
         hits.load(Ordering::SeqCst),
         0,
         "a refused request must never reach a provider"
+    );
+}
+
+/// The other half of the rule above. A `router` beside the pair is a direct
+/// request: selection resolves `router` + `model` and never reads the chain, so
+/// the model priced is already the model sent (gh#241 I0) and there is nothing
+/// to refuse. The provider is asked for that candidate's `api_model_id`, on
+/// either entry point.
+#[tokio::test]
+async fn a_router_beside_a_chain_and_a_model_is_served_as_a_direct_pair() {
+    let mut config = quorum_config(&[]);
+    config
+        .models
+        .get_mut("m-qwen")
+        .expect("the qwen model is configured")
+        .api_model_id = Some("qwen-v2".to_string());
+    let gw = gw_from(config);
+    let seen_model = Arc::new(std::sync::Mutex::new(None));
+    gw.adapters
+        .register_chat(Arc::new(RecordingAdapter {
+            seen_model: seen_model.clone(),
+        }))
+        .await;
+
+    // The chain names m-gemma; the direct pair names m-qwen.
+    let mut request = chat_request();
+    request.router = Some("noop".to_string());
+    request.model = Some("m-qwen".to_string());
+    request.chain = Some("c-gemma".to_string());
+
+    let response = gw
+        .execute(&request)
+        .await
+        .expect("execute serves router + model as a direct pair, whatever the chain");
+    assert_eq!(
+        response.model.as_deref(),
+        Some("m-qwen"),
+        "the direct pair is served, not the chain's candidate"
+    );
+    assert_eq!(
+        seen_model.lock().unwrap().take(),
+        Some("qwen-v2".to_string()),
+        "execute sends the direct candidate's api_model_id"
+    );
+
+    let events = collect_stream(&gw, &request).await;
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Done { .. })),
+        "execute_stream serves the direct pair too: {events:?}"
+    );
+    assert_eq!(
+        seen_model.lock().unwrap().take(),
+        Some("qwen-v2".to_string()),
+        "execute_stream sends the direct candidate's api_model_id"
     );
 }
 
