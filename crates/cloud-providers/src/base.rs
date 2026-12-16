@@ -376,10 +376,13 @@ pub(crate) fn map_status_error(
 
 /// POST `body` as JSON with bearer auth and parse the response as `R`.
 ///
-/// A non-success status maps to [`GatewayError::ProviderError`] tagged with
-/// `adapter`, carrying the raw response body and the HTTP status; a JSON parse
-/// failure maps the same way. This is the shared "submit" half of the async-job
-/// (video) adapters — see [`get_json_bearer`] for the poll half.
+/// A non-success status maps through [`error_from_response`], tagged with
+/// `adapter`: `401` → [`GatewayError::Authentication`], `429` →
+/// [`GatewayError::RateLimit`] carrying any `Retry-After`, every other code →
+/// [`GatewayError::ProviderError`] carrying the raw body and the HTTP status.
+/// A JSON parse failure is a `ProviderError` carrying the (success) status.
+/// This is the shared "submit" half of the async-job (video) adapters — see
+/// [`get_json_bearer`] for the poll half.
 pub async fn post_json_bearer<B, R>(
     client: &Client,
     url: &str,
@@ -400,12 +403,7 @@ where
         .map_err(|e| map_reqwest_error(adapter, "(unknown)", e))?;
     let status = resp.status();
     if !status.is_success() {
-        let body_text = resp.text().await.unwrap_or_default();
-        return Err(GatewayError::ProviderError {
-            adapter: adapter.into(),
-            message: body_text,
-            status: Some(status.as_u16()),
-        });
+        return Err(error_from_response(adapter, resp).await);
     }
     resp.json::<R>()
         .await
@@ -418,10 +416,11 @@ where
 
 /// GET with bearer auth and parse the response as `R`.
 ///
-/// A non-success status maps to [`GatewayError::ProviderError`] tagged with
-/// `adapter` (raw body as the message, no HTTP status attached — matching the
-/// poll-loop convention); a JSON parse failure maps the same way. This is the
-/// shared "poll" half of the async-job adapters — see [`post_json_bearer`].
+/// A non-success status maps through [`error_from_response`], exactly as in
+/// [`post_json_bearer`], so a refused poll is classified like a refused
+/// submit. A JSON parse failure is a [`GatewayError::ProviderError`] with no
+/// status: the HTTP exchange succeeded, its body did not parse. This is the
+/// shared "poll" half of the async-job adapters.
 pub async fn get_json_bearer<R>(
     client: &Client,
     url: &str,
@@ -438,12 +437,7 @@ where
         .await
         .map_err(|e| map_reqwest_error(adapter, "(unknown)", e))?;
     if !resp.status().is_success() {
-        let body_text = resp.text().await.unwrap_or_default();
-        return Err(GatewayError::ProviderError {
-            adapter: adapter.into(),
-            message: body_text,
-            status: None,
-        });
+        return Err(error_from_response(adapter, resp).await);
     }
     resp.json::<R>()
         .await

@@ -161,12 +161,7 @@ impl kernel::adapters::capability::ImageModel for FluxAdapter {
                 .await?;
 
             if !resp.status().is_success() {
-                let body_text = resp.text().await.unwrap_or_default();
-                return Err(GatewayError::ProviderError {
-                    adapter: "flux".into(),
-                    message: body_text,
-                    status: None,
-                });
+                return Err(error_from_response("flux", resp).await);
             }
 
             let poll_resp: FluxPollResponse =

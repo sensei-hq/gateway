@@ -21,6 +21,10 @@ only section for all three: each issue lists what you must touch under its own h
 
 ### gh#240 — BYOK caller credentials
 
+| Area | Change | Action |
+|---|---|---|
+| Async-job adapters (`replicate`, `kling`, `fal`, `runway`, `luma`, and `flux` polls) | **Behaviour change.** A refused submit, poll or (fal) result fetch is mapped like every other adapter's: 401 is `GatewayError::Authentication` (`TokenExpired` on a bearer-marked router), 429 is `RateLimit` carrying `Retry-After`, any other code is `ProviderError` carrying its status. Submits used to return `ProviderError { status: Some(code) }` for every code and polls `ProviderError { status: None }`. The gateway now treats these as it does elsewhere: a 401 locks the endpoint and skips that router's remaining candidates, a 429 writes a timed lock and falls over whatever `fallback_triggers` holds, a 402 or 403 on a poll locks, and a 4xx on a poll casts no circuit-breaker vote | if you matched `ProviderError { status: Some(401) }` or `Some(429)` from these adapters, match `Authentication` / `TokenExpired` and `RateLimit`; a wire consumer sees `authentication` / `rate_limit` where it saw `provider_error`. `Authentication` is not retryable: stop retrying it, fix the key and lift the lock with `Gateway::clear_lockout`, as for any other adapter. If you read `status: None` as "the poll failed", read the status: `None` is now only a job that ended in a failure state or a body that did not parse. Callers of `cloud_providers::base::{post_json_bearer, get_json_bearer}` get the same three variants |
+
 ### gh#241 — cost attribution and caller caps
 
 | Area | Change | Action |

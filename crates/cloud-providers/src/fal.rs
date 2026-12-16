@@ -3,7 +3,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
 use crate::async_job::{JobConfig, poll_until_complete};
-use crate::base::build_client;
+use crate::base::{build_client, error_from_response};
 use kernel::types::config::RouterConfig;
 use kernel::types::error::GatewayError;
 use kernel::types::io::{ImageRequest, ImageResponse, VideoRequest, VideoResponse};
@@ -139,12 +139,7 @@ impl kernel::adapters::capability::ImageModel for FalAdapter {
 
         let status = resp.status();
         if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(GatewayError::ProviderError {
-                adapter: "fal".into(),
-                message: body_text,
-                status: Some(status.as_u16()),
-            });
+            return Err(error_from_response("fal", resp).await);
         }
 
         let queue: FalQueueResponse =
@@ -168,12 +163,7 @@ impl kernel::adapters::capability::ImageModel for FalAdapter {
                 .await?;
 
             if !resp.status().is_success() {
-                let body_text = resp.text().await.unwrap_or_default();
-                return Err(GatewayError::ProviderError {
-                    adapter: "fal".into(),
-                    message: body_text,
-                    status: None,
-                });
+                return Err(error_from_response("fal", resp).await);
             }
 
             let fal_status: FalStatusResponse =
@@ -203,14 +193,8 @@ impl kernel::adapters::capability::ImageModel for FalAdapter {
             .send()
             .await?;
 
-        let resp_status = resp.status();
-        if !resp_status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(GatewayError::ProviderError {
-                adapter: "fal".into(),
-                message: body_text,
-                status: Some(resp_status.as_u16()),
-            });
+        if !resp.status().is_success() {
+            return Err(error_from_response("fal", resp).await);
         }
 
         let result: FalImageResult =
@@ -271,12 +255,7 @@ impl kernel::adapters::capability::VideoModel for FalAdapter {
 
         let status = resp.status();
         if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(GatewayError::ProviderError {
-                adapter: "fal".into(),
-                message: body_text,
-                status: Some(status.as_u16()),
-            });
+            return Err(error_from_response("fal", resp).await);
         }
 
         let queue: FalQueueResponse =
@@ -301,12 +280,7 @@ impl kernel::adapters::capability::VideoModel for FalAdapter {
                 .await?;
 
             if !resp.status().is_success() {
-                let body_text = resp.text().await.unwrap_or_default();
-                return Err(GatewayError::ProviderError {
-                    adapter: "fal".into(),
-                    message: body_text,
-                    status: None,
-                });
+                return Err(error_from_response("fal", resp).await);
             }
 
             let fal_status: FalStatusResponse =
@@ -337,14 +311,8 @@ impl kernel::adapters::capability::VideoModel for FalAdapter {
             .send()
             .await?;
 
-        let resp_status = resp.status();
-        if !resp_status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(GatewayError::ProviderError {
-                adapter: "fal".into(),
-                message: body_text,
-                status: Some(resp_status.as_u16()),
-            });
+        if !resp.status().is_success() {
+            return Err(error_from_response("fal", resp).await);
         }
 
         let result: FalResultResponse =
