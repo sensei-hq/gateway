@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 /// What the engine does when the request carries no credential for a
 /// candidate's router (gh#240).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum CredentialPolicy {
     /// Use the router's own configured credential (the behaviour before gh#240).

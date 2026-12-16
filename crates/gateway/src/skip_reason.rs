@@ -111,7 +111,12 @@ impl std::fmt::Display for SkipReason {
             SkipReason::CircuitOpen { .. } => write!(f, "circuit breaker open"),
             SkipReason::Cooling { .. } => write!(f, "router cooling down"),
             SkipReason::LockedOut { reason, .. } => write!(f, "model locked out ({reason:?})"),
-            SkipReason::CallerCredentialRequired => write!(f, "caller credential required"),
+            SkipReason::CallerCredentialRequired => {
+                write!(
+                    f,
+                    "request requires a caller credential; none supplied for this router"
+                )
+            }
         }
     }
 }
@@ -163,8 +168,14 @@ impl SkipReason {
             SkipReason::OverContextWindow { .. } => {
                 GateStatus::Terminal(HumanAction::UseLargerContextWindow)
             }
-            SkipReason::CallerCredentialRequired
-            | SkipReason::ModelNotFound
+            // Terminal, not Structural: under `CallerOnly` a candidate without
+            // a caller credential can never become servable by waiting, and
+            // the remedy (supply the credential) is the caller's to give
+            // (gh#240).
+            SkipReason::CallerCredentialRequired => {
+                GateStatus::Terminal(HumanAction::ProvideCredential)
+            }
+            SkipReason::ModelNotFound
             | SkipReason::RouterNotFound
             | SkipReason::RouterDisabled
             | SkipReason::ExcludedByPolicy

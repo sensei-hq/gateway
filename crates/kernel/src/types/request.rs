@@ -828,6 +828,7 @@ impl std::fmt::Debug for InferenceRequest {
                     .keys()
                     .collect::<std::collections::BTreeSet<_>>(),
             )
+            .field("credential_policy", &self.credential_policy)
             .finish()
     }
 }

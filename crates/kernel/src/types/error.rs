@@ -43,7 +43,7 @@ impl std::fmt::Display for HumanAction {
             HumanAction::UseLargerContextWindow => {
                 "route to a model with a larger context window, or send less"
             }
-            HumanAction::ProvideCredential => "supply the caller credential",
+            HumanAction::ProvideCredential => "supply the caller's provider credential",
         })
     }
 }
