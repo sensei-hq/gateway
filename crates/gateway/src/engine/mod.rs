@@ -27,6 +27,8 @@ use crate::types::request::{InferenceRequest, InferenceResponse, StreamEvent};
 use crate::types::trace::AttemptStatus;
 
 mod consensus;
+#[cfg_attr(not(test), expect(dead_code, reason = "wired in the next commit"))]
+mod credential;
 mod dispatch;
 mod execute;
 pub(crate) mod exhaustion;
@@ -1399,6 +1401,9 @@ pub(super) fn dispatch_outcome(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod credential_tests;
 
 #[cfg(test)]
 mod decision_tests;
