@@ -540,3 +540,112 @@ async fn a_keyless_router_without_a_caller_key_fails_as_before_under_operator_fa
         traces[0].trace.attempts
     );
 }
+
+#[tokio::test]
+async fn an_empty_per_call_credential_is_an_invalid_request() {
+    let gw = ab_gateway(ab_config_with_operator_keys());
+    let a = register_counting(&gw, A, Behavior::Serve).await;
+
+    let mut request = chat_request();
+    request.credentials.insert(A.to_string(), String::new());
+
+    let err = gw.execute(&request).await.unwrap_err();
+    assert!(
+        matches!(&err, GatewayError::InvalidRequest { message } if message == "credentials['A'] is not a usable credential value"),
+        "unary refuses the empty value before selection: {err}"
+    );
+
+    match gw.execute_stream(&request).await {
+        Err(e) => assert!(
+            matches!(&e, GatewayError::InvalidRequest { message } if message == "credentials['A'] is not a usable credential value"),
+            "stream refuses the empty value before any stream exists: {e}"
+        ),
+        Ok(_) => panic!("expected Err(InvalidRequest) before any stream exists"),
+    }
+    assert_eq!(calls(&a), 0, "nothing reaches the adapter");
+}
+
+#[tokio::test]
+async fn a_per_call_credential_with_a_control_character_is_an_invalid_request() {
+    let gw = ab_gateway(ab_config_with_operator_keys());
+    let a = register_counting(&gw, A, Behavior::Serve).await;
+
+    let mut request = chat_request();
+    request
+        .credentials
+        .insert(A.to_string(), format!("sk-{}\n", "caller-fedcba9876543210"));
+
+    for err in [
+        gw.execute(&request).await.unwrap_err(),
+        match gw.execute_stream(&request).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected Err(InvalidRequest) before any stream exists"),
+        },
+    ] {
+        match &err {
+            GatewayError::InvalidRequest { message } => {
+                assert_eq!(message, "credentials['A'] is not a usable credential value");
+                assert!(
+                    !message.contains("caller-fedcba"),
+                    "the message names the router and never the value: {message}"
+                );
+            }
+            other => panic!("expected InvalidRequest, got {other}"),
+        }
+    }
+    assert_eq!(calls(&a), 0, "nothing reaches the adapter");
+}
+
+#[cfg(feature = "cloud")]
+#[tokio::test]
+async fn a_malformed_per_call_credential_never_reaches_the_wire_or_cools_the_router() {
+    use crate::gates::RouterHealthRead as _;
+    use cloud_providers::openai::OpenAIAdapter;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"content": "served"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        })))
+        .mount(&server)
+        .await;
+
+    let mut config = ab_chain_config(vec![]);
+    config.routers.get_mut(A).unwrap().url = server.uri();
+    config.routers.get_mut(A).unwrap().api_key = Some(operator_key());
+    let gw = ab_gateway(config);
+    gw.adapters
+        .register(Arc::new(
+            OpenAIAdapter::with_id(A).expect("an openai adapter"),
+        ))
+        .await;
+
+    let mut request = chat_request();
+    request
+        .credentials
+        .insert(A.to_string(), format!("sk-{}\n", "caller-fedcba9876543210"));
+
+    let err = gw.execute(&request).await.unwrap_err();
+    assert!(
+        matches!(&err, GatewayError::InvalidRequest { .. }),
+        "a key ending in a newline is refused as the caller's fault: {err}"
+    );
+    let received = server.received_requests().await.unwrap();
+    assert!(
+        received.is_empty(),
+        "zero requests reached the provider, got {}",
+        received.len()
+    );
+    assert!(
+        gw.cooldown.cooling_until(A).is_none(),
+        "the router is not cooled for a malformed caller value"
+    );
+    assert!(
+        gw.circuit_breaker.can_execute("A:a-model"),
+        "the breaker stays closed"
+    );
+}

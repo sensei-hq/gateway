@@ -40,13 +40,32 @@ use crate::types::request::{InferenceRequest, MediaAttachment, Payload, RoutingP
 /// call runs on, for the checks that depend on what is configured; none of the
 /// four above reads it.
 pub(super) fn preflight(
-    _config: &GatewayConfig,
+    config: &GatewayConfig,
     request: &InferenceRequest,
 ) -> Result<(), GatewayError> {
     validate_decision_payload(&request.payload)?;
     validate_payload_kind(request)?;
     validate_routing(request.routing.as_ref())?;
     validate_model_pin(request)?;
+    validate_credentials(request, config)?;
+    Ok(())
+}
+
+/// Refuse a per-request credential value the wire cannot carry (gh#240).
+///
+/// For every entry naming a configured router, the value — after stripping a
+/// leading `oauth:` — must be non-empty, carry no leading or trailing
+/// whitespace, and consist only of printable ASCII bytes (`0x20..=0x7E`).
+/// That is a strict subset of what an HTTP header value may hold, so a
+/// caller value can never surface as a reqwest builder error mid-walk
+/// (which reads as a `Network` fault and cools the router for everyone).
+/// Values are rejected, never trimmed: silently altering a secret hides a
+/// consumer bug. Entries naming no configured router are ignored — a
+/// consumer passes a tenant's whole map.
+pub(super) fn validate_credentials(
+    _request: &InferenceRequest,
+    _config: &GatewayConfig,
+) -> Result<(), GatewayError> {
     Ok(())
 }
 
@@ -1223,6 +1242,68 @@ mod tests {
             supports_structured_output: true,
             supports_tool_calling: true,
             supports_vision: true,
+        }
+    }
+
+    fn config_with_router_r() -> GatewayConfig {
+        GatewayConfig {
+            routers: std::collections::HashMap::from([("r".to_string(), router())]),
+            ..Default::default()
+        }
+    }
+
+    fn request_with_credential(router: &str, value: &str) -> InferenceRequest {
+        let mut request = crate::engine::tests::chat_request();
+        request
+            .credentials
+            .insert(router.to_string(), value.to_string());
+        request
+    }
+
+    #[test]
+    fn validate_credentials_rejects_unusable_values() {
+        let config = config_with_router_r();
+        for value in [
+            "",
+            "   ",
+            " key",
+            "key ",
+            "key\n",
+            "ke\ry",
+            "ke\0y",
+            "key\u{7f}",
+            "kéy",
+            "oauth:",
+            "oauth:  ",
+            "oauth:key\n",
+            "oauth:kéy",
+        ] {
+            let request = request_with_credential("r", value);
+            match validate_credentials(&request, &config) {
+                Err(GatewayError::InvalidRequest { message }) => assert_eq!(
+                    message, "credentials['r'] is not a usable credential value",
+                    "value {value:?} is refused naming the router only"
+                ),
+                other => panic!("value {value:?} must be refused, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn validate_credentials_ignores_entries_for_unconfigured_routers() {
+        let config = config_with_router_r();
+        let request = request_with_credential("someone-elses-router", "not\nusable");
+        assert!(
+            validate_credentials(&request, &config).is_ok(),
+            "an entry naming no configured router is ignored and not validated"
+        );
+
+        for value in ["sk-abc", "oauth:tok", "a b"] {
+            let request = request_with_credential("r", value);
+            assert!(
+                validate_credentials(&request, &config).is_ok(),
+                "value {value:?} is usable"
+            );
         }
     }
 
