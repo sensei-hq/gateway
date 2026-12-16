@@ -1136,3 +1136,96 @@ fn a_per_call_credential_never_appears_in_any_span_or_event_with_a_real_adapter(
         "the per-call credential appears in no span or event field (real adapter)"
     );
 }
+
+/// The single-candidate config for the S7 tests: router A with an
+/// operator key, serving `a-model` on chain `c-a` only.
+fn single_candidate_config() -> GatewayConfig {
+    let mut config = ab_chain_config(vec![]);
+    config.routers.get_mut(A).unwrap().api_key = Some(operator_key());
+    config.chains = HashMap::from([("c-a".to_string(), one_model_chain("c-a", "a-model", A))]);
+    config
+}
+
+#[tokio::test]
+async fn a_lock_written_by_a_caller_key_does_not_gate_the_next_caller_keyed_attempt() {
+    let gw = ab_gateway(single_candidate_config());
+    let a = register_counting(&gw, A, Behavior::AuthReject).await;
+
+    let request = caller_only_with_keys(&[A]);
+    let _ = gw.execute(&request).await.unwrap_err();
+    assert_eq!(calls(&a), 1, "call 1 attempted A on the caller's key");
+    assert!(
+        gw.model_lockout.get("A:a-model").is_some(),
+        "call 1's caller-key 401 wrote the terminal lock (write side unchanged)"
+    );
+
+    let _ = gw.execute(&request).await.unwrap_err();
+    assert_eq!(
+        calls(&a),
+        2,
+        "call 2 is attempted despite the lock its predecessor wrote"
+    );
+}
+
+#[tokio::test]
+async fn a_lock_written_by_a_caller_key_does_not_gate_the_next_caller_keyed_stream_attempt() {
+    let gw = ab_gateway(single_candidate_config());
+    let a = register_counting(&gw, A, Behavior::AuthReject).await;
+
+    let request = caller_only_with_keys(&[A]);
+    let _events1 = collect_stream(&gw, &request).await;
+    assert_eq!(
+        calls(&a),
+        1,
+        "stream call 1 attempted A on the caller's key"
+    );
+
+    let _events2 = collect_stream(&gw, &request).await;
+    assert_eq!(
+        calls(&a),
+        2,
+        "stream call 2 is attempted despite the lock its predecessor wrote"
+    );
+}
+
+#[tokio::test]
+async fn an_operator_attempt_still_reads_the_lock_a_caller_key_wrote() {
+    let gw = ab_gateway(single_candidate_config());
+    let a = register_counting(&gw, A, Behavior::AuthReject).await;
+
+    let _ = gw.execute(&caller_only_with_keys(&[A])).await.unwrap_err();
+    assert_eq!(calls(&a), 1);
+    assert!(gw.model_lockout.get("A:a-model").is_some());
+
+    let err = gw.execute(&chat_request()).await.unwrap_err();
+    assert!(
+        matches!(&err, GatewayError::AllGated { .. }),
+        "the operator attempt is gated by the lock: {err}"
+    );
+    assert_eq!(
+        calls(&a),
+        1,
+        "the operator attempt never dispatches A — the lock is read"
+    );
+}
+
+#[tokio::test]
+async fn a_caller_401_still_records_to_the_breaker() {
+    let gw = ab_gateway(single_candidate_config());
+    let a = register_counting(&gw, A, Behavior::AuthReject).await;
+
+    let request = caller_only_with_keys(&[A]);
+    for _ in 0..5 {
+        let _ = gw.execute(&request).await.unwrap_err();
+    }
+
+    assert_eq!(
+        calls(&a),
+        5,
+        "every caller-keyed attempt dispatched (lockout bypassed each time)"
+    );
+    assert!(
+        !gw.circuit_breaker.can_execute("A:a-model"),
+        "five caller-key 401s open the breaker, exactly as operator-keyed ones do"
+    );
+}
