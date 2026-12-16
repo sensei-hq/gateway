@@ -125,6 +125,23 @@ mod tests {
         router(None, Some(operator_key()))
     }
 
+    /// The variable an operator's router names in `api_key_env`. No test sets
+    /// it: what a caller's attempt must not carry is the name.
+    const OPERATOR_KEY_ENV: &str = "GW240_OPERATOR_KEY";
+
+    /// `router`, with the operator's key also reachable through `api_key_env`.
+    fn with_an_env_key(router: RouterConfig) -> RouterConfig {
+        RouterConfig {
+            api_key_env: Some(OPERATOR_KEY_ENV.to_string()),
+            ..router
+        }
+    }
+
+    /// A bearer-marked router whose operator also filled both api-key slots.
+    fn bearer_router_with_every_key_slot() -> RouterConfig {
+        with_an_env_key(router(Some(operator_key()), Some(operator_key())))
+    }
+
     /// A selected candidate on [`ROUTER`], configured as `router_config`.
     fn candidate(router_config: RouterConfig) -> SelectedModel {
         SelectedModel {
@@ -257,5 +274,81 @@ mod tests {
                 "the candidate keeps the operator's credential slots"
             );
         }
+    }
+
+    #[test]
+    fn a_caller_attempt_clears_the_operators_env_key_on_an_api_key_router() {
+        // The operator's key is in the environment alone, or in both slots.
+        for operator in [
+            with_an_env_key(router(None, None)),
+            with_an_env_key(api_key_router()),
+        ] {
+            let candidate = candidate(operator);
+            let request = request_with_a_key_for(ROUTER);
+
+            let auth = resolved(&request, &candidate);
+
+            let cfg = presented(&auth);
+            assert!(
+                cfg.api_key.as_deref() == Some(caller_key().as_str()),
+                "the api-key slot holds the caller's key"
+            );
+            assert!(
+                cfg.api_key_env.is_none(),
+                "the attempt does not name the variable the operator's key is read from"
+            );
+            assert!(
+                candidate.router_config.api_key_env.as_deref() == Some(OPERATOR_KEY_ENV),
+                "the slot is cleared on the attempt's copy, not on the candidate's config"
+            );
+        }
+    }
+
+    #[test]
+    fn a_caller_attempt_clears_the_operators_api_key_and_env_key_on_a_bearer_router() {
+        let candidate = candidate(bearer_router_with_every_key_slot());
+        let request = request_with_a_key_for(ROUTER);
+
+        let auth = resolved(&request, &candidate);
+
+        let cfg = presented(&auth);
+        assert!(
+            cfg.bearer_token.as_deref() == Some(caller_key().as_str()),
+            "the bearer slot holds the caller's token"
+        );
+        assert!(
+            cfg.api_key.is_none(),
+            "the attempt does not carry the operator's api key beside the caller's bearer"
+        );
+        assert!(
+            cfg.api_key_env.is_none(),
+            "the attempt does not name the variable the operator's key is read from"
+        );
+        assert!(
+            candidate.router_config.api_key.as_deref() == Some(operator_key().as_str())
+                && candidate.router_config.api_key_env.as_deref() == Some(OPERATOR_KEY_ENV),
+            "the slots are cleared on the attempt's copy, not on the candidate's config"
+        );
+    }
+
+    #[test]
+    fn a_caller_attempt_on_a_bearer_router_is_still_bearer_kind() {
+        let candidate = candidate(bearer_router_with_every_key_slot());
+        let request = request_with_a_key_for(ROUTER);
+
+        let auth = resolved(&request, &candidate);
+
+        assert!(
+            presented(&auth).bearer_token.is_some(),
+            "the adapter is handed a bearer-marked config"
+        );
+        let refused = auth.sanitize(GatewayError::Authentication {
+            adapter: ROUTER.to_string(),
+            message: "answered 401".to_string(),
+        });
+        assert!(
+            matches!(refused, GatewayError::TokenExpired { .. }),
+            "a 401 on the caller's bearer is still the refresh signal, got {refused}"
+        );
     }
 }

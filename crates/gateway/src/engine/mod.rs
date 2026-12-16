@@ -1404,6 +1404,9 @@ mod tests;
 #[cfg(test)]
 mod credential_tests;
 
+#[cfg(all(test, feature = "cloud"))]
+mod credential_wire_tests;
+
 #[cfg(test)]
 mod decision_tests;
 
