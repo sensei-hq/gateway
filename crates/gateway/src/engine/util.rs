@@ -17,7 +17,9 @@ use crate::types::request::{InferenceRequest, MediaAttachment, Payload, RoutingP
 /// 1. the decision payload is well formed ([`validate_decision_payload`]);
 /// 2. the payload is the kind the capability takes ([`validate_payload_kind`]);
 /// 3. routing carries one ordering ([`validate_routing`]);
-/// 4. a chain request names no model of its own ([`validate_model_pin`]).
+/// 4. a chain request names no model of its own ([`validate_model_pin`]);
+/// 5. every per-request credential value naming a configured router is a
+///    usable header value ([`validate_credentials`], gh#240).
 ///
 /// `execute` and `execute_stream` each call this once, and it is the only way
 /// to run these checks: they are private to this module, so a check added here
@@ -35,10 +37,10 @@ use crate::types::request::{InferenceRequest, MediaAttachment, Payload, RoutingP
 ///
 /// Where a new check goes is settled for the 0.17.0 work (gh#239, gh#240,
 /// gh#241): caller identity ahead of everything, so that an anonymous caller's
-/// payload is never compiled or priced; then the four checks above; then
-/// credentials, the output contract and limits. `config` is the snapshot the
-/// call runs on, for the checks that depend on what is configured; none of the
-/// four above reads it.
+/// payload is never compiled or priced; then the checks above; then the
+/// output contract and limits. `config` is the snapshot the call runs on,
+/// for the checks that depend on what is configured; of the five above only
+/// `validate_credentials` reads it.
 pub(super) fn preflight(
     config: &GatewayConfig,
     request: &InferenceRequest,
@@ -63,9 +65,25 @@ pub(super) fn preflight(
 /// consumer bug. Entries naming no configured router are ignored — a
 /// consumer passes a tenant's whole map.
 pub(super) fn validate_credentials(
-    _request: &InferenceRequest,
-    _config: &GatewayConfig,
+    request: &InferenceRequest,
+    config: &GatewayConfig,
 ) -> Result<(), GatewayError> {
+    for (router, value) in &request.credentials {
+        if !config.routers.contains_key(router) {
+            continue;
+        }
+        let value = value
+            .strip_prefix(crate::types::credential::OAUTH_PREFIX)
+            .unwrap_or(value);
+        let unusable = value.is_empty()
+            || value.trim() != value
+            || !value.bytes().all(|b| (0x20..=0x7E).contains(&b));
+        if unusable {
+            return Err(GatewayError::InvalidRequest {
+                message: format!("credentials['{router}'] is not a usable credential value"),
+            });
+        }
+    }
     Ok(())
 }
 
