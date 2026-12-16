@@ -45,12 +45,13 @@ carries its own copy, so bump both together.
 
 ### Cost attribution and caller caps (#241)
 
-- **Breaking: a request may not set both `chain` and `model`.** `execute` and
-  `execute_stream` refuse the pair with `GatewayError::InvalidRequest`, before selection and
-  before any provider call, whether or not a `router` is also set. Without a router it used
-  to walk the chain, price and record the chain's candidate, and send `request.model` to the
-  provider, so the model billed was not the model asked for. Use `routing.only.models` to
-  restrict a chain to some of its models.
+- **Breaking: a request without a `router` may not set both `chain` and `model`.** `execute`
+  and `execute_stream` refuse the pair with `GatewayError::InvalidRequest`, before selection
+  and before any provider call. It used to walk the chain, price and record the chain's
+  candidate, and send `request.model` to the provider, so the model billed was not the model
+  asked for. Use `routing.only.models` to restrict a chain to some of its models. A request
+  that also sets a `router` is unchanged: it is a direct `router` + `model` call and the
+  chain is not read.
 - **Behaviour change: a direct request sends the model's `api_model_id`.** The provider is
   now asked for the selected candidate's resolved `api_model_id` on every path. A direct
   request used to send the registry id from `request.model`. Nothing changes for a model

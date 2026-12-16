@@ -33,7 +33,8 @@ Sources:
    **Check the request.** `engine::util::preflight` then runs every check that
    needs no candidate, in one fixed order, and returns the first failure as
    `GatewayError::InvalidRequest`: a malformed decision payload, two orderings
-   in `routing` (`order` and `ranking`), a `chain` beside a `model`.
+   in `routing` (`order` and `ranking`), a `chain` beside a `model` with no
+   `router`.
    `execute_stream` calls the same function at the same point, after it has
    settled that the capability can stream, so a request wrong in several ways
    reports the same fault on either entry point. A panel and a consensus do not
@@ -192,8 +193,12 @@ self.resolve_by_capability(criteria)
 
 Note the precedence: **`router` (or a chain-less `model`) wins over `chain`.**
 A request that sets *both* `router` and `chain` is resolved as a direct pair,
-not as a chain. A request that sets both `chain` and `model` never reaches this
-dispatch: the engine refuses it as `InvalidRequest` first (see
+not as a chain, and the chain is never read
+(`a_router_beside_a_chain_and_a_model_is_served_as_a_direct_pair`). The direct
+pair needs its `model`: with `router` and `chain` alone the pair has no model,
+so the one candidate is skipped as `ModelNotFound`. A request that sets `chain`
+and `model` and no `router` never reaches this dispatch: the engine refuses it
+as `InvalidRequest` first (see
 [Injection at execute time](#injection-at-execute-time)).
 
 ### Per-candidate validation pipeline
@@ -341,12 +346,15 @@ the model the provider is asked for.
   `api_model_id` (`chain_selection_injects_resolved_api_model_id`, where a chain
   entry with `api_model_id: None` resolves `noop` → `noop-v2` from the model
   config and the adapter observes `noop-v2`).
-- **`chain` plus `model` is refused.** A chain names its own candidates, so a
-  model beside it could only be one that selection neither chose nor priced.
-  `engine::util::preflight` returns `GatewayError::InvalidRequest` at both
-  entry points, before selection and before any provider call, whether or not a
-  `router` is also set (`a_chain_request_cannot_pin_a_different_model`).
-  To narrow a chain to some of its models, use `routing.only.models`.
+- **`chain` plus `model` with no `router` is refused.** Such a request walks
+  the chain, which names its own candidates, so the model beside it could only
+  be one that selection neither chose nor priced. `engine::util::preflight`
+  returns `GatewayError::InvalidRequest` at both entry points, before selection
+  and before any provider call
+  (`a_chain_request_cannot_pin_a_different_model`). To narrow a chain to some
+  of its models, use `routing.only.models`. With a `router` the same pair is a
+  direct request (above): the candidate is the `router` + `model` pair, so the
+  model priced is the model sent and nothing is refused.
 
 `response.model` on success always reports the registry id (`candidate.model`).
 
@@ -367,8 +375,8 @@ explicit mode and has a single candidate, so there is nothing to fall back to (n
 
 ### 2. Named chain
 
-The caller sets `request.chain` (and no `router`, and no `model`: a chain and a
-model together are refused).
+The caller sets `request.chain` and no `router`. It sets no `model` either: a
+chain and a model with no router are refused.
 The named `FallbackChainConfig` is walked in priority order, yielding an ordered
 candidate list; the engine tries them in turn, honouring the chain's
 `fallback_triggers` on provider errors. Tier 3 is the same machinery with the
@@ -418,8 +426,9 @@ Behaviours worth flagging when reading the source:
   trigger set, so a single provider error goes straight to `AllAttemptsFailed`.
 - **Adapter-not-found always continues**, unlike a provider error which only
   continues when a fallback trigger matches.
-- **`chain` and `model` are mutually exclusive.** The pair is `InvalidRequest`;
-  nothing is selected and no provider is called.
+- **`chain` and `model` are mutually exclusive unless a `router` is set.**
+  Without one the pair is `InvalidRequest`; nothing is selected and no provider
+  is called. With one the request is direct and the chain is ignored.
 - **Selection is deterministic only while priorities are distinct.** Since
   SP-ROUTE-1 the default strategy load-balances *within* an equal-priority
   group, so a chain that ties two entries may route two fresh requests

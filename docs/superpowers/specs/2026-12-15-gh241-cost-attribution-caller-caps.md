@@ -597,7 +597,7 @@ Streamed behaviour that changes: a token-priced model with a `per_request` fee w
 
 | ID | Invariant | Structural enforcement | Pinned by |
 |---|---|---|---|
-| I0 | The model that is priced, held and attributed is the model that is sent. | The dispatched id is always `candidate.api_model_id`. `chain` plus `model` is refused. `Attribution.api_model_id` is built from the dispatched value. | `a_chain_request_cannot_pin_a_different_model`; `the_attribution_names_the_model_the_adapter_received` |
+| I0 | The model that is priced, held and attributed is the model that is sent. | The dispatched id is always `candidate.api_model_id`. `chain` plus `model` with no `router` is refused (with a `router` the request is direct and the candidate is that pair). `Attribution.api_model_id` is built from the dispatched value. | `a_chain_request_cannot_pin_a_different_model`; `the_attribution_names_the_model_the_adapter_received` |
 | I1 | `Attribution` carries only config ids, counts and prices, and this spec adds no path for request content or credentials into errors, rows or logs. | No new `InferenceRequest` field. New row fields are ids, an enum and an integer. The hold `warn!` names only ids. The existing `error_type` message passthrough is unchanged and out of scope. | `a_credential_never_reaches_the_attribution_the_error_or_the_row` |
 | I2 | Unknown cost is never reported as zero. | `cost_of` is the only producer. `cost` is `Some` only when provider-reported usage or a flat fee was priced. | the `cost_of` table tests; `an_unpriced_response_is_attributed_with_no_cost_and_says_why` |
 | I3 | Row and attribution cannot disagree. | `ledger_row(&Attribution, ..)` is the only row constructor in the engine. | `the_attribution_names_the_recorded_row` |
@@ -637,7 +637,7 @@ Known bounds, documented and not closed here:
 
 Consumer re-pin checklist (goes into `docs/llms/upgrading.md`):
 
-- A request may no longer set both `chain` and `model`. Use `routing.only.models` to restrict a chain.
+- A request without a `router` may no longer set both `chain` and `model`. Use `routing.only.models` to restrict a chain.
 - A direct request now sends the model's `api_model_id`, not the registry id.
 - Add `attribution: None` to `InferenceResponse` literals.
 - `StreamEvent::Done` lost `tokens` and `cost` and gained `attribution`. `StreamEvent::Error` gained `attribution`.
@@ -683,6 +683,7 @@ Test doubles. Reuse what exists in `engine/tests.rs` before adding anything:
 
 - **Tests (engine)**
   - `a_chain_request_cannot_pin_a_different_model`: request with `chain: cheap, model: "dear-id"`; `InvalidRequest` from `execute` and `execute_stream`; `CountingOkAdapter` sees 0 calls.
+  - `a_router_beside_a_chain_and_a_model_is_served_as_a_direct_pair`: the same pair with a `router` is served on both entry points and the adapter receives the direct candidate's `api_model_id`.
   - `a_direct_request_sends_the_resolved_api_model_id`: model `noop` with `api_model_id: "noop-v2"`, direct request; `RecordingAdapter` saw `noop-v2`.
   - `chain_selection_injects_resolved_api_model_id` (existing, line ~440) stays green.
 - **Files**
@@ -1109,7 +1110,7 @@ See §8. This is a single docs commit after S20.
 
 `docs/CHANGELOG.md`, under `## Unreleased`, gets a `### Breaking` block (the items in §2) and a `### Behaviour changes` block:
 
-- A request may not set both `chain` and `model`. A direct request sends the model's `api_model_id`.
+- A request without a `router` may not set both `chain` and `model`. A direct request sends the model's `api_model_id`.
 - Dollar caps hold before dispatch, skip unpriced candidates, and are refused on a store that does not enforce hard caps.
 - Flat-priced calls report a cost without usage.
 - A usage-less streamed success records `None` tokens instead of `Some(0)`. A token-priced model with a `per_request` fee whose stream reports no usage records `cost_usd: 0.0` with `cost_basis: unmetered` instead of the fee.

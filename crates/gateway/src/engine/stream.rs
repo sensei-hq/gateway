@@ -16,7 +16,7 @@ impl super::Gateway {
     ///   stream.
     /// - [`GatewayError::InvalidRequest`] — the request fails one of the checks
     ///   `execute` also runs before selection: a malformed decision payload,
-    ///   two orderings, or a chain beside a model.
+    ///   two orderings, or a chain beside a model with no router.
     /// - [`GatewayError::NoCandidates`] — selection yielded nothing.
     ///
     /// # Fallback semantics

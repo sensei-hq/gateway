@@ -263,9 +263,10 @@ Two guards to keep in mind:
 
 Every candidate is sent its own resolved `api_model_id`, so chain/registry
 selection drives the provider model
-(`chain_selection_injects_resolved_api_model_id` covers this). A chain request
-cannot also carry `request.model`: the pair is refused as `InvalidRequest`
-before the walk starts (`a_chain_request_cannot_pin_a_different_model`).
+(`chain_selection_injects_resolved_api_model_id` covers this). A request that
+walks a chain cannot also carry `request.model`: with no `router`, the pair is
+refused as `InvalidRequest` before the walk starts
+(`a_chain_request_cannot_pin_a_different_model`).
 
 ### Fall-through vs. break — summary
 

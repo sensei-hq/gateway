@@ -15,7 +15,7 @@ use crate::types::request::{InferenceRequest, MediaAttachment, Payload, RoutingP
 ///
 /// 1. the decision payload is well formed ([`validate_decision_payload`]);
 /// 2. routing carries one ordering ([`validate_routing`]);
-/// 3. the request names a chain or a model, not both ([`validate_model_pin`]).
+/// 3. a chain request names no model of its own ([`validate_model_pin`]).
 ///
 /// `execute` and `execute_stream` each call this once, and it is the only way
 /// to run these checks: they are private to this module, so a check added here
@@ -88,21 +88,24 @@ fn validate_routing(routing: Option<&RoutingPreferences>) -> Result<(), GatewayE
     Ok(())
 }
 
-/// Refuse a request that names both a `chain` and a `model`.
+/// Refuse a request that names a `chain` and a `model` and no `router`.
 ///
-/// A chain names its own candidates, and the walk selects, prices and records
-/// one of them. A `model` beside it could only be a second answer to the
-/// question the chain already settled: sent to the provider, it would be a model
-/// nobody priced or attributed (gh#241 I0). There is no reading of the pair that
-/// keeps "the model priced is the model sent", so it is refused whole, whether
-/// or not a `router` is also set. To narrow a chain to some of its models use
+/// Such a request walks the chain: the walk selects, prices and records one of
+/// the chain's own candidates, so the `model` beside it could only be sent to
+/// the provider as a model nobody priced or attributed (gh#241 I0). It is
+/// refused whole. To narrow a chain to some of its models use
 /// `routing.only.models`.
+///
+/// With a `router` the same pair is a direct request. Selection resolves
+/// `router` + `model` and never reads the chain, so the model priced is already
+/// the model sent and there is nothing to refuse.
 fn validate_model_pin(request: &InferenceRequest) -> Result<(), GatewayError> {
-    if request.chain.is_some() && request.model.is_some() {
+    if request.router.is_none() && request.chain.is_some() && request.model.is_some() {
         return Err(GatewayError::InvalidRequest {
-            message: "request carries both `chain` and `model`; a chain selects its own \
-                      model, so send one or the other (use `routing.only.models` to \
-                      restrict a chain)"
+            message: "request carries both `chain` and `model` and no `router`; a chain \
+                      selects its own model, so send the chain alone (use \
+                      `routing.only.models` to restrict it), or `router` + `model` for a \
+                      direct call"
                 .to_string(),
         });
     }
