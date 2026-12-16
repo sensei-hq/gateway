@@ -712,7 +712,7 @@ pub struct CandidateRef {
     pub model: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct InferenceRequest {
     pub capability: Capability,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -798,6 +798,90 @@ pub struct InferenceRequest {
     /// `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<Uuid>,
+}
+
+/// Manual `Serialize` (gh#240 S6): mirrors the derive's output exactly —
+/// same field order, same `skip_serializing_if` conditions — with one
+/// refusal: a request carrying per-request credentials cannot be serialized
+/// at all. Credentials are bearer secrets; serializing one would put the
+/// secret on a wire, a disk journal, or a metrics payload, and the refusal
+/// is structural (a custom serde error at the `credentials` arm), not a
+/// convention consumers must remember. Deserialization is unchanged, so a
+/// credential-free wire request still loads (`credentials` defaults empty).
+/// `WireRequest` wraps this type, so it refuses identically.
+impl Serialize for InferenceRequest {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::{Error as _, SerializeStruct as _};
+
+        let len = 3
+            + usize::from(self.model.is_some())
+            + usize::from(self.router.is_some())
+            + usize::from(self.chain.is_some())
+            + usize::from(self.budget.is_some())
+            + usize::from(self.auth.is_some())
+            + usize::from(self.panel.is_some())
+            + usize::from(self.consensus.is_some())
+            + usize::from(!self.credentials.is_empty())
+            + usize::from(!self.credential_policy.is_operator_fallback())
+            + usize::from(self.routing.is_some())
+            + usize::from(self.correlation_id.is_some())
+            + usize::from(self.timeout_ms.is_some())
+            + usize::from(self.session_id.is_some())
+            + usize::from(self.project_id.is_some());
+
+        let mut state = serializer.serialize_struct("InferenceRequest", len)?;
+        state.serialize_field("capability", &self.capability)?;
+        if self.model.is_some() {
+            state.serialize_field("model", &self.model)?;
+        }
+        if self.router.is_some() {
+            state.serialize_field("router", &self.router)?;
+        }
+        if self.chain.is_some() {
+            state.serialize_field("chain", &self.chain)?;
+        }
+        state.serialize_field("payload", &self.payload)?;
+        if self.budget.is_some() {
+            state.serialize_field("budget", &self.budget)?;
+        }
+        if self.auth.is_some() {
+            state.serialize_field("auth", &self.auth)?;
+        }
+        if self.panel.is_some() {
+            state.serialize_field("panel", &self.panel)?;
+        }
+        if self.consensus.is_some() {
+            state.serialize_field("consensus", &self.consensus)?;
+        }
+        state.serialize_field("allow_fallback", &self.allow_fallback)?;
+        if !self.credentials.is_empty() {
+            return Err(S::Error::custom(
+                "`credentials` is not serializable: InferenceRequest carries per-request credentials",
+            ));
+        }
+        if !self.credential_policy.is_operator_fallback() {
+            state.serialize_field("credential_policy", &self.credential_policy)?;
+        }
+        if self.routing.is_some() {
+            state.serialize_field("routing", &self.routing)?;
+        }
+        if self.correlation_id.is_some() {
+            state.serialize_field("correlation_id", &self.correlation_id)?;
+        }
+        if self.timeout_ms.is_some() {
+            state.serialize_field("timeout_ms", &self.timeout_ms)?;
+        }
+        if self.session_id.is_some() {
+            state.serialize_field("session_id", &self.session_id)?;
+        }
+        if self.project_id.is_some() {
+            state.serialize_field("project_id", &self.project_id)?;
+        }
+        state.end()
+    }
 }
 
 /// Custom `Debug` that never prints credential secret values — `credentials`
