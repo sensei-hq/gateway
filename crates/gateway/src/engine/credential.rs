@@ -357,6 +357,22 @@ mod tests {
     }
 
     #[test]
+    fn resolve_refuses_caller_only_without_a_credential() {
+        use crate::types::credential::CredentialPolicy;
+        let candidate = candidate(api_key_router());
+        let mut request = chat_request();
+        request.credential_policy = CredentialPolicy::CallerOnly;
+
+        match AttemptAuth::resolve(&request, &candidate) {
+            Err(GatewayError::InputRejected { message, .. }) => assert!(
+                !message.contains(&caller_key()),
+                "the refusal never names a key: {message}"
+            ),
+            _ => panic!("CallerOnly without a credential for the router is refused structurally"),
+        }
+    }
+
+    #[test]
     fn a_caller_attempt_on_a_bearer_router_is_still_bearer_kind() {
         let candidate = candidate(bearer_router_with_every_key_slot());
         let request = request_with_a_key_for(ROUTER);

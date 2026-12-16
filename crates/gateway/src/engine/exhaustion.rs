@@ -167,3 +167,63 @@ pub(crate) fn all_gated_error(
         human_action: human,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skip_reason::SkipReason;
+
+    fn skipped(reason: SkipReason) -> SkippedCandidate {
+        SkippedCandidate {
+            model: "m".to_string(),
+            router: "r".to_string(),
+            reason,
+        }
+    }
+
+    fn human_action_of(err: Option<GatewayError>) -> Option<HumanAction> {
+        match err {
+            Some(GatewayError::AllGated { human_action, .. }) => human_action,
+            other => panic!("expected AllGated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn provide_credential_is_reported_when_it_is_the_only_remedy() {
+        let got = human_action_of(all_gated_error(
+            &[skipped(SkipReason::CallerCredentialRequired)],
+            &[],
+        ));
+        assert_eq!(got, Some(HumanAction::ProvideCredential));
+    }
+
+    #[test]
+    fn a_missing_caller_credential_yields_to_a_remedy_from_another_candidate() {
+        // Skip first (selection order), contribution second — the order
+        // all_gated_error aggregates in.
+        let skip_first = human_action_of(all_gated_error(
+            &[skipped(SkipReason::CallerCredentialRequired)],
+            &[GateContribution::Terminal(HumanAction::RotateCredential)],
+        ));
+        assert_eq!(
+            skip_first,
+            Some(HumanAction::RotateCredential),
+            "a rejected caller key must be reported, not the missing credential"
+        );
+
+        // Contribution carrying ProvideCredential never displaces an
+        // earlier remedy either.
+        let contribution_second = human_action_of(all_gated_error(
+            &[skipped(SkipReason::OverBudget {
+                estimated: 1.0,
+                budget: 0.5,
+            })],
+            &[GateContribution::Terminal(HumanAction::ProvideCredential)],
+        ));
+        assert_eq!(
+            contribution_second,
+            Some(HumanAction::RaiseBudget),
+            "ProvideCredential never displaces another remedy"
+        );
+    }
+}

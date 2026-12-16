@@ -1406,6 +1406,9 @@ pub(super) fn dispatch_outcome(
 mod tests;
 
 #[cfg(test)]
+mod caller_policy_tests;
+
+#[cfg(test)]
 mod credential_source_tests;
 
 #[cfg(test)]
