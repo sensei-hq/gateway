@@ -99,10 +99,25 @@ impl<'a> AttemptAuth<'a> {
     }
 
     /// The config to call `adapter` with. The only way to read it out.
+    ///
+    /// A caller's credential is handed only to an adapter that declares it
+    /// presents the per-call key ([`Model::uses_router_credential`], gh#240
+    /// S4): for any other adapter the attempt is refused with
+    /// `InputRejected` — the credential is never silently dropped onto
+    /// ambient auth. An operator-source attempt is never refused here.
     pub(super) fn for_adapter<M: Model + ?Sized>(
         &self,
-        _adapter: &M,
+        adapter: &M,
     ) -> Result<&RouterConfig, GatewayError> {
+        if self.source == CredentialSource::Caller && !adapter.uses_router_credential() {
+            return Err(GatewayError::InputRejected {
+                adapter: adapter.id().to_string(),
+                message: format!(
+                    "adapter '{}' does not present per-request credentials",
+                    adapter.id()
+                ),
+            });
+        }
         Ok(&self.cfg)
     }
 

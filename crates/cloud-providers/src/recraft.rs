@@ -81,6 +81,10 @@ impl RecraftAdapter {
 // ---------------------------------------------------------------------------
 
 impl Model for RecraftAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "recraft"
     }

@@ -733,6 +733,10 @@ impl GeminiAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for GeminiAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         ADAPTER_ID
     }

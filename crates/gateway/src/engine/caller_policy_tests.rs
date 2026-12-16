@@ -52,10 +52,6 @@ type SeenKeys = Arc<Mutex<Vec<Option<String>>>>;
 struct Counting {
     id: String,
     behavior: Behavior,
-    #[expect(
-        dead_code,
-        reason = "read by uses_router_credential in the S4 green commit"
-    )]
     declares: bool,
     calls: Counter,
     seen_api_keys: SeenKeys,
@@ -123,6 +119,10 @@ impl Counting {
 impl crate::adapters::capability::Model for Counting {
     fn id(&self) -> &str {
         &self.id
+    }
+
+    fn uses_router_credential(&self) -> bool {
+        self.declares
     }
 }
 
@@ -720,11 +720,13 @@ async fn a_per_call_credential_for_an_undeclared_adapter_falls_back_on_stream_an
 
 #[tokio::test]
 async fn caller_only_never_serves_from_an_adapter_that_ignores_the_key() {
-    let gw = ab_gateway(ab_config_with_operator_keys());
+    // The only candidate is the undeclared adapter, carrying a caller entry.
+    let mut config = ab_chain_config(vec![]);
+    config.routers.get_mut(A).unwrap().api_key = Some(operator_key());
+    config.chains = HashMap::from([("c-a".to_string(), one_model_chain("c-a", "a-model", A))]);
+    let gw = ab_gateway(config);
     let a = register_undeclared(&gw, A, Behavior::Serve).await;
 
-    // Only A is eligible under CallerOnly (B has no caller key and is
-    // selection-skipped); A cannot present the credential.
     let request = caller_only_with_keys(&[A]);
     let err = gw.execute(&request).await.unwrap_err();
 

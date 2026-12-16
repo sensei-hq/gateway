@@ -53,6 +53,10 @@ fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
 }
 
 impl kernel::adapters::capability::Model for HuggingFaceAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "huggingface"
     }

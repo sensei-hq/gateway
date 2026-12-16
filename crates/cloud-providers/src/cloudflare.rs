@@ -44,6 +44,10 @@ impl CloudflareAdapter {
 }
 
 impl kernel::adapters::capability::Model for CloudflareAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

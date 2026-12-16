@@ -65,6 +65,10 @@ impl OllamaAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for OllamaAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "ollama"
     }

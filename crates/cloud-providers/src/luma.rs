@@ -104,6 +104,10 @@ impl LumaAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for LumaAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "luma"
     }

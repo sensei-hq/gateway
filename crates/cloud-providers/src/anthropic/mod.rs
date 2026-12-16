@@ -129,6 +129,10 @@ impl AnthropicAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for AnthropicAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "anthropic"
     }

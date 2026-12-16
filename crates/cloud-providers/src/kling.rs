@@ -98,6 +98,10 @@ impl KlingAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for KlingAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "kling"
     }

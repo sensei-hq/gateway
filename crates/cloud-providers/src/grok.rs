@@ -78,6 +78,10 @@ impl GrokAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for GrokAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "grok"
     }

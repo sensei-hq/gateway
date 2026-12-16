@@ -3806,6 +3806,10 @@ async fn per_call_credential_reaches_the_adapter() {
         seen: Arc<Mutex<Option<String>>>,
     }
     impl crate::adapters::capability::Model for Capturing {
+        fn uses_router_credential(&self) -> bool {
+            true
+        }
+
         fn id(&self) -> &str {
             "cap"
         }
@@ -3857,6 +3861,10 @@ async fn per_call_credential_reaches_the_stream_adapter() {
         seen: Arc<Mutex<Option<String>>>,
     }
     impl crate::adapters::capability::Model for CapturingStreamer {
+        fn uses_router_credential(&self) -> bool {
+            true
+        }
+
         fn id(&self) -> &str {
             "cap"
         }
@@ -4366,6 +4374,10 @@ pub(super) struct FakeStreamer {
 }
 
 impl crate::adapters::capability::Model for FakeStreamer {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -4435,6 +4447,10 @@ pub(super) struct FakeStreamFailer {
 }
 
 impl crate::adapters::capability::Model for FakeStreamFailer {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -4479,6 +4495,10 @@ pub(super) struct FakeStreamMidFailer {
 }
 
 impl crate::adapters::capability::Model for FakeStreamMidFailer {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -4688,6 +4708,10 @@ pub(super) struct FakeStreamMidFailerWith {
 }
 
 impl crate::adapters::capability::Model for FakeStreamMidFailerWith {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -4754,6 +4778,10 @@ pub(super) struct FakeStreamMidFailerWithUsage {
 }
 
 impl crate::adapters::capability::Model for FakeStreamMidFailerWithUsage {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -5194,6 +5222,10 @@ pub(super) struct FakeStreamErrAdapter {
 }
 
 impl crate::adapters::capability::Model for FakeStreamErrAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

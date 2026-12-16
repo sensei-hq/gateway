@@ -94,6 +94,10 @@ impl RunwayAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for RunwayAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "runway"
     }

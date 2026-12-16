@@ -131,6 +131,10 @@ impl FalAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for FalAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "fal"
     }

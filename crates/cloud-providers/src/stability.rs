@@ -77,6 +77,10 @@ impl StabilityAdapter {
 // ---------------------------------------------------------------------------
 
 impl Model for StabilityAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "stability"
     }

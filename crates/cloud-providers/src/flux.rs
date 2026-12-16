@@ -98,6 +98,10 @@ impl FluxAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for FluxAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "flux"
     }

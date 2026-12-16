@@ -88,6 +88,10 @@ impl TogetherAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for TogetherAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "together"
     }

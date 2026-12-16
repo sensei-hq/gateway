@@ -33,6 +33,10 @@ struct ConfigCapturingStreamer {
 }
 
 impl crate::adapters::capability::Model for ConfigCapturingStreamer {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "cap"
     }

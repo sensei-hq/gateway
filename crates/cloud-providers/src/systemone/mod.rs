@@ -574,6 +574,10 @@ impl SystemOneAdapter {
 }
 
 impl kernel::adapters::capability::Model for SystemOneAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

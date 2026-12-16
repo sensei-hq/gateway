@@ -83,6 +83,10 @@ impl ReplicateAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for ReplicateAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "replicate"
     }

@@ -1043,21 +1043,18 @@ mod cloud_tests {
             "ollama",
             "huggingface",
             "together",
-            "cloudflare",
             "openrouter",
-            "typesafe",
-            "llamacpp",
-            "sglang",
-            "laya",
         ];
         let image_kinds = ["fal", "flux", "stability", "recraft", "replicate"];
         let video_kinds = ["kling", "luma", "runway"];
+        let decision_kinds = ["cloudflare", "typesafe", "llamacpp", "sglang", "laya"];
 
         let mut routers = HashMap::new();
         for kind in chat_kinds
             .iter()
             .chain(image_kinds.iter())
             .chain(video_kinds.iter())
+            .chain(decision_kinds.iter())
         {
             routers.insert(kind.to_string(), router());
         }
@@ -1096,6 +1093,18 @@ mod cloud_tests {
                 .image(kind)
                 .await
                 .unwrap_or_else(|| panic!("facade registered an image adapter for {kind}"));
+            assert!(
+                adapter.uses_router_credential(),
+                "facade kind {kind} must declare it presents the per-call credential"
+            );
+        }
+        for kind in decision_kinds {
+            let adapter = facade
+                .gateway
+                .adapters
+                .decision(kind)
+                .await
+                .unwrap_or_else(|| panic!("facade registered a decision adapter for {kind}"));
             assert!(
                 adapter.uses_router_credential(),
                 "facade kind {kind} must declare it presents the per-call credential"
