@@ -78,7 +78,7 @@ pub trait JobStatus: Sized {
 ///
 /// A throttled poll (`GatewayError::RateLimit`) is not a failure of the job: the provider
 /// accepted it and it is still running, so the poll is asked again after the wait
-/// [`throttle_wait`] allows. Only a throttle whose wait does not fit in what is left of
+/// `throttle_wait` allows. Only a throttle whose wait does not fit in what is left of
 /// `max_wait` is returned, so a poll that is throttled until the budget is spent ends as
 /// that `RateLimit` and not as a `Timeout`. Returning it earlier would abandon a job the
 /// provider bills for, and the gateway answers a `RateLimit` by starting the job again on
