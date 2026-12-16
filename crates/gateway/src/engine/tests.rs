@@ -748,6 +748,13 @@ async fn a_direct_stream_sends_the_resolved_api_model_id() {
 // model. `execute` and `execute_stream` refuse it themselves; a panel and a
 // consensus never judge the request they are handed, only the requests they
 // build for their legs.
+//
+// The three workflow tests at the end of this block characterise 0.16
+// behaviour so that a change to it is seen. They are not a contract the 0.17.0
+// work keeps: gh#241 S17 refuses an anonymous panel as a whole, gh#239 S10
+// refuses a panel's bad schema once and a consensus's `response_format`, and
+// gh#240 S8 and gh#241 S18 make a consensus read its caller from the request.
+// Those slices extend or rewrite these tests.
 
 /// Both orderings at once, the pair `engine::util::validate_routing` refuses.
 pub(super) fn two_orderings() -> crate::types::request::RoutingPreferences {
@@ -979,9 +986,26 @@ async fn a_capability_that_cannot_stream_is_reported_ahead_of_the_request_checks
     );
 }
 
-/// A panel does not judge the request it is handed. Each slot runs `execute`
-/// on its own copy, so a fault every slot shares comes back once per slot,
-/// inside an `Ok` panel, and not as the panel's own error.
+/// The panel a test reaches through `execute_panel_addressed`, or hands to
+/// `execute_panel` itself: both entry points must treat a request alike.
+pub(super) async fn run_panel(
+    gw: &Gateway,
+    request: &InferenceRequest,
+    addressed: bool,
+) -> Result<crate::panel::PanelResponse, GatewayError> {
+    if addressed {
+        let mut request = request.clone();
+        request.panel = Some("board".to_string());
+        gw.execute_panel_addressed(&request).await
+    } else {
+        gw.execute_panel(request, &debate_panel()).await
+    }
+}
+
+/// Today a panel does not judge the request it is handed, by either entry
+/// point. Each slot runs `execute` on its own copy, so a fault every slot
+/// shares comes back once per slot, inside an `Ok` panel, and not as the
+/// panel's own error.
 #[tokio::test]
 async fn a_panel_reports_a_request_fault_in_each_slot_not_as_a_whole() {
     use std::sync::atomic::Ordering;
@@ -999,22 +1023,27 @@ async fn a_panel_reports_a_request_fault_in_each_slot_not_as_a_whole() {
         ("two orderings", two_orders, refuses_two_orderings),
         ("malformed decision", malformed, refuses_the_decision),
     ];
-    for (fault, mut request, refuses) in faults {
-        request.panel = Some("board".to_string());
+    for (fault, request, refuses) in faults {
+        for addressed in [true, false] {
+            let panel = run_panel(&gw, &request, addressed)
+                .await
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "{fault} (addressed: {addressed}): the panel itself must not fail: \
+                         {err:?}"
+                    )
+                });
 
-        let panel = gw
-            .execute_panel_addressed(&request)
-            .await
-            .unwrap_or_else(|err| panic!("{fault}: the panel itself must not fail: {err:?}"));
-
-        assert_eq!(panel.slots.len(), 2, "{fault}");
-        for slot in &panel.slots {
-            match &slot.result {
-                Err(err) if refuses(err) => {}
-                other => panic!(
-                    "{fault}: slot '{}' must carry the refusal, got {other:?}",
-                    slot.chain
-                ),
+            assert_eq!(panel.slots.len(), 2, "{fault} (addressed: {addressed})");
+            for slot in &panel.slots {
+                match &slot.result {
+                    Err(err) if refuses(err) => {}
+                    other => panic!(
+                        "{fault} (addressed: {addressed}): slot '{}' must carry the refusal, \
+                         got {other:?}",
+                        slot.chain
+                    ),
+                }
             }
         }
     }
@@ -1028,7 +1057,7 @@ async fn a_panel_reports_a_request_fault_in_each_slot_not_as_a_whole() {
 
 /// A panel overwrites `chain`, `model` and `router` on every slot's request,
 /// so the chain-or-model rule has nothing to refuse: a request naming both is
-/// served by the panel's own chains.
+/// served by the panel's own chains, by either entry point.
 #[tokio::test]
 async fn a_panel_serves_a_request_that_names_a_chain_and_a_model() {
     use std::sync::atomic::Ordering;
@@ -1036,29 +1065,33 @@ async fn a_panel_serves_a_request_that_names_a_chain_and_a_model() {
     let (gw, hits) = counting_gateway(workflow_config()).await;
 
     let mut request = chat_request();
-    request.panel = Some("board".to_string());
     request.chain = Some("c-synth".to_string());
     request.model = Some("m-gemma".to_string());
 
-    let panel = gw
-        .execute_panel_addressed(&request)
-        .await
-        .expect("the panel runs");
+    for addressed in [true, false] {
+        let panel = run_panel(&gw, &request, addressed)
+            .await
+            .unwrap_or_else(|err| panic!("the panel runs (addressed: {addressed}): {err:?}"));
 
-    for slot in &panel.slots {
-        assert!(
-            slot.result.is_ok(),
-            "slot '{}' must be served: {:?}",
-            slot.chain,
-            slot.result
-        );
+        for slot in &panel.slots {
+            assert!(
+                slot.result.is_ok(),
+                "slot '{}' must be served (addressed: {addressed}): {:?}",
+                slot.chain,
+                slot.result
+            );
+        }
     }
-    assert_eq!(hits.load(Ordering::SeqCst), 2, "one provider call per slot");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        4,
+        "one provider call per slot, for each of the two runs"
+    );
 }
 
-/// An addressed consensus takes the prompt text from its request and nothing
-/// else: the legs are built fresh, so the request's routing, chain and model
-/// are never read, and never checked.
+/// Today an addressed consensus takes the prompt text from its request and
+/// nothing else: the legs are built fresh, so the request's routing, chain and
+/// model are never read, and never checked.
 #[tokio::test]
 async fn an_addressed_consensus_reads_only_the_prompt_of_its_request() {
     use std::sync::atomic::Ordering;
