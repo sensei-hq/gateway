@@ -5,11 +5,11 @@
 //! replicate, grok, together, …). They all build the same `RouterConfig`
 //! shape and repeat the same handful of "mount an error response, then
 //! assert the mapped `GatewayError` variant" patterns. This module factors
-//! ONLY that truly-identical scaffolding — provider-specific wire quirks
-//! (submit paths, poll bodies, status field names, which statuses map to
-//! which error variant, etc.) stay in each `*_mock.rs` file where they
-//! belong; see the `//! NOTE:` comments in those files for why the
-//! differences are intentional.
+//! ONLY that truly-identical scaffolding, which includes the status mapping
+//! itself: every adapter maps a refused request the same way, and
+//! [`StatusTable`] pins it. Provider-specific wire quirks (submit paths,
+//! poll bodies, status field names, the auth header) stay in each
+//! `*_mock.rs` file where they belong.
 //!
 //! Not every helper here is used by every consumer, since each `*_mock.rs`
 //! file only needs the subset that matches its adapter's behavior.
