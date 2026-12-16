@@ -28,6 +28,64 @@ carries its own copy, so bump both together.
   signals. Old journals without the field load as `None`; `FORMAT_VERSION`
   stays 1.
 
+### Request checks (foundation for #239, #240 and #241)
+
+- **Behaviour change: `execute_stream` refuses a malformed decision payload up front.** A
+  `Payload::Decision` that fails `validate_decision` is `GatewayError::InvalidRequest` from
+  `execute_stream`, before selection and before a stream exists, as it always was from
+  `execute`. It used to open a stream that walked the candidates and ended in
+  `Error { code: "provider_error" }` ("expected chat payload for this capability"). Only a
+  decision payload sent under a chat capability reaches the check: `Capability::Decision` is
+  still `Unsupported` on a stream. A well-formed decision payload under a chat capability is
+  refused too, by the next entry.
+- **Behaviour change: a payload of the wrong kind for the capability is refused up front.**
+  Each capability takes one kind of payload (`TextChat` and `TextComplete` take `chat`,
+  `TextEmbed` takes `embed`, and so on). A request whose `payload` is another kind is
+  `GatewayError::InvalidRequest` from `execute` and `execute_stream`, before selection and
+  before a stream exists. It used to be tried on every candidate and fail there as a provider
+  error with no status ("expected chat payload for this capability"), which ended in
+  `AllAttemptsFailed { retryable: true }` or a stream `Error { code: "provider_error" }`
+  and, worse, counted as a failure against each candidate's circuit breaker: one caller
+  repeating a malformed request could open the breakers of a whole chain for every other
+  caller. No attempt is made, nothing is recorded and no breaker is touched now.
+
+### Structured output (#239)
+
+### BYOK caller credentials (#240)
+
+### Cost attribution and caller caps (#241)
+
+- **Breaking: a request without a `router` may not set both `chain` and `model`.** `execute`
+  and `execute_stream` refuse the pair with `GatewayError::InvalidRequest`, before selection
+  and before any provider call. It used to walk the chain, price and record the chain's
+  candidate, and send `request.model` to the provider, so the model billed was not the model
+  asked for. Use `routing.only.models` to restrict a chain to some of its models. A request
+  that also sets a `router` is unchanged: it is a direct `router` + `model` call and the
+  chain is not read.
+- **Behaviour change: a direct request sends the model's `api_model_id`.** The provider is
+  now asked for the selected candidate's resolved `api_model_id` on every path. A direct
+  request used to send the registry id from `request.model`. Nothing changes for a model
+  whose `api_model_id` is unset or equal to its id, and `InferenceResponse.model` still
+  reports the registry id.
+- Cost helpers, additive, no behaviour change. `Cost::flat(fee)` is a cost that is the fee
+  alone, `Cost::request_fee()` reads the flat part back out of a cost (rounded to the
+  nano-dollar, never negative), and `Cost::from_pricing(&usage, &pricing)` prices usage from
+  a `ModelPricing` with the same arithmetic as `Cost::from_usage_with_fee_and_cached`.
+  `ModelPricing::is_flat()` is true when every token rate is zero, so the cost is the
+  `per_request` fee and needs no usage.
+- Attribution vocabulary, additive. `gateway::types::cost` gains `Attribution` (one call's
+  itemized bill: `call_id`, `router`, `model`, `api_model_id`, `usage`, `cost`, `cost_basis`,
+  `cost_estimated`, `charged_usd_micros`) and `CostBasis` (`priced`, `unpriced`, `unmetered`,
+  `presumed`, `unbilled` on the wire), plus `ceil_micros` and `usd_to_micros_ceil`, which round
+  a figure up to whole micro-dollars without charging float noise. These are types only: no
+  response, stream event or error carries an `Attribution` yet.
+- **Behaviour change: micro-dollar rounding saturates on a figure it cannot trust.** The
+  orchestrator's `ceil_micro` now uses the kernel's `ceil_micros`, so a NaN or negative
+  micro-dollar figure rounds to `u64::MAX` instead of 0. Validated prices cannot produce
+  either. A negative or NaN input rate or `per_request` fee built in code, skipping
+  validation, used to reserve nothing under a run's money cap, so the call was dispatched;
+  the run now pauses before dispatch.
+
 ## 0.16.0 (2026-12-14) — AG-8 (#135–#166), #199, #200
 
 ### Breaking for store implementors

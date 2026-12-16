@@ -8,19 +8,25 @@ Short, task-oriented snippets. All assume a configured `gateway` from
 Three modes on `InferenceRequest`, in precedence order:
 
 ```rust
-// 1. Pin an exact model (+ optionally its router).
+// 1. Call one model directly: a `router` and a `model`, both.
 InferenceRequest { model: Some("gpt-4o".into()), router: Some("openai".into()), chain: None, .. }
 
 // 2. Use a named fallback chain (tries candidates in priority order).
 InferenceRequest { model: None, router: None, chain: Some("chat".into()), .. }
 
-// 3. Constrain to a router and let selection pick a model on it.
-InferenceRequest { model: None, router: Some("openai".into()), chain: None, .. }
+// 3. Name nothing: the gateway picks a chain for the capability (the lowest
+//    chain id among the matches, so name the chain when it matters).
+InferenceRequest { model: None, router: None, chain: None, .. }
 ```
 
-A caller-pinned `model` always wins. With a `chain`, failures walk to the next
-candidate when the error is in the chain's `fallback_triggers`. The `attempts`
-field on the response is the full trail (what was tried, what failed, why).
+A direct call needs both halves. A `model` with no `router`, or a `router` with
+no `model`, selects nothing and ends in `NoCandidates`: the gateway does not
+look up a model's router for you. A `chain` beside a `model` with no `router`
+is `InvalidRequest`; to keep a chain to some of its models, send the chain with
+`routing.only.models`. The provider is always asked for the selected
+candidate's `api_model_id`. With a `chain`, failures walk to the next candidate
+when the error is in the chain's `fallback_triggers`. The `attempts` field on
+the response is the full trail (what was tried, what failed, why).
 
 ## Shape routing per request
 

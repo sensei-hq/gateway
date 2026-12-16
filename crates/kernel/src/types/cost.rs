@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use super::config::ModelPricing;
+
 /// Token counts reported by a provider for one call (gh#203).
 ///
 /// `input_tokens` / `output_tokens` / `total_tokens` keep their
@@ -37,6 +39,13 @@ pub struct TokenUsage {
     #[serde(default)]
     pub reasoning_tokens: u32,
 }
+
+/// Nano-dollars in a dollar: the grain below which a float difference is
+/// representation noise, not money.
+const NANOS_PER_USD: f64 = 1e9;
+
+/// Micro-dollars in a dollar: the unit dollar caps are charged in.
+const MICROS_PER_USD: f64 = 1e6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cost {
@@ -123,6 +132,125 @@ impl Cost {
             currency: "USD".to_string(),
         }
     }
+
+    /// A cost that is the flat fee alone (zero tokens). `Cost::flat(0.0)`
+    /// equals [`Cost::zero`].
+    pub fn flat(request_fee: f64) -> Self {
+        Self {
+            total_cost: request_fee,
+            ..Self::zero()
+        }
+    }
+
+    /// The flat per-request part: `total_cost - input_cost - output_cost`,
+    /// rounded to the nano-dollar so float noise reads as `0.0`, never
+    /// negative.
+    pub fn request_fee(&self) -> f64 {
+        let left = self.total_cost - self.input_cost - self.output_cost;
+        let fee = (left * NANOS_PER_USD).round() / NANOS_PER_USD;
+        if fee > 0.0 { fee } else { 0.0 }
+    }
+
+    /// The one costing formula: usage priced by an operator's
+    /// [`ModelPricing`]. Equal to [`Cost::from_usage_with_fee_and_cached`]
+    /// fed the pricing's four fields: `input_cost` covers fresh input and
+    /// cached reads (at `cached_input_per_1k`, else the input rate),
+    /// `output_cost` covers `output_tokens`, and `per_request` (else `0.0`)
+    /// is the fee.
+    pub fn from_pricing(usage: &TokenUsage, pricing: &ModelPricing) -> Self {
+        Self::from_usage_with_fee_and_cached(
+            usage,
+            pricing.input_per_1k,
+            pricing.output_per_1k,
+            pricing.cached_input_per_1k,
+            pricing.per_request.unwrap_or(0.0),
+        )
+    }
+}
+
+/// How far a call's reported cost can be trusted, and what a cap was charged
+/// for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostBasis {
+    /// Computed from operator pricing and the usage the provider reported, or
+    /// a flat fee. As exact as the reported usage. `cost` is `Some`.
+    Priced,
+    /// The model has no pricing configured. Cost is unknown and is never
+    /// reported as zero.
+    Unpriced,
+    /// Token-priced model, call served, adapter reported no usage. Cost is
+    /// unknown; caps are charged the serving candidate's presumption.
+    Unmetered,
+    /// The attempt failed after dispatch and whether the provider billed is
+    /// unknowable (a timeout, a fault after a stream started, an abandoned
+    /// call). Caps are charged the candidate's presumption. `cost`, when
+    /// present, prices the usage that was reported before the failure and is
+    /// a lower bound.
+    Presumed,
+    /// The attempt failed before any generation could be billed, and reported
+    /// no usage. Nothing is charged and no cost is reported.
+    Unbilled,
+}
+
+/// One call's itemized attribution: the response-side projection of its
+/// ledger row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Attribution {
+    /// The id of the ledger row recorded for this call. Generated once per
+    /// call, whether or not a store is attached. Use it as the idempotency
+    /// key for a debit.
+    pub call_id: uuid::Uuid,
+    /// The router that served the call: the configured endpoint that was
+    /// called and that bills. It is the chain entry's router when the entry
+    /// overrides the model's default, the same value an attempt and the
+    /// ledger row record as their adapter.
+    pub router: String,
+    /// Config model id.
+    pub model: String,
+    /// The model id that was dispatched to the provider.
+    pub api_model_id: String,
+    /// `None` means the adapter reported none. It is never fabricated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
+    /// `None` when the cost is unknown or nothing was billed; see
+    /// [`CostBasis`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
+    pub cost_basis: CostBasis,
+    /// The selection-time estimate in USD ([`CostEstimate::estimated`]).
+    /// `None` for an unpriced model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_estimated: Option<f64>,
+    /// What this call charged against dollar caps, in micro-USD, rounded up.
+    /// Includes earlier attempts of the same call that were charged.
+    /// Computed once by the engine, which writes the same figure on the
+    /// call's ledger row.
+    pub charged_usd_micros: u64,
+}
+
+/// Round a micro-dollar figure up to an integer, ignoring float noise below
+/// a nano-dollar: `((micro * 1000.0).round() / 1000.0).ceil()`.
+///
+/// A plain `ceil` charges one phantom micro-dollar on a call priced at
+/// exactly 21 000, because its `f64` total comes back as
+/// `21000.000000000004`. Rounding to the nano-dollar first removes that
+/// noise and still charges any real fraction as a whole micro-dollar.
+///
+/// NaN, infinity and negative input return `u64::MAX`: a figure that cannot
+/// be trusted never reads as free. Sum charged micros with `saturating_add`.
+pub fn ceil_micros(micro_usd: f64) -> u64 {
+    if !micro_usd.is_finite() || micro_usd < 0.0 {
+        return u64::MAX;
+    }
+    // `as` saturates, so a finite figure past the integer range pins at
+    // `u64::MAX` too.
+    ((micro_usd * 1000.0).round() / 1000.0).ceil() as u64
+}
+
+/// [`ceil_micros`] of a figure in dollars: `ceil_micros(usd * 1e6)`.
+pub fn usd_to_micros_ceil(usd: f64) -> u64 {
+    ceil_micros(usd * MICROS_PER_USD)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +397,192 @@ mod tests {
         };
         let cost = Cost::from_usage(&usage, 0.010, 0.030);
         assert!((cost.input_cost - 0.010).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_flat_cost_is_the_fee_alone() {
+        let cost = Cost::flat(0.04);
+        assert_eq!(cost.input_tokens, 0);
+        assert_eq!(cost.output_tokens, 0);
+        assert_eq!(cost.total_tokens, 0);
+        assert_eq!(cost.input_cost, 0.0);
+        assert_eq!(cost.output_cost, 0.0);
+        assert_eq!(cost.total_cost, 0.04);
+        assert_eq!(cost.currency, "USD");
+
+        assert_eq!(
+            serde_json::to_value(Cost::flat(0.0)).unwrap(),
+            serde_json::to_value(Cost::zero()).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_request_fee_is_what_is_left_after_tokens_and_ignores_float_noise() {
+        let usage = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 500,
+            total_tokens: 1500,
+            ..Default::default()
+        };
+        let with_fee = Cost::from_usage_with_fee(&usage, 0.0008, 0.004, 0.04);
+        assert_eq!(with_fee.request_fee(), 0.04);
+        assert_eq!(Cost::flat(0.04).request_fee(), 0.04);
+
+        // No fee: 0.1 + 0.2 - 0.1 - 0.2 is 5.5e-17 in f64, which is not a fee.
+        let hand_built = |input_cost: f64, output_cost: f64, total_cost: f64| Cost {
+            input_cost,
+            output_cost,
+            total_cost,
+            ..Cost::zero()
+        };
+        let no_fee = hand_built(0.1, 0.2, 0.1 + 0.2);
+        assert_ne!(
+            no_fee.total_cost - no_fee.input_cost - no_fee.output_cost,
+            0.0
+        );
+        assert_eq!(no_fee.request_fee(), 0.0);
+        assert_eq!(Cost::from_usage(&usage, 0.0008, 0.004).request_fee(), 0.0);
+
+        // A total below its own parts is never a negative fee.
+        let short = hand_built(0.1, 0.2, 0.25).request_fee();
+        assert_eq!(short, 0.0);
+        assert!(short.is_sign_positive());
+    }
+
+    #[test]
+    fn from_pricing_matches_the_existing_constructor() {
+        let usage = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 500,
+            total_tokens: 1500,
+            cached_read_tokens: 800,
+            cache_write_tokens: 0,
+            reasoning_tokens: 120,
+        };
+        let assert_same = |pricing: ModelPricing| {
+            let got = Cost::from_pricing(&usage, &pricing);
+            let want = Cost::from_usage_with_fee_and_cached(
+                &usage,
+                pricing.input_per_1k,
+                pricing.output_per_1k,
+                pricing.cached_input_per_1k,
+                pricing.per_request.unwrap_or(0.0),
+            );
+            assert_eq!(
+                serde_json::to_value(&got).unwrap(),
+                serde_json::to_value(&want).unwrap(),
+                "pricing {pricing:?}"
+            );
+        };
+        assert_same(ModelPricing {
+            input_per_1k: 0.010,
+            output_per_1k: 0.030,
+            per_request: Some(0.04),
+            cached_input_per_1k: Some(0.001),
+        });
+        assert_same(ModelPricing {
+            input_per_1k: 0.010,
+            output_per_1k: 0.030,
+            per_request: None,
+            cached_input_per_1k: None,
+        });
+    }
+
+    #[test]
+    fn cost_basis_serialises_snake_case() {
+        for (basis, wire) in [
+            (CostBasis::Priced, "priced"),
+            (CostBasis::Unpriced, "unpriced"),
+            (CostBasis::Unmetered, "unmetered"),
+            (CostBasis::Presumed, "presumed"),
+            (CostBasis::Unbilled, "unbilled"),
+        ] {
+            assert_eq!(serde_json::to_value(basis).unwrap(), wire);
+            let back: CostBasis = serde_json::from_value(wire.into()).unwrap();
+            assert_eq!(back, basis);
+        }
+    }
+
+    #[test]
+    fn an_attribution_round_trips_and_omits_absent_parts() {
+        let usage = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 500,
+            total_tokens: 1500,
+            cached_read_tokens: 800,
+            cache_write_tokens: 200,
+            reasoning_tokens: 150,
+        };
+        let full = Attribution {
+            call_id: uuid::Uuid::new_v4(),
+            router: "anthropic-direct".into(),
+            model: "sonnet".into(),
+            api_model_id: "claude-sonnet-4-5".into(),
+            cost: Some(Cost::from_usage_with_fee(&usage, 0.003, 0.015, 0.04)),
+            usage: Some(usage),
+            cost_basis: CostBasis::Priced,
+            cost_estimated: Some(0.05),
+            charged_usd_micros: 50_500,
+        };
+        let json = serde_json::to_value(&full).unwrap();
+        let back: Attribution = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.call_id, full.call_id);
+        assert_eq!(serde_json::to_value(&back).unwrap(), json);
+
+        let bare = Attribution {
+            usage: None,
+            cost: None,
+            cost_basis: CostBasis::Unbilled,
+            cost_estimated: None,
+            charged_usd_micros: 0,
+            ..full
+        };
+        let json = serde_json::to_value(&bare).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "call_id": bare.call_id,
+                "router": "anthropic-direct",
+                "model": "sonnet",
+                "api_model_id": "claude-sonnet-4-5",
+                "cost_basis": "unbilled",
+                "charged_usd_micros": 0,
+            }),
+            "an absent part is left out, not written as null"
+        );
+        let back: Attribution = serde_json::from_value(json).unwrap();
+        assert!(back.usage.is_none());
+        assert!(back.cost.is_none());
+        assert!(back.cost_estimated.is_none());
+        assert_eq!(back.cost_basis, CostBasis::Unbilled);
+    }
+
+    #[test]
+    fn micro_rounding_charges_any_real_fraction_and_ignores_float_noise() {
+        assert_eq!(ceil_micros(21000.000000000004), 21_000);
+        assert_eq!(ceil_micros(0.4), 1);
+        assert_eq!(ceil_micros(2.4), 3);
+        assert_eq!(ceil_micros(0.0), 0);
+        assert_eq!(ceil_micros(-0.0), 0);
+
+        assert_eq!(usd_to_micros_ceil(0.021), 21_000);
+        assert_eq!(usd_to_micros_ceil(0.000_000_4), 1);
+        assert_eq!(usd_to_micros_ceil(0.0), 0);
+    }
+
+    #[test]
+    fn an_untrustworthy_figure_saturates_instead_of_reading_as_free() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5, -1e-12] {
+            assert_eq!(ceil_micros(bad), u64::MAX, "ceil_micros({bad})");
+            assert_eq!(
+                usd_to_micros_ceil(bad),
+                u64::MAX,
+                "usd_to_micros_ceil({bad})"
+            );
+        }
+        // A finite figure past the integer range pins at the ceiling too.
+        assert_eq!(ceil_micros(1e300), u64::MAX);
+        assert_eq!(usd_to_micros_ceil(f64::MAX), u64::MAX);
     }
 
     #[test]

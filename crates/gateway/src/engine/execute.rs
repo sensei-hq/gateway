@@ -64,20 +64,11 @@ impl super::Gateway {
             return Err(GatewayError::NotConfigured);
         }
 
-        // A structurally malformed decision call fails identically on every
-        // candidate — reject it once, here, rather than walk the chain (gh#72 D2).
-        if let crate::types::request::Payload::Decision {
-            state, questions, ..
-        } = &request.payload
-        {
-            crate::types::decision::validate_decision(state, questions)
-                .map_err(|message| GatewayError::InvalidRequest { message })?;
-        }
-
-        // One ordering per call. Refused here, before any candidate is gated or
-        // tried, so the caller hears about its own contradiction instead of
-        // getting an order it cannot account for (see `engine::util::validate_routing`).
-        super::util::validate_routing(request.routing.as_ref())?;
+        // Everything that can refuse the request before a candidate is gated or
+        // tried, in one fixed order, so the caller hears about its own mistake
+        // rather than about a walk that could not succeed (see
+        // `engine::util::preflight`).
+        super::util::preflight(&config, request)?;
 
         // 2. Build SelectionCriteria from request — the ONE construction site
         // (shared with streaming and the `selected_pricing` probe).
@@ -420,16 +411,12 @@ impl super::Gateway {
             "attempting candidate"
         );
 
-        // Resolve the model to send. Inject the selected candidate's resolved
-        // `api_model_id` when the caller didn't pin one, so chain/registry
-        // selection actually drives the provider model — otherwise the adapter
-        // falls back to its own built-in default. A caller-pinned
-        // `request.model` takes precedence.
-        let model = if request.model.is_some() {
-            request.model.clone()
-        } else {
-            Some(candidate.api_model_id.clone())
-        };
+        // The model sent is always the selected candidate's resolved
+        // `api_model_id` — the one selection priced and the attempt records —
+        // never `request.model`. On a direct request that field is the registry
+        // key selection resolved the candidate FROM; beside a chain it is refused
+        // before the walk (`engine::util::validate_model_pin`).
+        let model = Some(candidate.api_model_id.clone());
         let endpoint = candidate.endpoint_key();
         // Per-call credential override: a tenant-aware consumer resolves the
         // caller's key and injects it here, so the engine stays tenant-agnostic.

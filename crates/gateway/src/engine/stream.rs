@@ -14,6 +14,10 @@ impl super::Gateway {
     /// - [`GatewayError::Unsupported`] — the capability is not a chat
     ///   capability. Only [`Capability::TextChat`] / [`Capability::TextComplete`]
     ///   stream.
+    /// - [`GatewayError::InvalidRequest`] — the request fails one of the checks
+    ///   `execute` also runs before selection: a malformed decision payload,
+    ///   a payload that is not a chat payload, two orderings, or a chain beside
+    ///   a model with no router.
     /// - [`GatewayError::NoCandidates`] — selection yielded nothing.
     ///
     /// # Fallback semantics
@@ -69,10 +73,10 @@ impl super::Gateway {
             });
         }
 
-        // The same one-ordering-per-call rule `execute` enforces — a caller's
-        // preferences must not be judged differently depending on the entry point
-        // (`engine::util::validate_routing`).
-        super::util::validate_routing(request.routing.as_ref())?;
+        // The same request checks `execute` runs, in the same order and before a
+        // stream exists: a request must not be judged differently depending on
+        // the entry point (`engine::util::preflight`).
+        super::util::preflight(&config, request)?;
 
         // 3. Build SelectionCriteria from request — the ONE construction site
         // (shared with `execute` and the `selected_pricing` probe). Streaming
@@ -161,7 +165,6 @@ impl super::Gateway {
         // The pre-flight `reservation` rides into the `'static` stream so it
         // can be ended at the terminal record sites (see `commit_quota`).
         let request = request.clone();
-        let pinned_model = request.model.clone();
 
         let stream = async_stream::stream! {
             // `ProviderSwitch` events accrued from pre-first-byte fallbacks,
@@ -205,13 +208,9 @@ impl super::Gateway {
                 // exist yet at either dispatch point below, pre- or post-first-byte.
                 let attempt_start = Instant::now();
 
-                // Resolve the outbound model exactly like `execute`:
-                // caller-pinned wins, else the candidate's resolved api_model_id.
-                let model = if pinned_model.is_some() {
-                    pinned_model.clone()
-                } else {
-                    Some(candidate.api_model_id.clone())
-                };
+                // The outbound model, exactly as in `execute`: always the
+                // candidate's resolved `api_model_id`, never `request.model`.
+                let model = Some(candidate.api_model_id.clone());
 
                 // Attempt to obtain a stream for this candidate. Two pre-first-byte
                 // failure modes: no adapter registered (always skip to next), or a

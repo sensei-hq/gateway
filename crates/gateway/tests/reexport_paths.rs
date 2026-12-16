@@ -10,6 +10,8 @@ use gateway::adapters::capability::{
 use gateway::adapters::{AdapterRegistry, RegisterInto};
 use gateway::types::config::RouterConfig;
 use gateway::types::cost::{Cost, CostEstimate, TokenUsage};
+// gh#241's attribution vocabulary, reached the way a wallet consumer spells it.
+use gateway::types::cost::{Attribution, CostBasis};
 use gateway::types::decision::{
     DecisionAnswer, DecisionAnswers, DecisionQuestion, DecisionQuestions, NoulCriteria,
 };

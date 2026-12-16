@@ -6,11 +6,35 @@ routing call path (build a request, `gateway.execute(&req).await`, read
 `InferenceResponse`) stays source-compatible across every step below; each section
 lists only what you must touch.
 
-## develop (unreleased) — System One decisions in the executor
+## 0.16.x → 0.17.0 (unreleased)
+
+Not tagged yet. gh#239, gh#240 and gh#241 ship together as one release, so this is the
+only section for all three: each issue lists what you must touch under its own heading.
+
+### Request checks (foundation for all three)
+
+| Area | Change | Action |
+|---|---|---|
+| Payload and capability | **Behaviour change.** A request whose `payload` is not the kind its `capability` takes (an `embed` payload under `TextChat`, say) is refused with `GatewayError::InvalidRequest` by `execute` and `execute_stream`, before selection. It used to be tried on every candidate and end in `AllAttemptsFailed { retryable: true }`, or in a stream that opened and finished with `Error { code: "provider_error" }`, and each try counted against the candidate's circuit breaker | none for a well-formed request. If you retried on `AllAttemptsFailed` or matched the "expected … payload for this capability" text, stop: `InvalidRequest` is not retryable. A service that builds the request from caller input should answer it with a 4xx |
+
+### gh#239 — structured output
+
+### gh#240 — BYOK caller credentials
+
+### gh#241 — cost attribution and caller caps
+
+| Area | Change | Action |
+|---|---|---|
+| `chain` + `model` | **Breaking (behaviour, not source).** A request that sets both and no `router` is refused with `GatewayError::InvalidRequest` by `execute` and `execute_stream`, before selection and before any provider call. It used to walk the chain, price and record the chain's candidate, and send `request.model` to the provider. With a `router` the request is a direct `router` + `model` call, as before, and the chain is not read | send one of the two shapes that select something: the `chain` alone (with `routing.only.models` to keep it to some of its models), or `router` + `model` for a direct call. Do not just drop `chain` and keep `model`: a `model` with no `router` is not served, it selects nothing and ends in `NoCandidates` (router not found). A service that forwards caller-supplied `chain` and `model` fields should reject the pair itself with a 4xx: `InvalidRequest` is the caller's mistake, not a provider fault |
+| `chain` + `model` as a pass-through | a request that named a chain only to reach its router, and a `model` the chain does not list so that id would be sent to the provider (a local runtime serving whichever model the user picked, say), relied on `request.model` being forwarded unchecked. Nothing forwards it now: the provider is only ever asked for a selected candidate's `api_model_id` | `routing.only.models` does not replace this. It filters the chain's own entries, so a model the chain does not list leaves no candidates. Register every model a caller may pick in `GatewayConfig.models`, then either send `router` + `model` as a direct call (the model must be in the registry, or the pair is skipped as `ModelNotFound`), or give the chain an entry per model and send the chain with `routing.only.models` naming the one wanted |
+| Direct requests | the provider is asked for the model's resolved `api_model_id` (`ModelConfig.api_model_id`, else the registry id) instead of the registry id in `request.model`. `InferenceResponse.model` still reports the registry id | none when `api_model_id` is unset or equals the id. If a direct call only worked because the registry id reached the provider, correct that model's `api_model_id` |
+
+## 0.12.x → 0.14.0 (System One decisions in the executor)
 
 The routing call path is unchanged. This is an orchestrator-crate addition plus one
 **breaking** trait method, and one additive routing field that is source-breaking only for
-exhaustive struct literals.
+exhaustive struct literals. Everything here shipped in 0.13.0 except `ChoiceOrder.kind` and
+`ChoiceOrderKind`, which arrived in 0.14.0.
 
 | Area | Change | Action |
 |---|---|---|

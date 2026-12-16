@@ -1,10 +1,138 @@
 use chrono::{DateTime, Utc};
 
 use crate::store::UsageTotals;
-use crate::types::config::{MeterUnit, Window};
+use crate::types::capability::Capability;
+use crate::types::config::{GatewayConfig, MeterUnit, Window};
 use crate::types::decision::{DecisionContent, DecisionQuestion, DecisionQuestions};
 use crate::types::error::GatewayError;
-use crate::types::request::{MediaAttachment, Payload, RoutingPreferences};
+use crate::types::request::{InferenceRequest, MediaAttachment, Payload, RoutingPreferences};
+
+/// Judge a request before any candidate is looked at.
+///
+/// Every check that can refuse a request without selecting, pricing or calling
+/// anything runs here, in one fixed order, and the first failure is the error
+/// the caller gets. A request wrong in several ways therefore reports the same
+/// fault whichever entry point it came through:
+///
+/// 1. the decision payload is well formed ([`validate_decision_payload`]);
+/// 2. the payload is the kind the capability takes ([`validate_payload_kind`]);
+/// 3. routing carries one ordering ([`validate_routing`]);
+/// 4. a chain request names no model of its own ([`validate_model_pin`]).
+///
+/// `execute` and `execute_stream` each call this once, and it is the only way
+/// to run these checks: they are private to this module, so a check added here
+/// reaches both entry points and none can be added to one alone. Selection
+/// cannot do this work, since it has no way to return an error.
+///
+/// This judges one call. A panel and a consensus do not pass the request they
+/// are handed through it: they build a request for every leg and each leg comes
+/// through `execute`, so a fault the legs share is reported once per leg (a
+/// panel returns it inside each slot), and a field the workflow overwrites,
+/// such as `chain` and `model` on a panel, is never judged. A check that has to
+/// refuse a workflow as a whole, before any leg is built, does not belong here:
+/// it is a call of its own at the top of `execute_panel` or of the consensus.
+/// None exists yet.
+///
+/// Where a new check goes is settled for the 0.17.0 work (gh#239, gh#240,
+/// gh#241): caller identity ahead of everything, so that an anonymous caller's
+/// payload is never compiled or priced; then the four checks above; then
+/// credentials, the output contract and limits. `config` is the snapshot the
+/// call runs on, for the checks that depend on what is configured; none of the
+/// four above reads it.
+pub(super) fn preflight(
+    _config: &GatewayConfig,
+    request: &InferenceRequest,
+) -> Result<(), GatewayError> {
+    validate_decision_payload(&request.payload)?;
+    validate_payload_kind(request)?;
+    validate_routing(request.routing.as_ref())?;
+    validate_model_pin(request)?;
+    Ok(())
+}
+
+/// Refuse a structurally malformed decision payload.
+///
+/// A decision call whose `state` or `questions` break
+/// [`validate_decision`](crate::types::decision::validate_decision) fails
+/// identically on every candidate, so it is rejected once, before selection,
+/// rather than walked down the chain (gh#72 D2). Every other payload passes.
+///
+/// `execute_stream` cannot serve a decision at all, but it refuses a malformed
+/// one all the same: a stream that opens only to end in an error says nothing
+/// about what the caller got wrong.
+fn validate_decision_payload(payload: &Payload) -> Result<(), GatewayError> {
+    if let Payload::Decision {
+        state, questions, ..
+    } = payload
+    {
+        crate::types::decision::validate_decision(state, questions)
+            .map_err(|message| GatewayError::InvalidRequest { message })?;
+    }
+    Ok(())
+}
+
+/// Refuse a payload of the wrong kind for the request's capability.
+///
+/// A capability's adapters are handed one kind of payload, and dispatch cannot
+/// build their request from any other. Left to the walk, the mismatch fails
+/// inside every candidate's attempt as a provider error: it reads as the
+/// providers' fault, it is retried down the chain, and the circuit breaker
+/// counts it against each endpoint, so one caller repeating a malformed request
+/// could open the breakers of a whole chain for everyone else. It is the
+/// caller's mistake and no candidate can serve it, so it is refused here, where
+/// nothing has been selected and nothing is blamed.
+///
+/// A deprecated capability has no payload of its own and passes: dispatch
+/// reports it as `Unsupported`.
+fn validate_payload_kind(request: &InferenceRequest) -> Result<(), GatewayError> {
+    let Some(expected) = payload_kind_for(&request.capability) else {
+        return Ok(());
+    };
+    let got = payload_kind(&request.payload);
+    if got != expected {
+        return Err(GatewayError::InvalidRequest {
+            message: format!(
+                "capability {:?} takes a `{expected}` payload, but the request carries a \
+                 `{got}` payload",
+                request.capability
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The kind of payload `engine::dispatch` converts for `capability`, by its
+/// wire name, or `None` for a capability with no payload and no dispatch route.
+///
+/// Exhaustive (no `_`), like the dispatch match it mirrors, so a new
+/// `Capability` variant has to be given its payload here to compile.
+fn payload_kind_for(capability: &Capability) -> Option<&'static str> {
+    match capability {
+        Capability::TextChat | Capability::TextComplete => Some("chat"),
+        Capability::TextEmbed => Some("embed"),
+        Capability::TextRerank => Some("rerank"),
+        Capability::AudioTranscribe => Some("stt"),
+        Capability::AudioGenerate => Some("tts"),
+        Capability::ImageGenerate => Some("image_generate"),
+        Capability::VideoGenerate => Some("video_generate"),
+        Capability::Decision => Some("decision"),
+        Capability::TextModerate | Capability::ImageEdit | Capability::ImageAnalyze => None,
+    }
+}
+
+/// A payload's kind by its wire name (the `type` tag it serializes under).
+fn payload_kind(payload: &Payload) -> &'static str {
+    match payload {
+        Payload::Chat { .. } => "chat",
+        Payload::Embed { .. } => "embed",
+        Payload::Rerank { .. } => "rerank",
+        Payload::Stt { .. } => "stt",
+        Payload::Tts { .. } => "tts",
+        Payload::ImageGenerate { .. } => "image_generate",
+        Payload::VideoGenerate { .. } => "video_generate",
+        Payload::Decision { .. } => "decision",
+    }
+}
 
 /// Refuse a request that carries TWO orderings.
 ///
@@ -14,16 +142,39 @@ use crate::types::request::{MediaAttachment, Payload, RoutingPreferences};
 /// caller did not ask for, and the one thing a caller can then no longer do is
 /// tell which of its own instructions ran.
 ///
-/// Checked at BOTH entry points (`execute`, `execute_stream`) rather than in
-/// selection, which cannot return an error: rejecting the pair on one path only
-/// would be the same defect as a preference reaching one entry point and not the
-/// other.
-pub(super) fn validate_routing(routing: Option<&RoutingPreferences>) -> Result<(), GatewayError> {
+/// Rejecting the pair on one entry point only would be the same defect as a
+/// preference reaching one entry point and not the other, which is why this runs
+/// in [`preflight`].
+fn validate_routing(routing: Option<&RoutingPreferences>) -> Result<(), GatewayError> {
     let both = routing.is_some_and(|p| p.order.is_some() && p.ranking.is_some());
     if both {
         return Err(GatewayError::InvalidRequest {
             message: "routing carries both `order` (authored) and `ranking` \
                       (measured); send exactly one ordering"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Refuse a request that names a `chain` and a `model` and no `router`.
+///
+/// Such a request walks the chain: the walk selects, prices and records one of
+/// the chain's own candidates, so the `model` beside it could only be sent to
+/// the provider as a model nobody priced or attributed (gh#241 I0). It is
+/// refused whole. To narrow a chain to some of its models use
+/// `routing.only.models`.
+///
+/// With a `router` the same pair is a direct request. Selection resolves
+/// `router` + `model` and never reads the chain, so the model priced is already
+/// the model sent and there is nothing to refuse.
+fn validate_model_pin(request: &InferenceRequest) -> Result<(), GatewayError> {
+    if request.router.is_none() && request.chain.is_some() && request.model.is_some() {
+        return Err(GatewayError::InvalidRequest {
+            message: "request carries both `chain` and `model` and no `router`; a chain \
+                      selects its own model, so send the chain alone (use \
+                      `routing.only.models` to restrict it), or `router` + `model` for a \
+                      direct call"
                 .to_string(),
         });
     }
@@ -636,6 +787,130 @@ mod tests {
     use super::*;
     use crate::skip_reason::SkipReason;
     use crate::types::request::{Message, MessageContent, MessageRole, ToolCall, ToolDefinition};
+
+    /// One payload of every kind.
+    fn a_payload_of_every_kind() -> Vec<Payload> {
+        vec![
+            chat(Vec::new()),
+            Payload::Embed {
+                texts: vec!["hello".into()],
+            },
+            Payload::Rerank {
+                query: "hello".into(),
+                documents: vec!["a".into(), "b".into()],
+                top_n: None,
+            },
+            Payload::Stt {
+                audio: vec![0, 1, 2],
+                language: None,
+                format: "wav".into(),
+            },
+            Payload::Tts {
+                text: "hello".into(),
+                voice: None,
+                speed: None,
+                output_format: crate::types::request::AudioFormat::Mp3,
+            },
+            Payload::ImageGenerate {
+                prompt: "a cat".into(),
+                size: None,
+                quality: None,
+                style: None,
+                n: 1,
+            },
+            Payload::VideoGenerate {
+                prompt: "a cat".into(),
+                duration_secs: None,
+                resolution: None,
+            },
+            Payload::Decision {
+                state: serde_json::json!("a ticket"),
+                questions: DecisionQuestions::from([(
+                    "refund".to_string(),
+                    DecisionQuestion::Noul {
+                        instructions: serde_json::json!("Is this a refund request?"),
+                        criteria: None,
+                    },
+                )]),
+                images: Vec::new(),
+                keep_alive: None,
+            },
+        ]
+    }
+
+    /// The name a payload goes by on the wire: its serde tag.
+    fn wire_kind(payload: &Payload) -> String {
+        serde_json::to_value(payload).expect("a payload serializes")["type"]
+            .as_str()
+            .expect("a payload is tagged by `type`")
+            .to_string()
+    }
+
+    fn request_for(capability: Capability, payload: Payload) -> InferenceRequest {
+        let mut request = crate::engine::tests::chat_request();
+        request.capability = capability;
+        request.payload = payload;
+        request
+    }
+
+    /// Each capability that dispatches takes exactly one kind of payload, the
+    /// one `engine::dispatch` converts for it, and refuses every other kind as
+    /// the caller's mistake, naming both kinds by their wire names.
+    #[test]
+    fn a_capability_takes_its_own_kind_of_payload_and_no_other() {
+        let takes = [
+            (Capability::TextChat, "chat"),
+            (Capability::TextComplete, "chat"),
+            (Capability::TextEmbed, "embed"),
+            (Capability::TextRerank, "rerank"),
+            (Capability::AudioTranscribe, "stt"),
+            (Capability::AudioGenerate, "tts"),
+            (Capability::ImageGenerate, "image_generate"),
+            (Capability::VideoGenerate, "video_generate"),
+            (Capability::Decision, "decision"),
+        ];
+        for (capability, expected) in takes {
+            for payload in a_payload_of_every_kind() {
+                let got = wire_kind(&payload);
+                let result = validate_payload_kind(&request_for(capability.clone(), payload));
+                if got == expected {
+                    assert!(
+                        result.is_ok(),
+                        "{capability:?} must take a `{got}` payload: {result:?}"
+                    );
+                    continue;
+                }
+                match result {
+                    Err(GatewayError::InvalidRequest { message }) => assert!(
+                        message.contains(&format!("`{expected}`"))
+                            && message.contains(&format!("`{got}`")),
+                        "{capability:?} with a `{got}` payload must name both kinds: {message}"
+                    ),
+                    other => panic!(
+                        "{capability:?} must refuse a `{got}` payload as InvalidRequest, \
+                         got {other:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// A deprecated capability has no payload of its own and no dispatch route.
+    /// The check has nothing to compare, so it lets every payload through to
+    /// dispatch, which reports the capability as `Unsupported`.
+    #[test]
+    fn a_capability_with_no_payload_of_its_own_is_left_to_dispatch() {
+        for capability in [
+            Capability::TextModerate,
+            Capability::ImageEdit,
+            Capability::ImageAnalyze,
+        ] {
+            for payload in a_payload_of_every_kind() {
+                let result = validate_payload_kind(&request_for(capability.clone(), payload));
+                assert!(result.is_ok(), "{capability:?}: {result:?}");
+            }
+        }
+    }
 
     #[test]
     fn stream_error_code_names_input_rejected() {

@@ -199,6 +199,15 @@ impl ModelPricing {
         }
         Ok(())
     }
+
+    /// True when no token-denominated rate is non-zero (`input_per_1k`,
+    /// `output_per_1k`, and `cached_input_per_1k` when set). The cost is then
+    /// the flat `per_request` fee and needs no usage.
+    pub fn is_flat(&self) -> bool {
+        self.input_per_1k == 0.0
+            && self.output_per_1k == 0.0
+            && self.cached_input_per_1k.is_none_or(|rate| rate == 0.0)
+    }
 }
 
 /// Optional catalog metadata for a model: free-tier terms plus attribute tags
@@ -1060,6 +1069,27 @@ mod tests {
             bad.validate().is_err(),
             "the rule, not the format, must reject an infinity"
         );
+    }
+
+    #[test]
+    fn pricing_is_flat_only_when_every_token_rate_is_zero() {
+        assert!(pricing(0.0, 0.0, Some(0.04)).is_flat());
+        assert!(
+            pricing(0.0, 0.0, None).is_flat(),
+            "an explicit zero is a flat fee of nothing"
+        );
+        assert!(!pricing(0.0008, 0.0, Some(0.04)).is_flat());
+        assert!(!pricing(0.0, 0.004, None).is_flat());
+
+        let cached = |rate: f64| ModelPricing {
+            cached_input_per_1k: Some(rate),
+            ..pricing(0.0, 0.0, Some(0.04))
+        };
+        assert!(
+            !cached(0.0001).is_flat(),
+            "a cached-read rate is a token rate"
+        );
+        assert!(cached(0.0).is_flat());
     }
 
     /// Serialization is UNCHANGED — a valid pricing round-trips byte-identically.

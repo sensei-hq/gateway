@@ -258,7 +258,9 @@ and budget filtering are **unchanged** — they already key off `Capability`.
 Decision-specific engine behaviour:
 
 - **Validation before selection.** `execute` runs `validate_decision` on a
-  `Payload::Decision` before any candidate is selected. A structural violation — no
+  `Payload::Decision` before any candidate is selected (`execute_stream` runs the same
+  check after its capability check, so a malformed decision payload sent under a chat
+  capability is refused before a stream opens). A structural violation — no
   questions or more than `MAX_DECISION_QUESTIONS` (64), a `choice`/`score` question
   with fewer than `MIN_DECISION_CRITERIA` (2) criteria, a whitespace-only string
   `state` / `instructions` (an empty `{}` or `[]` is valid, as upstream), a blank
