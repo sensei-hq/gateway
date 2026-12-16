@@ -653,6 +653,7 @@ mod tests {
         let gateway_config = GatewayConfig::default();
         let endpoint_health = FakeEndpointHealth;
         let router_health = ConnectionCooldownStore::new();
+        let caller_credentials = crate::selection::CallerCredentialScope::default();
         let ctx = SelectionCtx {
             capability: Capability::TextChat,
             budget: None,
@@ -670,6 +671,7 @@ mod tests {
             router_health: &router_health,
             model_lockout: &store,
             preferences: None,
+            caller_credentials: &caller_credentials,
         };
 
         // Unknown endpoint → Admit.

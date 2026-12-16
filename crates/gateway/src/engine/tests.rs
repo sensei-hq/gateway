@@ -9488,6 +9488,7 @@ pub(super) fn latency_route(gw: &Gateway, config: &GatewayConfig) -> Vec<String>
                 sort: Some(crate::types::request::SortKey::Latency),
                 ..Default::default()
             }),
+            caller_credentials: Default::default(),
         })
         .all_candidates
         .iter()
@@ -9585,6 +9586,7 @@ fn production_selection_reads_the_gateways_live_performance_store() {
             sort: Some(crate::types::request::SortKey::Latency),
             ..Default::default()
         }),
+        caller_credentials: Default::default(),
     };
     let route = || -> Vec<String> {
         gw.selection_service(&config)
@@ -9681,6 +9683,7 @@ pub(super) fn priced_chain_criteria() -> SelectionCriteria {
         // No `sort` ⇒ the weighted default, the one strategy that produces
         // weights at all.
         preferences: None,
+        caller_credentials: Default::default(),
     }
 }
 

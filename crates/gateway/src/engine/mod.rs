@@ -275,6 +275,7 @@ impl Gateway {
             // reached the `RoutingPolicyGate` and no `sort` selected anything.
             // Pinned by `tests::a_requests_routing_preferences_reach_selection`.
             preferences: request.routing.clone(),
+            caller_credentials: Default::default(),
         }
     }
 

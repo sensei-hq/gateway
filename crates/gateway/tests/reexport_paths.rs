@@ -14,6 +14,7 @@ use gateway::types::cost::{Cost, CostEstimate, TokenUsage};
 use gateway::types::cost::{Attribution, CostBasis};
 // gh#240: whose credential an attempt presented, as an attempt and a ledger row
 // record it.
+use gateway::selection::CallerCredentialScope;
 use gateway::types::credential::{CredentialPolicy, CredentialSource};
 use gateway::types::decision::{
     DecisionAnswer, DecisionAnswers, DecisionQuestion, DecisionQuestions, NoulCriteria,

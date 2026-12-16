@@ -1246,6 +1246,7 @@ mod tests {
         let rc = router();
         let cfg = crate::types::config::GatewayConfig::default();
         let health = NeverOpen;
+        let caller_credentials = crate::selection::CallerCredentialScope::default();
         crate::gates::context_window::ContextWindowGate.evaluate(
             &crate::gates::CandidateView {
                 model: "some-model",
@@ -1272,6 +1273,7 @@ mod tests {
                 router_health: &NeverCooling,
                 model_lockout: &NeverLocked,
                 preferences: None,
+                caller_credentials: &caller_credentials,
             },
         )
     }
