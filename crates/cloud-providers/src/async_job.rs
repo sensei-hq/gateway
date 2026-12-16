@@ -75,6 +75,14 @@ pub trait JobStatus: Sized {
 ///
 /// `check_status` returns `Ok(Some(result))` when done, `Ok(None)` when still
 /// processing, or `Err` on failure.
+///
+/// A throttled poll (`GatewayError::RateLimit`) is not a failure of the job: the provider
+/// accepted it and it is still running, so the poll is asked again after the wait
+/// [`throttle_wait`] allows. Only a throttle whose wait does not fit in what is left of
+/// `max_wait` is returned, so a poll that is throttled until the budget is spent ends as
+/// that `RateLimit` and not as a `Timeout`. Returning it earlier would abandon a job the
+/// provider bills for, and the gateway answers a `RateLimit` by starting the job again on
+/// its next candidate. Every other `Err` ends the wait at once.
 pub async fn poll_until_complete<T, F, Fut>(
     config: &JobConfig,
     mut check_status: F,
@@ -84,35 +92,81 @@ where
     Fut: std::future::Future<Output = Result<Option<T>, GatewayError>>,
 {
     let start = std::time::Instant::now();
+    // The throttle the last poll was answered with, while it is the latest answer. A
+    // wait that fitted the budget can still overrun it by the sleep's own slack, and
+    // what stopped the job then is the throttle, not a job that ran too long.
+    let mut throttled: Option<GatewayError> = None;
     loop {
         if start.elapsed() > config.max_wait {
-            return Err(GatewayError::Timeout {
+            return Err(throttled.unwrap_or_else(|| GatewayError::Timeout {
                 adapter: "video".into(),
                 model: String::new(),
                 duration_ms: start.elapsed().as_millis() as u64,
-            });
+            }));
         }
-        match check_status().await? {
-            Some(result) => return Ok(result),
-            None => tokio::time::sleep(config.poll_interval).await,
+        match check_status().await {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => {
+                throttled = None;
+                tokio::time::sleep(config.poll_interval).await;
+            }
+            Err(refused) => match throttle_wait(config, start, &refused) {
+                Some(wait) => {
+                    tokio::time::sleep(wait).await;
+                    throttled = Some(refused);
+                }
+                None => return Err(refused),
+            },
         }
     }
 }
 
-/// Make one request of an accepted job, such as fetching its result.
+/// Make one request of an accepted job, such as fetching its result, asking again when
+/// the provider throttles it.
 ///
 /// `started` is when the job's wait began and `config.max_wait` is counted from it, so the
-/// request shares the budget the poll loop ran under.
+/// request shares the budget the poll loop ran under. A throttle is waited out as in
+/// [`poll_until_complete`]; any other outcome is returned as it is.
 pub async fn retry_while_throttled<T, F, Fut>(
-    _config: &JobConfig,
-    _started: std::time::Instant,
+    config: &JobConfig,
+    started: std::time::Instant,
     mut request: F,
 ) -> Result<T, GatewayError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, GatewayError>>,
 {
-    request().await
+    loop {
+        match request().await {
+            Err(refused) => match throttle_wait(config, started, &refused) {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => return Err(refused),
+            },
+            answered => return answered,
+        }
+    }
+}
+
+/// How long to wait before asking again after `refused`, or `None` when it must be
+/// returned to the caller.
+///
+/// Only a throttle is waited out. The wait is the provider's `Retry-After` and never
+/// less than the poll interval. `None` when that wait would end after `max_wait`,
+/// counted from `started`: no request could follow it, so sleeping would only delay the
+/// same `RateLimit`.
+fn throttle_wait(
+    config: &JobConfig,
+    started: std::time::Instant,
+    refused: &GatewayError,
+) -> Option<Duration> {
+    let GatewayError::RateLimit { retry_after_ms, .. } = refused else {
+        return None;
+    };
+    let asked = retry_after_ms
+        .map(Duration::from_millis)
+        .unwrap_or_default();
+    let wait = asked.max(config.poll_interval);
+    (started.elapsed().saturating_add(wait) <= config.max_wait).then_some(wait)
 }
 
 #[cfg(test)]

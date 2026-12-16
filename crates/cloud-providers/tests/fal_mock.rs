@@ -12,6 +12,9 @@
 //!     status poll, result fetch) is mapped like every other adapter's:
 //!     401 is `Authentication`, 429 is `RateLimit`, and any other code is
 //!     a `ProviderError` carrying the status.
+//!   * A 429 on the status poll or the result fetch is waited out when
+//!     the wait fits in the job's budget (`timeout_ms`), and returned
+//!     only when it does not: the job was accepted and is billed.
 //!   * The poll endpoint must return a terminal status
 //!     ("COMPLETED"/"FAILED") on the FIRST response, because
 //!     `JobConfig::default()` uses a 3-second poll interval and a

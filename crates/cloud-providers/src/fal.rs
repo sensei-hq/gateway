@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::async_job::{JobConfig, poll_until_complete};
+use crate::async_job::{JobConfig, poll_until_complete, retry_while_throttled};
 use crate::base::{build_client, error_from_response};
 use kernel::types::config::RouterConfig;
 use kernel::types::error::GatewayError;
@@ -71,6 +71,33 @@ fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
 
 fn base_url(config: &RouterConfig) -> &str {
     crate::base::base_url_or(config, BASE_URL)
+}
+
+/// Fetch the result of a job whose status poll reported it complete.
+///
+/// A refused fetch is mapped like the submit and the poll. A throttled one is asked again
+/// inside the budget the job `started` under: the job is finished and paid for, and
+/// returning the 429 would discard it.
+async fn fetch_result(
+    client: &Client,
+    result_url: &str,
+    auth_header: &str,
+    job_config: &JobConfig,
+    started: std::time::Instant,
+) -> Result<reqwest::Response, GatewayError> {
+    retry_while_throttled(job_config, started, || async {
+        let resp = client
+            .get(result_url)
+            .header("Authorization", auth_header)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(error_from_response("fal", resp).await);
+        }
+        Ok(resp)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -154,6 +181,7 @@ impl kernel::adapters::capability::ImageModel for FalAdapter {
         let job_config = JobConfig::from_config(config);
         let client = &self.client;
         let auth_ref = &auth_header;
+        let started = std::time::Instant::now();
 
         poll_until_complete(&job_config, || async {
             let resp = client
@@ -186,16 +214,7 @@ impl kernel::adapters::capability::ImageModel for FalAdapter {
         .await?;
 
         let result_url = format!("{url_base}/requests/{request_id}");
-        let resp = self
-            .client
-            .get(&result_url)
-            .header("Authorization", &auth_header)
-            .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            return Err(error_from_response("fal", resp).await);
-        }
+        let resp = fetch_result(client, &result_url, auth_ref, &job_config, started).await?;
 
         let result: FalImageResult =
             resp.json().await.map_err(|e| GatewayError::ProviderError {
@@ -271,6 +290,7 @@ impl kernel::adapters::capability::VideoModel for FalAdapter {
         let job_config = JobConfig::from_config(config);
         let client = &self.client;
         let auth_ref = &auth_header;
+        let started = std::time::Instant::now();
 
         poll_until_complete(&job_config, || async {
             let resp = client
@@ -304,16 +324,7 @@ impl kernel::adapters::capability::VideoModel for FalAdapter {
 
         // 3. Fetch result
         let result_url = format!("{url_base}/requests/{request_id}");
-        let resp = self
-            .client
-            .get(&result_url)
-            .header("Authorization", &auth_header)
-            .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            return Err(error_from_response("fal", resp).await);
-        }
+        let resp = fetch_result(client, &result_url, auth_ref, &job_config, started).await?;
 
         let result: FalResultResponse =
             resp.json().await.map_err(|e| GatewayError::ProviderError {

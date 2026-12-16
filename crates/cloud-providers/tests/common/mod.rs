@@ -24,6 +24,10 @@ use kernel::types::error::GatewayError;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+/// The `timeout_ms` of every fixture router, which an async-job adapter also reads as the
+/// longest it waits for a job.
+const ROUTER_TIMEOUT_MS: u64 = 5000;
+
 /// `RouterConfig` with a literal `api_key` so `resolve_api_key` returns it
 /// directly (no env var involved). This exact shape is the default fixture
 /// for every provider mock test.
@@ -35,7 +39,7 @@ pub fn router_config(url: &str) -> RouterConfig {
         bearer_token: None,
         api_key_env: None,
         enabled: true,
-        timeout_ms: Some(5000),
+        timeout_ms: Some(ROUTER_TIMEOUT_MS),
         headers: HashMap::new(),
     }
 }
@@ -51,7 +55,7 @@ pub fn router_config_missing_key(url: &str) -> RouterConfig {
         bearer_token: None,
         api_key_env: None,
         enabled: true,
-        timeout_ms: Some(5000),
+        timeout_ms: Some(ROUTER_TIMEOUT_MS),
         headers: HashMap::new(),
     }
 }
@@ -96,7 +100,13 @@ pub async fn mount_status_json(
 pub const STATUS_TABLE: [u16; 6] = [400, 401, 402, 403, 429, 500];
 
 /// What a mocked 429 puts in `Retry-After`, in seconds.
+///
+/// Longer than [`ROUTER_TIMEOUT_MS`] on purpose. An async-job adapter waits out a
+/// throttled poll when the wait fits in the job's budget and returns the `RateLimit` only
+/// when it does not, so a shorter value would turn a poll leg's 429 row into a wait and a
+/// second poll.
 const RETRY_AFTER_SECS: u64 = 7;
+const _: () = assert!(RETRY_AFTER_SECS * 1000 > ROUTER_TIMEOUT_MS);
 
 /// The body a mocked non-success response carries, so a row can check it survives as the
 /// error message.

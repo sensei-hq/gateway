@@ -73,6 +73,18 @@ carries its own copy, so bump both together.
   - a 402 or 403 on a poll locks the endpoint as one on a submit already did;
   - a 4xx on a poll no longer counts against the endpoint's circuit breaker.
 
+  A 429 on a poll, or on fal's result fetch, is waited out before it is returned. The
+  provider has accepted the job and bills for it, and the gateway answers a `RateLimit` by
+  moving to its next candidate, which would start a second one. The adapter waits for
+  `Retry-After` (never less than the poll interval) and asks again, inside the router's
+  `timeout_ms`. It returns the `RateLimit` only when that wait does not fit in what is left
+  of `timeout_ms`, and a poll throttled until then ends as that `RateLimit`, not as a
+  `Timeout`. An adapter of your own built on `cloud_providers::async_job::poll_until_complete`
+  gets the same wait, and the new `async_job::retry_while_throttled` gives it to one request
+  of an accepted job. Every other refused poll (a 401, 402, 403 or 5xx) ends the job on the
+  first answer, as it always has. A job given up this way is not cancelled at the provider,
+  and a candidate the walk moves on to submits it again.
+
   A job that ends in a failure state, and a poll body that cannot be parsed, are not HTTP
   failures: they are still a `ProviderError` with no status.
 
