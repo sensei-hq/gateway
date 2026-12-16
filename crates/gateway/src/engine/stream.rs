@@ -366,6 +366,19 @@ impl super::Gateway {
                                 }
                             }
                             Err(e) => {
+                                // Sanitize before anything records, logs or
+                                // yields this error (gh#240 S5): the third
+                                // sanitize site, beside `dispatch_capability`
+                                // and `dispatch_chat_stream`. The attempt's
+                                // auth was consumed opening the stream, so it
+                                // is resolved again from the same inputs.
+                                let e = match super::credential::AttemptAuth::resolve(
+                                    &request,
+                                    candidate,
+                                ) {
+                                    Ok(auth) => auth.sanitize(e),
+                                    Err(_) => e,
+                                };
                                 // A stream that dies after first byte is a FAILURE, and
                                 // the recorders have to hear about it. Before SP-ROUTE-1
                                 // this path returned silently while the acquisition
