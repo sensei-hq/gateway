@@ -1179,6 +1179,7 @@ mod pricing_tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: Some(RoutingPreferences {
                 sort: Some(SortKey::Price),
                 ..Default::default()

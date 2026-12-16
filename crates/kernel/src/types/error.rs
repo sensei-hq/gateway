@@ -22,6 +22,9 @@ pub enum HumanAction {
     /// spending at all — the window is a property of the model, not of the cap. Rendering
     /// them alike would send an operator to the wrong lever.
     UseLargerContextWindow,
+    /// The request requires a caller credential and none was supplied for a
+    /// candidate's router (gh#240).
+    ProvideCredential,
 }
 
 /// The remedy as a sentence an operator can act on, because a `Debug`-rendered
@@ -40,6 +43,7 @@ impl std::fmt::Display for HumanAction {
             HumanAction::UseLargerContextWindow => {
                 "route to a model with a larger context window, or send less"
             }
+            HumanAction::ProvideCredential => "supply the caller credential",
         })
     }
 }
@@ -394,6 +398,14 @@ mod tests {
     /// plausible source defect breaks it. The defect that IS plausible is a `Display`
     /// arm that points the operator at the wrong lever — writing "raise the budget" for
     /// a window problem — and this reddens on exactly that.
+    #[test]
+    fn provide_credential_names_the_remedy_exactly() {
+        assert_eq!(
+            HumanAction::ProvideCredential.to_string(),
+            "supply the caller's provider credential"
+        );
+    }
+
     #[test]
     fn use_larger_context_window_renders_a_different_remedy_from_raise_budget() {
         let window = HumanAction::UseLargerContextWindow.to_string();

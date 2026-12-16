@@ -138,6 +138,7 @@ async fn truncated_laya_falls_back(fallback_triggers: Vec<FallbackTrigger>) {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,

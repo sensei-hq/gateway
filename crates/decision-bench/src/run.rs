@@ -482,6 +482,7 @@ pub fn request_for(case: &Case, m: &ModelSpec) -> InferenceRequest {
         consensus: None,
         allow_fallback: false,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,

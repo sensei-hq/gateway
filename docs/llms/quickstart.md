@@ -80,6 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         consensus: None,        // not a consensus workflow request
         allow_fallback: true,   // walk the fallback chain on error
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,          // no per-request provider routing preferences
     };
 
@@ -104,6 +105,7 @@ let req = InferenceRequest {
     panel: None, consensus: None,
     allow_fallback: true,
     credentials: Default::default(),
+    credential_policy: Default::default(),
     routing: None,
 };
 let resp = gateway.execute(&req).await?;

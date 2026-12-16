@@ -398,6 +398,7 @@ let req = InferenceRequest {
     budget: None, auth: None, panel: None, consensus: None,
     allow_fallback: true,
     credentials: Default::default(),
+    credential_policy: Default::default(),
     routing: None,
 };
 

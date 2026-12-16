@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use super::capability::Capability;
 use super::cost::{Cost, CostEstimate, TokenUsage};
+use super::credential::CredentialPolicy;
 use super::io::FinishReason;
 use super::trace::{Attempt, RoutingDecision};
 
@@ -753,6 +754,14 @@ pub struct InferenceRequest {
     /// tenant-agnostic. Redacted in `Debug`.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub credentials: HashMap<String, String>,
+    /// What to do for a candidate whose router has no entry in `credentials`
+    /// (gh#240). The default keeps the pre-gh#240 behaviour: the router's own
+    /// credential serves the attempt.
+    #[serde(
+        default,
+        skip_serializing_if = "CredentialPolicy::is_operator_fallback"
+    )]
+    pub credential_policy: CredentialPolicy,
     /// Per-request provider-routing preferences (SP-ROUTE-1). `None` ⇒ the
     /// default strategy; the wire format is byte-identical to before this slice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1049,6 +1058,7 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: HashMap::new(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
@@ -1099,6 +1109,7 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: HashMap::new(),
+            credential_policy: Default::default(),
             routing: Some(RoutingPreferences {
                 sort: Some(SortKey::Latency),
                 ..Default::default()
@@ -1123,6 +1134,7 @@ mod tests {
             "correlation_id",
             "allow_fallback",
             "credentials",
+            "credential_policy",
         ] {
             // Match on the `debug_struct` separator (`"field: "`), not the bare
             // name — a bare-name match is satisfied by an unrelated field whose
@@ -1139,6 +1151,50 @@ mod tests {
             dbg.contains("Latency"),
             "routing value must be visible: {dbg}"
         );
+    }
+
+    #[test]
+    fn credential_policy_defaults_to_operator_fallback_and_is_absent_from_the_wire() {
+        let req = InferenceRequest {
+            capability: Capability::TextChat,
+            model: None,
+            router: None,
+            chain: None,
+            payload: Payload::Chat {
+                messages: Vec::new(),
+                system: None,
+                max_tokens: None,
+                temperature: None,
+                tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
+                cacheable: false,
+                thinking: None,
+            },
+            budget: None,
+            auth: None,
+            panel: None,
+            consensus: None,
+            allow_fallback: true,
+            credentials: HashMap::new(),
+            credential_policy: Default::default(),
+            routing: None,
+            correlation_id: None,
+            timeout_ms: None,
+            session_id: None,
+            project_id: None,
+        };
+        assert_eq!(req.credential_policy, CredentialPolicy::OperatorFallback);
+        let wire = serde_json::to_string(&req).unwrap();
+        assert!(
+            !wire.contains("credential_policy"),
+            "the default policy must not change the wire shape: {wire}"
+        );
+        let back: InferenceRequest = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back.credential_policy, CredentialPolicy::OperatorFallback);
     }
 
     #[test]
@@ -1168,6 +1224,7 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
@@ -1209,6 +1266,7 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
@@ -1246,6 +1304,7 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
@@ -1717,6 +1776,7 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
@@ -1761,6 +1821,7 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
@@ -1889,6 +1950,7 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
@@ -2022,6 +2084,7 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
@@ -2388,6 +2451,7 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
@@ -2471,6 +2535,7 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
