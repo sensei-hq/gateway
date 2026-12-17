@@ -7,9 +7,9 @@
 //! beside `decision_tests.rs`, declared in `engine/mod.rs`.
 
 use super::tests::{
-    FakeProbe, FakeStreamer, QuotaCall, RecordingStore, UsageAdapter, chat_request, collect_stream,
-    gw_from, priced_chat_request, priced_gateway_config, register_chat_err, requests_per_day,
-    test_config_with_noop,
+    CountingOkAdapter, FakeProbe, FakeStreamer, QuotaCall, RecordingStore, SoftOnlyStore,
+    UsageAdapter, chat_request, collect_stream, gw_from, priced_chat_request,
+    priced_gateway_config, register_chat_err, requests_per_day, test_config_with_noop,
 };
 use super::*;
 use crate::types::config::{MeterUnit, TierConstraints, Window};
@@ -333,4 +333,107 @@ async fn a_quota_refusal_reports_the_key_and_what_the_call_asked_for() {
         }
         other => panic!("expected QuotaExceeded, got {other:?}"),
     }
+}
+
+/// A one-milli-a-day dollar cap, for the soft-store refusal tests.
+fn dollar_per_day(limit: u64) -> Vec<QuotaLimit> {
+    vec![QuotaLimit {
+        unit: MeterUnit::CostUsdMillis,
+        window: Window::Day,
+        limit,
+    }]
+}
+
+/// gh#241 S12: a dollar cap on a store that does not HOLD reservations
+/// is refused (InvalidConfig) at both entry points, before any
+/// provider call — the soft check would let concurrent calls jointly
+/// overshoot it (S14's negative control proves the same shape).
+#[tokio::test]
+async fn a_dollar_limit_on_a_soft_store_is_refused() {
+    let mut config = priced_gateway_config();
+    config.constraints.tiers.insert(
+        "free".to_string(),
+        TierConstraints {
+            quota: dollar_per_day(1_000_000),
+            per_capability: HashMap::new(),
+        },
+    );
+    config.constraints.default = None;
+    let soft: Arc<dyn crate::store::GatewayStore> = Arc::new(SoftOnlyStore(Arc::new(
+        crate::store::InMemoryStore::default(),
+    )));
+    let gw = gw_from(config).with_store(soft);
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: hits.clone(),
+        }))
+        .await;
+
+    let mut req = priced_chat_request();
+    req.session_id = Some(Uuid::new_v4());
+    req.auth = Some(AuthContext {
+        subject_id: Uuid::new_v4(),
+        tier: Some("free".to_string()),
+    });
+
+    let err = gw
+        .execute(&req)
+        .await
+        .expect_err("dollar cap on a soft store");
+    assert!(
+        matches!(err, GatewayError::InvalidConfig(_)),
+        "execute: got {err:?}"
+    );
+    match gw.execute_stream(&req).await {
+        Ok(_) => panic!("execute_stream: dollar cap on a soft store must refuse"),
+        Err(e) => assert!(
+            matches!(e, GatewayError::InvalidConfig(_)),
+            "execute_stream: got {e:?}"
+        ),
+    }
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "zero adapter calls"
+    );
+}
+
+/// gh#241 S12: the refusal is dollar-shaped, not store-shaped — a
+/// requests cap on the same soft store keeps the existing soft
+/// behaviour and serves.
+#[tokio::test]
+async fn a_requests_limit_on_a_soft_store_still_works() {
+    let mut config = priced_gateway_config();
+    config.constraints.tiers.insert(
+        "free".to_string(),
+        TierConstraints {
+            quota: requests_per_day(5),
+            per_capability: HashMap::new(),
+        },
+    );
+    config.constraints.default = None;
+    let soft: Arc<dyn crate::store::GatewayStore> = Arc::new(SoftOnlyStore(Arc::new(
+        crate::store::InMemoryStore::default(),
+    )));
+    let gw = gw_from(config).with_store(soft);
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: hits.clone(),
+        }))
+        .await;
+
+    let mut req = priced_chat_request();
+    req.session_id = Some(Uuid::new_v4());
+    req.auth = Some(AuthContext {
+        subject_id: Uuid::new_v4(),
+        tier: Some("free".to_string()),
+    });
+    gw.execute(&req)
+        .await
+        .expect("requests cap on a soft store serves");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

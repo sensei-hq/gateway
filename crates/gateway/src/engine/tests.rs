@@ -1646,6 +1646,63 @@ fn try_new_with_store_accepts_no_quota_without_a_store() {
 }
 
 #[test]
+fn try_new_with_store_refuses_a_dollar_tier_on_a_soft_store() {
+    // gh#241 S12: a dollar cap needs a store that holds reservations;
+    // the checked construction refuses the pairing up front.
+    let mut config = test_config_with_noop();
+    config.constraints = ConstraintsConfig {
+        tiers: HashMap::new(),
+        default: Some(TierConstraints {
+            quota: vec![QuotaLimit {
+                unit: crate::types::config::MeterUnit::CostUsdMillis,
+                window: crate::types::config::Window::Day,
+                limit: 1_000_000,
+            }],
+            per_capability: HashMap::new(),
+        }),
+    };
+    let soft: Arc<dyn crate::store::GatewayStore> =
+        Arc::new(SoftOnlyStore(Arc::new(InMemoryStore::default())));
+    let err = match Gateway::try_new_with_store(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        Some(soft),
+    ) {
+        Ok(_) => panic!("a dollar tier on a soft store must fail construction"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, GatewayError::InvalidConfig(_)),
+        "expected InvalidConfig, got {err:?}"
+    );
+}
+
+#[test]
+fn try_new_with_store_accepts_a_dollar_tier_on_a_holding_store() {
+    let mut config = test_config_with_noop();
+    config.constraints = ConstraintsConfig {
+        tiers: HashMap::new(),
+        default: Some(TierConstraints {
+            quota: vec![QuotaLimit {
+                unit: crate::types::config::MeterUnit::CostUsdMillis,
+                window: crate::types::config::Window::Day,
+                limit: 1_000_000,
+            }],
+            per_capability: HashMap::new(),
+        }),
+    };
+    let holding: Arc<dyn crate::store::GatewayStore> = Arc::new(InMemoryStore::default());
+    Gateway::try_new_with_store(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        Some(holding),
+    )
+    .expect("a dollar tier on a holding store is accepted");
+}
+
+#[test]
 fn try_new_with_store_accepts_quota_constraints_with_a_store() {
     let mut config = test_config_with_noop();
     config.constraints = ConstraintsConfig {
