@@ -35,6 +35,10 @@ chrono = { version = "0.4", features = ["serde"] }
 cloud-providers = { package = "sensei-cloud-providers", path = "../cloud-providers", optional = true }
 futures = "0.3"
 kernel = { package = "sensei-kernel", path = "../kernel" }
+# gh#239 S4: JSON Schema validation of structured replies. Defaults
+# off so no HTTP/file retrieval is compiled into normal builds; the
+# gateway installs a deny-all retriever regardless (see structured.rs).
+jsonschema = { version = "0.48", default-features = false }
 local-engine = { package = "sensei-local-engine", path = "../local-engine", optional = true }
 pin-project-lite = "0.2"
 serde = { version = "1", features = ["derive"] }
@@ -47,5 +51,10 @@ tiktoken = "=5.1.0"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+# gh#239 S4: test builds enable jsonschema's resolvers so the
+# external-refusal tests run against the worst-case feature graph an
+# embedding consumer could produce. Resolver 2 keeps these out of
+# normal builds.
+jsonschema = { version = "0.48", default-features = false, features = ["resolve-http", "resolve-file", "tls-aws-lc-rs"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 wiremock = "0.6"

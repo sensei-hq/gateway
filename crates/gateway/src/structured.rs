@@ -16,6 +16,9 @@
 // contract is exercised by this module's tests only.
 #![allow(dead_code)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use kernel::types::error::GatewayError;
 use kernel::types::io::FinishReason;
 use kernel::types::request::{Payload, ResponseFormat};
@@ -84,9 +87,45 @@ impl std::fmt::Display for StructuredOutputFailure {
 
 impl std::error::Error for StructuredOutputFailure {}
 
+/// Most violations a rejection reports; `total` still counts all.
+const MAX_VIOLATIONS: usize = 8;
+
+/// Fixed refusal for a schema that reaches outside itself. Produced
+/// only when the gateway's own deny-all retriever refused a fetch.
+const EXTERNAL_REF_MESSAGE: &str =
+    "response_format schema references an external schema, which is refused";
+
+/// Builds the `InvalidRequest` message for a schema that does not
+/// compile: the keyword and schema location only, never the error's
+/// `Display` (which can echo schema or instance values).
+fn invalid_schema_message(schema_path: &str, keyword: &str) -> String {
+    if schema_path.is_empty() {
+        format!("response_format schema is not a valid JSON Schema ({keyword})")
+    } else {
+        format!("response_format schema is not a valid JSON Schema at {schema_path} ({keyword})")
+    }
+}
+
+/// A retriever that refuses every fetch. The flag records that it was
+/// invoked so `for_payload` can choose the fixed external-reference
+/// message only when this retriever — not some other failure —
+/// refused.
+struct DenyRetriever {
+    invoked: Arc<AtomicBool>,
+}
+
+impl jsonschema::Retrieve for DenyRetriever {
+    fn retrieve(
+        &self,
+        uri: &jsonschema::Uri<String>,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        self.invoked.store(true, Ordering::SeqCst);
+        Err(format!("external schema retrieval refused: {}", uri.as_str()).into())
+    }
+}
+
 /// What a reply must satisfy, compiled from the request's
-/// `response_format`. Parse level only until gh#239 S4 adds schema
-/// conformance.
+/// `response_format`.
 pub(crate) struct OutputContract {
     kind: ContractKind,
 }
@@ -98,17 +137,16 @@ impl std::fmt::Debug for OutputContract {
                 "kind",
                 &match self.kind {
                     ContractKind::JsonObject => "json_object",
-                    ContractKind::JsonSchema => "json_schema",
+                    ContractKind::JsonSchema { .. } => "json_schema",
                 },
             )
             .finish()
     }
 }
 
-#[derive(Clone)]
 enum ContractKind {
     JsonObject,
-    JsonSchema,
+    JsonSchema { validator: jsonschema::Validator },
 }
 
 impl OutputContract {
@@ -125,9 +163,29 @@ impl OutputContract {
             Some(ResponseFormat::JsonObject) => Some(Self {
                 kind: ContractKind::JsonObject,
             }),
-            Some(ResponseFormat::JsonSchema { .. }) => Some(Self {
-                kind: ContractKind::JsonSchema,
-            }),
+            Some(ResponseFormat::JsonSchema { schema, .. }) => {
+                let invoked = Arc::new(AtomicBool::new(false));
+                let retriever = DenyRetriever {
+                    invoked: invoked.clone(),
+                };
+                let built = jsonschema::options()
+                    .with_retriever(retriever)
+                    .with_pattern_options(jsonschema::PatternOptions::regex())
+                    .build(schema);
+                match built {
+                    Ok(validator) => Some(Self {
+                        kind: ContractKind::JsonSchema { validator },
+                    }),
+                    Err(e) => {
+                        let message = if invoked.load(Ordering::SeqCst) {
+                            EXTERNAL_REF_MESSAGE.to_string()
+                        } else {
+                            invalid_schema_message(e.schema_path().as_str(), e.kind().keyword())
+                        };
+                        return Err(GatewayError::InvalidRequest { message });
+                    }
+                }
+            }
         })
     }
 
@@ -151,14 +209,32 @@ impl OutputContract {
                 });
             }
         };
-        // Parse level (S3): a JsonSchema contract only requires one
-        // JSON document; S4 adds conformance. JsonObject requires the
-        // document to be an object on every provider.
-        if matches!(self.kind, ContractKind::JsonObject) && !value.is_object() {
-            return Err(StructuredOutputFailure::SchemaMismatch {
-                violations: vec![SchemaViolation::new("/type")],
-                total: 1,
-            });
+        match &self.kind {
+            ContractKind::JsonObject => {
+                // `JsonObject` means a JSON object on every provider.
+                if !value.is_object() {
+                    return Err(StructuredOutputFailure::SchemaMismatch {
+                        violations: vec![SchemaViolation::new("/type")],
+                        total: 1,
+                    });
+                }
+            }
+            ContractKind::JsonSchema { validator } => {
+                // Violations come from schema_path() only —
+                // instance_path() is built from the reply's own keys
+                // and would leak model-generated text.
+                let mut violations = Vec::new();
+                let mut total = 0usize;
+                for error in validator.iter_errors(&value) {
+                    total += 1;
+                    if violations.len() < MAX_VIOLATIONS {
+                        violations.push(SchemaViolation::new(error.schema_path().as_str()));
+                    }
+                }
+                if total > 0 {
+                    return Err(StructuredOutputFailure::SchemaMismatch { violations, total });
+                }
+            }
         }
         Ok(())
     }
