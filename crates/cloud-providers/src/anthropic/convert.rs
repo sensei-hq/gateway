@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use kernel::types::cost::TokenUsage;
 use kernel::types::io::ChatRequest;
 use kernel::types::request::{
-    MediaAttachment, MediaSource, MessageContent, StreamingToolCall, ThinkingConfig, ToolCall,
-    ToolChoice, ToolDefinition,
+    MediaAttachment, MediaSource, MessageContent, ResponseFormat, StreamingToolCall,
+    ThinkingConfig, ToolCall, ToolChoice, ToolDefinition,
 };
 
 // ---------------------------------------------------------------------------
@@ -58,6 +58,19 @@ pub(super) struct AnthropicThinking {
     #[serde(rename = "type")]
     thinking_type: &'static str, // always "enabled" for now
     budget_tokens: u32,
+}
+
+/// Gateway `response_format` → Anthropic `output_config` wire value
+/// (gh#239 S8). `JsonSchema` maps to Anthropic's native
+/// `output_config.format` (`{"type": "json_schema", "schema": …}` —
+/// no `name`/`strict` keys, which Anthropic does not take);
+/// `JsonObject` has no Anthropic equivalent and is refused with the
+/// `what` the caller surfaces as `Unsupported`.
+#[allow(dead_code)] // wired into chat/chat_stream by the S8 green commit
+pub(super) fn to_anthropic_output_config(
+    _rf: Option<&ResponseFormat>,
+) -> Result<Option<serde_json::Value>, &'static str> {
+    Ok(None)
 }
 
 /// Gateway `ThinkingConfig` → Anthropic `thinking` wire value (gh#203).
@@ -1422,5 +1435,34 @@ mod tests {
         let calls = extract_tool_calls(&resp.content);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "get_weather");
+    }
+
+    #[test]
+    fn json_schema_becomes_output_config_format() {
+        let schema = serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}});
+        let rf = ResponseFormat::JsonSchema {
+            name: "test".to_string(),
+            schema: schema.clone(),
+            strict: true,
+        };
+        let out = to_anthropic_output_config(Some(&rf)).expect("JsonSchema maps");
+        assert_eq!(
+            out,
+            Some(serde_json::json!({
+                "format": {"type": "json_schema", "schema": schema}
+            }))
+        );
+    }
+
+    #[test]
+    fn json_object_has_no_anthropic_equivalent() {
+        let err = to_anthropic_output_config(Some(&ResponseFormat::JsonObject))
+            .expect_err("JsonObject refused");
+        assert_eq!(err, "response_format json_object");
+    }
+
+    #[test]
+    fn no_response_format_serializes_no_output_config() {
+        assert_eq!(to_anthropic_output_config(None).expect("None maps"), None);
     }
 }

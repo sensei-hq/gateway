@@ -100,8 +100,9 @@ async fn openai_forwards_schema_tool_choice_and_sampling() {
     assert_eq!(body["seed"], 7);
 }
 
-/// Anthropic cannot honor a JSON schema — it must reject with `Unsupported`
-/// (not silently return unstructured text), so fallback can proceed.
+/// Anthropic has no `JsonObject` equivalent — it must reject with
+/// `Unsupported` before any HTTP call, so fallback can proceed
+/// (gh#239 S8).
 #[tokio::test]
 async fn anthropic_rejects_response_format_explicitly() {
     let server = MockServer::start().await;
@@ -117,8 +118,229 @@ async fn anthropic_rejects_response_format_explicitly() {
     match err {
         GatewayError::Unsupported { adapter, what } => {
             assert_eq!(adapter, "anthropic");
-            assert_eq!(what, "response_format");
+            assert_eq!(what, "response_format json_object");
         }
         other => panic!("expected Unsupported, got {other:?}"),
+    }
+    let received = server.received_requests().await.expect("wiremock requests");
+    assert_eq!(received.len(), 0, "rejection must precede any HTTP call");
+}
+
+fn anthropic_reply() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-4-5-20250414",
+        "content": [{"type": "text", "text": "{}"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 3, "output_tokens": 1}
+    }))
+}
+
+fn router_with(url: &str, api_key: &str, headers: HashMap<String, String>) -> RouterConfig {
+    RouterConfig {
+        adapter: None,
+        url: url.to_string(),
+        api_key_env: None,
+        api_key: Some(api_key.to_string()),
+        bearer_token: None,
+        enabled: true,
+        timeout_ms: None,
+        headers,
+    }
+}
+
+fn schema_req(schema: serde_json::Value, strict: bool) -> ChatRequest {
+    let mut req = base_req();
+    req.response_format = Some(ResponseFormat::JsonSchema {
+        name: "answer".to_string(),
+        schema,
+        strict,
+    });
+    req
+}
+
+/// gh#239 S8: a JsonSchema request reaches Anthropic as
+/// `output_config.format` with exactly `{type, schema}` — no
+/// `name`/`strict` keys — under the default anthropic-version and
+/// with no anthropic-beta header in API-key mode.
+#[tokio::test]
+async fn anthropic_sends_the_schema_as_output_config_format() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(anthropic_reply())
+        .mount(&server)
+        .await;
+
+    let adapter = AnthropicAdapter::new().unwrap();
+    let mut req = schema_req(
+        serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+        true,
+    );
+    req.model = Some("claude-haiku-4-5-20250414".into());
+    let resp = adapter
+        .chat(&router(&server.uri()), &req)
+        .await
+        .expect("chat with schema");
+    assert!(resp.content.is_some());
+
+    let received = server
+        .received_requests()
+        .await
+        .expect("wiremock requests")
+        .pop()
+        .expect("a request was received");
+    let body: serde_json::Value = serde_json::from_slice(&received.body).expect("json body");
+    assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+    assert_eq!(
+        body["output_config"]["format"]["schema"],
+        serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}})
+    );
+    let format = body["output_config"]["format"]
+        .as_object()
+        .expect("format object");
+    assert!(!format.contains_key("name"), "no name key: {format:?}");
+    assert!(!format.contains_key("strict"), "no strict key: {format:?}");
+    let header = |name: &str| {
+        received
+            .headers
+            .iter()
+            .find(|(k, _)| k.as_str().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.to_str().expect("header value"))
+    };
+    assert_eq!(header("anthropic-version"), Some("2023-06-01"));
+    assert_eq!(
+        header("anthropic-beta"),
+        None,
+        "no beta header in api-key mode"
+    );
+}
+
+/// gh#239 S8: the streaming path sends the same `output_config`.
+#[tokio::test]
+async fn anthropic_stream_sends_the_schema_as_output_config_format() {
+    use futures::StreamExt;
+    let server = MockServer::start().await;
+    let sse = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-4-5-20250414\",\"content\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"{}\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .mount(&server)
+        .await;
+
+    let adapter = AnthropicAdapter::new().unwrap();
+    let mut req = schema_req(serde_json::json!({"type": "object"}), false);
+    req.model = Some("claude-haiku-4-5-20250414".into());
+    let mut stream = adapter
+        .chat_stream(&router(&server.uri()), &req)
+        .await
+        .expect("chat_stream with schema");
+    let mut chunks = 0;
+    while let Some(item) = stream.next().await {
+        item.expect("stream chunk");
+        chunks += 1;
+    }
+    assert!(chunks > 0, "expected streamed chunks");
+
+    let received = server
+        .received_requests()
+        .await
+        .expect("wiremock requests")
+        .pop()
+        .expect("a request was received");
+    let body: serde_json::Value = serde_json::from_slice(&received.body).expect("json body");
+    assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+    assert_eq!(body["stream"], true);
+}
+
+/// gh#239 S8: an operator-supplied `anthropic-beta` header is
+/// forwarded intact on a schema request in both auth modes — as-is
+/// in API-key mode, and in place of the default marker in OAuth mode.
+#[tokio::test]
+async fn an_operator_beta_header_is_forwarded_with_a_schema_request() {
+    for (label, api_key) in [
+        ("api-key mode", "test-key"),
+        ("oauth mode", "oauth:test-token"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(anthropic_reply())
+            .mount(&server)
+            .await;
+        let headers = HashMap::from([(
+            "anthropic-beta".to_string(),
+            "operator-beta-1, operator-beta-2".to_string(),
+        )]);
+        let adapter = AnthropicAdapter::new().unwrap();
+        let mut req = schema_req(serde_json::json!({"type": "object"}), false);
+        req.model = Some("claude-haiku-4-5-20250414".into());
+        adapter
+            .chat(&router_with(&server.uri(), api_key, headers), &req)
+            .await
+            .expect("chat with schema");
+        let received = server
+            .received_requests()
+            .await
+            .expect("wiremock requests")
+            .pop()
+            .expect("a request was received");
+        let beta = received
+            .headers
+            .iter()
+            .find(|(k, _)| k.as_str().eq_ignore_ascii_case("anthropic-beta"))
+            .map(|(_, v)| v.to_str().expect("header value"));
+        assert_eq!(
+            beta,
+            Some("operator-beta-1, operator-beta-2"),
+            "{label}: operator beta header forwarded intact"
+        );
+    }
+}
+
+/// Characterisation (gh#239 S8): OpenAI sends `strict` only when the
+/// caller set it.
+#[tokio::test]
+async fn openai_omits_strict_when_false_and_sends_it_when_true() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(reply())
+        .mount(&server)
+        .await;
+    let adapter = OpenAIAdapter::new().unwrap();
+    for strict in [false, true] {
+        let req = schema_req(serde_json::json!({"type": "object"}), strict);
+        adapter
+            .chat(&router(&server.uri()), &req)
+            .await
+            .expect("chat");
+        let received = server
+            .received_requests()
+            .await
+            .expect("wiremock requests")
+            .pop()
+            .expect("a request was received");
+        let body: serde_json::Value = serde_json::from_slice(&received.body).expect("json body");
+        let json_schema = &body["response_format"]["json_schema"];
+        if strict {
+            assert_eq!(json_schema["strict"], true);
+        } else {
+            assert!(
+                json_schema
+                    .as_object()
+                    .expect("json_schema object")
+                    .get("strict")
+                    .is_none(),
+                "strict omitted when false: {json_schema}"
+            );
+        }
     }
 }
