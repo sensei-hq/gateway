@@ -174,7 +174,8 @@ Which errors can vs. cannot advance the walk:
 | `NotConfigured`         | **never** | Raised before the walk. |
 | `AllAttemptsFailed`     | **never** | This *is* the terminal error the walk produces. |
 | `InvalidRequest`        | **never** | Raised before the walk: the request is malformed for every candidate (e.g. a decision call with no questions). Not retryable either. |
-| `Unsupported`           | **never** | The adapter cannot perform the sub-operation (e.g. streaming); not a provider fault. |
+| `Unsupported`           | **always** | The adapter cannot perform the sub-operation (e.g. streaming, or a structured-output dialect it does not take); the next candidate may support it (gh#103). Advances whatever `fallback_triggers` holds; not a provider fault. |
+| `StructuredOutputInvalid` | **never** | The provider answered and billed, but the reply does not satisfy the request's `response_format` (gh#239). Falling back would spend again without recording the first reply's charge in the call's single ledger row, so the rejection is terminal whatever the triggers say; a caller retry sets `routing.ignore` from the error's adapter/model. Never retryable. |
 | `QuotaExceeded`         | **never** | A per-subject hard stop, not a provider fault. |
 | `ModelNotReady`         | **never** | A still-provisioning model, not a provider fault. |
 | `AllGated`              | **never** | Raised before the walk: every candidate was gated (cooldown, breaker, lockout, budget, window). |

@@ -474,7 +474,6 @@ impl GatewayError {
         }
 
         match self {
-            GatewayError::StructuredOutputInvalid(_) => true,
             GatewayError::RateLimit { .. } => triggers.contains(&FallbackTrigger::RateLimit),
             GatewayError::Timeout { .. } => triggers.contains(&FallbackTrigger::Timeout),
             GatewayError::ProviderError { .. } => {
@@ -500,6 +499,7 @@ impl GatewayError {
             | GatewayError::QuotaExceeded { .. }
             | GatewayError::ModelNotReady { .. }
             | GatewayError::AllGated { .. }
+            | GatewayError::StructuredOutputInvalid(_)
             | GatewayError::NotConfigured
             | GatewayError::InvalidConfig(_)
             | GatewayError::InvalidRequest { .. }

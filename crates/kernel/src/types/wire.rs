@@ -79,7 +79,7 @@ fn error_code(err: &GatewayError) -> &'static str {
         GatewayError::InvalidConfig(_) => "invalid_config",
         GatewayError::InvalidRequest { .. } => "invalid_request",
         GatewayError::InputRejected { .. } => "input_rejected",
-        GatewayError::StructuredOutputInvalid(_) => "structured_output_skeleton",
+        GatewayError::StructuredOutputInvalid(_) => "structured_output_invalid",
         GatewayError::Network(_) => "network",
         GatewayError::Serialization(_) => "serialization",
     }
