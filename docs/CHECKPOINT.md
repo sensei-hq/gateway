@@ -1,9 +1,20 @@
-# docs/CHECKPOINT.md — current state (update per commit, overwrite, <40 lines)
+# Checkpoint — #240 stack merge + #239/#241 completion
 
-Slice: #240 BYOK per-caller credentials — ALL 13 SLICES DONE (S0,S1,S1b,S2,S3a–S3d,S4,S5,S7,S6,S8).
-Stack: 1 feat/240-async-adapter-errors (S0) → PR #243 · 2 feat/240-credential-seam (S1,S1b,S2) → PR #244 · 3 feat/240-caller-policy (S3a–S3d,S4) → PR #245 · 4 feat/240-hardening (S5,S7,S6,S8) → PR #246.
-Done: every slice test-first (red+green commits, hook lint on each). Branch 4 gate at cf2f6ecf: workspace 2588 passed/0 failed, fmt+clippy -D warnings clean, cargo doc -D warnings clean, gateway --no-default-features + --features local green. PR #243/#244/#245 CI fully green at last check.
-Remaining in #240: S9 docs/changelog/site sweep (sequencing PR-11, not in this stack); merge the stack serially (244→main after 243, etc. — GitHub retargets stacked PRs on merge).
-Next command: review/merge #243, then #244, #245, #246 in order; then S9.
-Open questions: 9be58dd throttled-poll waited-out behaviour (spec §S0 endorses; owner may revisit); Q4 smith-platform confirmation (local evidence: no Rust hop there, torii serializes no request — S6 shipped on that); Q13/Q14 sign-off (spec §9 defaults taken). Relay enrollment request from lemon-pisces peer session NOT acted on (no user instruction).
-Known-broken: none. Never plain `cargo clean` (target symlinks to /Volumes/Builds).
+## Done
+- #240 stack fully merged (#243-#246). PR-5 #247 (241 cold) + PR-7 #248 (239 cold, stacked) open, mergeable, CI running on new main.
+- PR-6 #249 (241 hot S3e,S5,S6a,S6b,S7,S8,S9) open off main. Workspace 2632/0 at head. hold_usd cache-write term pending PR-5 merge (S3d field).
+- PR-8 (#239 hot) next: branch off feat/241-attribution-hot, merge feat/239-structured-cold in.
+
+## Remaining
+- Review + merge #247 -> #248 (retarget), #249. PR-8, PR-9, PR-10, PR-11 (docs + 0.17.0).
+- Relay: needs user account secret + muse key deposit for lane init (gateway-worker).
+
+## Next command
+git checkout -b feat/239-enforcement-hot feat/241-attribution-hot && git merge feat/239-structured-cold
+
+## Open questions
+- 9be58dd throttled-poll behaviour (merged; owner revisit candidate).
+- PR-5/PR-6 merge order affects cost.rs/hold_usd reconciliation.
+
+## Known-broken
+- Nothing known broken.
