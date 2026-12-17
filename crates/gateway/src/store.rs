@@ -185,12 +185,15 @@ pub trait GatewayStore: Send + Sync {
         since: DateTime<Utc>,
     ) -> Result<UsageTotals, GatewayError>;
 
-    // seam: TTL + sweep for orphaned holds. A crash (or a dropped future)
-    // between `reserve` and `commit`/`release` leaks the hold. The engine
-    // ends every reservation on its terminal paths, so an orphan is a
-    // process crash — in-process holds die with the process, and a
-    // cross-process counter impl needs expiry. Future impls: stamp holds
-    // with a deadline and sweep expired ones.
+    // Hold end conditions (gh#241 S13, hard-cap contract clause 3):
+    // a hold counts as used until one of — a row naming it in
+    // `reservations` is inserted; `commit` or `release` is called for
+    // it; it reaches `held_at + window` for the limit being checked;
+    // it reaches the store's configured hold TTL. Clause 4: inserting
+    // a row that names a hold ends that hold in the same atomic step,
+    // so hold and row are never both counted; a later `commit` is a
+    // no-op. A crash between `reserve` and settlement therefore leaks
+    // at most until window/TTL expiry, never forever.
     /// Whether this store HOLDS reservations atomically (gh#241 S12):
     /// `reserve` checks and holds in one critical section, so a
     /// concurrently reserving call sees the capacity as taken. A store
@@ -302,7 +305,6 @@ pub trait GatewayStore: Send + Sync {
 /// it pinned. Deliberately DELTA-shaped, not limit-shaped — a later
 /// reservation with a DIFFERENT limit set on the same window must still see
 /// this hold's capacity as taken.
-#[allow(dead_code)] // read by the S13 counting rule in the green commit
 struct HeldReservation {
     subject_id: Uuid,
     deltas: Vec<(MeterUnit, Window, u64)>,
@@ -399,7 +401,18 @@ impl GatewayStore for InMemoryStore {
 
     async fn insert_inference_call(&self, call: &InferenceCall) -> Result<Uuid, GatewayError> {
         let id = call.id;
-        self.calls.lock().unwrap().push(call.clone());
+        // Same lock order as `reserve` (calls, then holds): the row
+        // lands and the holds it names end in one atomic step, so the
+        // call is never counted twice — once as a hold, once as a row
+        // (gh#241 S13 clause 4).
+        let mut calls = self.calls.lock().unwrap();
+        calls.push(call.clone());
+        if !call.reservations.is_empty() {
+            let mut holds = self.holds.lock().unwrap();
+            for rid in &call.reservations {
+                holds.remove(rid);
+            }
+        }
         Ok(id)
     }
 
@@ -476,6 +489,14 @@ impl GatewayStore for InMemoryStore {
         let calls = self.calls.lock().unwrap();
         let mut holds = self.holds.lock().unwrap();
 
+        // Prune TTL-expired holds first (gh#241 S13): past
+        // `held_at + ttl` a hold counts for no limit, whatever its
+        // window. Window expiry is applied per-limit below, since the
+        // same hold can be dead for a Day limit and live for a Month.
+        if let Some(ttl) = self.hold_ttl {
+            holds.retain(|_, h| now < h.held_at + ttl);
+        }
+
         // Recorded usage per distinct window (holds add on top below).
         let windows: HashSet<Window> = limits.iter().map(|l| l.window).collect();
         let mut recorded: HashMap<Window, UsageTotals> = HashMap::new();
@@ -491,9 +512,18 @@ impl GatewayStore for InMemoryStore {
             // used: a reserving call behind this one must see this call's
             // capacity as taken. Summed per limit (no `MeterUnit: Hash`
             // derive needed) — holds are few (one per in-flight call).
+            // A hold counts for THIS limit only while unexpired:
+            // `now < held_at + min(ttl, window)` (gh#241 S13 clause 3).
+            let window_end = |h: &HeldReservation| {
+                let by_window = h.held_at + crate::engine::util::window_period(limit.window);
+                match self.hold_ttl {
+                    Some(ttl) => by_window.min(h.held_at + ttl),
+                    None => by_window,
+                }
+            };
             let held: u64 = holds
                 .values()
-                .filter(|h| h.subject_id == subject)
+                .filter(|h| h.subject_id == subject && now < window_end(h))
                 .flat_map(|h| h.deltas.iter())
                 .filter(|(unit, window, _)| *unit == limit.unit && *window == limit.window)
                 .map(|(_, _, d)| *d)

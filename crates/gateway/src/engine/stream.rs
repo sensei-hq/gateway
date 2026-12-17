@@ -494,20 +494,19 @@ impl super::Gateway {
                                                 as u64,
                                             fallback_sequence: idx as u8,
                                             credential_source,
-                                            reservations: Vec::new(),
+                                            reservations: reservation.as_ref().map(|r| vec![r.id]).unwrap_or_default(),
                                         },
                                     )
                                 });
-                                record_call_bounded(&store, failed_call.clone()).await;
-                                // The failed row was recorded (or nothing was
-                                // recorded — no store), so end the reservation
-                                // accordingly, AFTER the record.
-                                match &failed_call {
-                                    Some(call) => {
-                                        super::commit_quota(&store, &reservation, call).await
-                                    }
-                                    None => super::release_quota(&store, &reservation).await,
-                                }
+                                let accepted =
+                                    record_call_bounded(&store, failed_call.clone()).await;
+                                super::settle_quota(
+                                    &store,
+                                    &reservation,
+                                    failed_call.as_ref(),
+                                    accepted,
+                                )
+                                .await;
                                 // Mid-stream failure: bytes already sent, so no
                                 // fallback — surface and stop.
                                 yield StreamEvent::Error {
@@ -597,7 +596,7 @@ impl super::Gateway {
                                 duration_ms: attempt_start.elapsed().as_millis() as u64,
                                 fallback_sequence: idx as u8,
                                 credential_source,
-                                reservations: Vec::new(),
+                                reservations: reservation.as_ref().map(|r| vec![r.id]).unwrap_or_default(),
                             },
                         )
                     });
@@ -623,15 +622,11 @@ impl super::Gateway {
                     // and the routing decision, and cancelling the in-flight
                     // write so no row lands either. "Delivered but unbilled"
                     // must not become "not delivered and unbilled".
-                    record_call_bounded(&store, call.clone()).await;
-                    // The success row was recorded (or nothing was — no
-                    // store), so end the reservation accordingly, AFTER the
-                    // record and BEFORE the terminal yields — code after a
-                    // `yield` may never run (see the note above).
-                    match &call {
-                        Some(call) => super::commit_quota(&store, &reservation, call).await,
-                        None => super::release_quota(&store, &reservation).await,
-                    }
+                    let accepted = record_call_bounded(&store, call.clone()).await;
+                    // Settlement (gh#241 S13), AFTER the record and BEFORE
+                    // the terminal yields — code after a `yield` may
+                    // never run (see the note above).
+                    super::settle_quota(&store, &reservation, call.as_ref(), accepted).await;
                     yield StreamEvent::Done {
                         model: candidate.model.clone(),
                         attribution,
@@ -776,18 +771,19 @@ impl super::Gateway {
                             duration_ms: attempt_start.elapsed().as_millis() as u64,
                             fallback_sequence: idx as u8,
                             credential_source,
-                            reservations: Vec::new(),
+                            reservations: reservation.as_ref().map(|r| vec![r.id]).unwrap_or_default(),
                         },
                     )
                 });
-                record_call_bounded(&store, exhausted_call.clone()).await;
-                // The exhaustion row was recorded (or nothing was — no
-                // store), so end the reservation accordingly, AFTER the
-                // record and before the terminal yields.
-                match &exhausted_call {
-                    Some(call) => super::commit_quota(&store, &reservation, call).await,
-                    None => super::release_quota(&store, &reservation).await,
-                }
+                let accepted =
+                    record_call_bounded(&store, exhausted_call.clone()).await;
+                super::settle_quota(
+                    &store,
+                    &reservation,
+                    exhausted_call.as_ref(),
+                    accepted,
+                )
+                .await;
 
                 // No further candidates to try (or a non-fallback stop): flush
                 // the switch history, then a terminal Error.
@@ -839,6 +835,12 @@ impl super::Gateway {
             for ev in pending_switches.drain(..) {
                 yield ev;
             }
+            // No row is built on this path, so the hold ends by
+            // release (gh#241 S13) — never left neither committed nor
+            // released. (Unreachable by construction today — switch
+            // targets always attempt — but settlement must not depend
+            // on that proof.)
+            super::release_quota(&store, &reservation).await;
             match super::exhaustion::all_gated_error(&skipped_owned, &contributions) {
                 Some(GatewayError::AllGated { resume_after, .. }) => {
                     yield StreamEvent::Error {
@@ -884,18 +886,25 @@ const METERING_WRITE_BUDGET: std::time::Duration = std::time::Duration::from_sec
 ///
 /// `None` store or `None` call is a no-op, which keeps every store-less
 /// configuration byte-identical.
-async fn record_call_bounded(store: &Option<Arc<dyn GatewayStore>>, call: Option<InferenceCall>) {
+async fn record_call_bounded(
+    store: &Option<Arc<dyn GatewayStore>>,
+    call: Option<InferenceCall>,
+) -> bool {
     let (Some(store), Some(call)) = (store, call) else {
-        return;
+        return true;
     };
     match tokio::time::timeout(METERING_WRITE_BUDGET, store.insert_inference_call(&call)).await {
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => true,
         Ok(Err(e)) => {
-            tracing::warn!(error = %e, "failed to record streaming call (metering is best-effort)")
+            tracing::warn!(error = %e, "failed to record streaming call (metering is best-effort)");
+            false
         }
-        Err(_) => tracing::warn!(
-            budget = ?METERING_WRITE_BUDGET,
-            "metering write exceeded its budget; dropping the row to release the terminal event"
-        ),
+        Err(_) => {
+            tracing::warn!(
+                budget = ?METERING_WRITE_BUDGET,
+                "metering write exceeded its budget; dropping the row to release the terminal event"
+            );
+            false
+        }
     }
 }

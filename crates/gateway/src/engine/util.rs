@@ -254,13 +254,19 @@ pub(super) fn stream_error_code(err: &GatewayError) -> String {
 /// reservation default (gh#198) computes window starts in `store.rs`. One
 /// derivation of the period table — a second would drift, which is how a
 /// "same" number quietly becomes two.
-pub(crate) fn window_start(now: DateTime<Utc>, w: Window) -> DateTime<Utc> {
-    let period = match w {
+/// How long a window lasts (gh#241 S13): the one place window
+/// lengths are spelled, read by both `window_start` and the hold
+/// expiry rule (`held_at + min(ttl, window)`).
+pub(crate) fn window_period(w: Window) -> chrono::Duration {
+    match w {
         Window::Day => chrono::Duration::days(1),
         Window::Week => chrono::Duration::days(7),
         Window::Month => chrono::Duration::days(30),
-    };
-    now - period
+    }
+}
+
+pub(crate) fn window_start(now: DateTime<Utc>, w: Window) -> DateTime<Utc> {
+    now - window_period(w)
 }
 
 /// Read a subject's aggregated usage for a given meter unit.

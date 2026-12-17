@@ -884,11 +884,15 @@ impl Gateway {
     /// The call is taken by REFERENCE so the caller can keep it: `execute` writes
     /// the call's trace after its walk, and the trace names this row
     /// ([`Self::record_trace`]).
-    async fn record_call(&self, call: &InferenceCall) {
-        if let Some(store) = &self.store
-            && let Err(e) = store.insert_inference_call(call).await
-        {
-            tracing::warn!(error = %e, "failed to record inference call (metering is best-effort)");
+    /// Persist one ledger row; `true` when the store accepted it
+    /// (gh#241 S13) — the caller settles the reservation from this:
+    /// accepted → commit, refused → leave the hold to expire. No
+    /// store attached counts as accepted (no reservation exists then
+    /// either, so nothing is left dangling).
+    async fn record_call(&self, call: &InferenceCall) -> bool {
+        match &self.store {
+            None => true,
+            Some(store) => store.insert_inference_call(call).await.is_ok(),
         }
     }
 
@@ -1336,6 +1340,33 @@ pub(super) async fn commit_quota(
     };
     if let Err(e) = store.commit(r, &actual).await {
         tracing::warn!(error = %e, "failed to commit quota reservation (metering is best-effort)");
+    }
+}
+
+/// Settle a reservation from its row's write outcome (gh#241 S13):
+/// row accepted → `commit` (the row names the reservation, so for a
+/// holding store the insert already ended the hold and this commit
+/// is the no-op clause 4 promises); row built but the write failed
+/// or timed out → leave the hold (it ends when the row lands or the
+/// hold expires) and warn naming the reservation ids and call; no
+/// row built → `release`. The ONE settlement rule both entry points
+/// read through.
+pub(super) async fn settle_quota(
+    store: &Option<Arc<dyn GatewayStore>>,
+    reservation: &Option<Reservation>,
+    row: Option<&InferenceCall>,
+    accepted: bool,
+) {
+    match (row, accepted) {
+        (Some(call), true) => commit_quota(store, reservation, call).await,
+        (Some(call), false) => {
+            tracing::warn!(
+                call_id = %call.id,
+                reservations = ?call.reservations,
+                "ledger row write failed or timed out; quota hold left to expire (gh#241 S13)"
+            );
+        }
+        (None, _) => release_quota(store, reservation).await,
     }
 }
 
