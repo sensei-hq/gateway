@@ -687,6 +687,19 @@ pub const MAX_TOKENS_PER_ATTACHMENT: u32 = 4784;
 /// `est + max_tokens <= context_window(model dispatched to)` — with `est` measured by
 /// THIS function on the request that actually went out. Both were red before the
 /// unification, in the two different ways a subset relation fails.
+/// One candidate's hold figure in USD (gh#241 §2.9): the pessimistic
+/// input estimate at the input rate, plus the output allowance
+/// (`max_output_tokens`, else the model's) at the output rate, plus
+/// the fee. `None` for an unpriced candidate.
+#[allow(dead_code)] // consumed by the S5 rewiring
+pub(crate) fn hold_usd(
+    _c: &crate::selection::SelectedModel,
+    _input_tokens_pessimistic: u32,
+    _max_output_tokens: Option<u32>,
+) -> Option<f64> {
+    None
+}
+
 pub fn estimate_input_tokens_pessimistic(payload: &Payload) -> u32 {
     let text_tokens: usize = match payload {
         Payload::Chat {

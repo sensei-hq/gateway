@@ -11086,3 +11086,77 @@ pub(crate) mod span_observability_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// gh#241 S5: one costing rule in the engine
+// ---------------------------------------------------------------------------
+
+fn priced_noop_gateway(pricing: Option<ModelPricing>) -> Gateway {
+    let mut config = test_config_with_noop();
+    let model = config.models.get_mut("noop").expect("noop model");
+    model.pricing = pricing;
+    model.capabilities = vec![Capability::TextChat, Capability::ImageGenerate];
+    Gateway::new(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+}
+
+#[tokio::test]
+async fn a_zero_priced_model_that_reports_no_usage_costs_zero_not_none() {
+    let gw = priced_noop_gateway(Some(ModelPricing {
+        input_per_1k: 0.0,
+        output_per_1k: 0.0,
+        per_request: None,
+        cached_input_per_1k: None,
+    }));
+    register_noop(&gw).await;
+    let resp = gw.execute(&chat_request()).await.expect("noop serves");
+    let actual = resp.actual_cost.expect("zero-priced call has a cost");
+    assert_eq!(actual.total_cost, 0.0);
+}
+
+#[tokio::test]
+async fn a_per_request_priced_call_reports_its_fee_without_usage() {
+    let gw = priced_noop_gateway(Some(ModelPricing {
+        input_per_1k: 0.0,
+        output_per_1k: 0.0,
+        per_request: Some(0.04),
+        cached_input_per_1k: None,
+    }));
+    register_noop(&gw).await;
+    let req = InferenceRequest {
+        capability: Capability::ImageGenerate,
+        model: Some("noop".to_string()),
+        router: Some("noop".to_string()),
+        payload: Payload::ImageGenerate {
+            prompt: "a cat".to_string(),
+            size: None,
+            quality: None,
+            style: None,
+            n: 1,
+        },
+        ..chat_request()
+    };
+    let resp = gw.execute(&req).await.expect("noop generates");
+    let actual = resp.actual_cost.expect("fee-priced call has a cost");
+    assert!(
+        (actual.total_cost - 0.04).abs() < 1e-12,
+        "{}",
+        actual.total_cost
+    );
+}
+
+#[tokio::test]
+async fn a_token_priced_call_without_usage_reports_no_actual_cost() {
+    let gw = priced_noop_gateway(Some(ModelPricing {
+        input_per_1k: 0.010,
+        output_per_1k: 0.030,
+        per_request: None,
+        cached_input_per_1k: None,
+    }));
+    register_noop(&gw).await;
+    let resp = gw.execute(&chat_request()).await.expect("noop serves");
+    assert!(resp.actual_cost.is_none());
+}

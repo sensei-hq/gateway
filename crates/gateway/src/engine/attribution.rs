@@ -1,0 +1,224 @@
+//! The engine's one costing rule (gh#241 S5): `(cost, basis, charged
+//! micros)` for one attempt, from what the adapter reported and how
+//! the operator priced the model. See §2.9 of
+//! `docs/superpowers/specs/2026-12-15-gh241-cost-attribution-caller-caps.md`.
+
+// `billing_of` is consumed by S7/S9; until then the rule is
+// exercised by this module's tests only.
+#![allow(dead_code)]
+
+use kernel::types::config::ModelPricing;
+use kernel::types::cost::{Cost, CostBasis, TokenUsage};
+use kernel::types::error::GatewayError;
+
+/// Whether a failed attempt could have been billed by the provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Billing {
+    /// The failure happened before any generation could be billed.
+    NotBilled,
+    /// A generation may have been billed; whether it was — and what
+    /// it cost — is unknowable from the error.
+    Unknown,
+}
+
+/// How one attempt ended, for [`cost_of`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outcome {
+    /// The provider answered; the reply is the call's result.
+    Served,
+    /// The attempt failed with this billing knowledge.
+    Failed(Billing),
+}
+
+/// `Unknown` for `Timeout`, and for a `Network` error that is not a
+/// connect failure (the request may have reached the provider);
+/// `NotBilled` for everything else, including the no-adapter path.
+/// A fault after a stream was acquired passes `Unknown` directly.
+pub(super) fn billing_of(err: &GatewayError) -> Billing {
+    let _ = err;
+    Billing::NotBilled
+}
+
+/// `(cost, basis, charged micros)` for one attempt, per the §2.9
+/// table. `presumption` is the candidate's hold figure in USD;
+/// `None` for an unpriced candidate. Charged micros are what dollar
+/// caps are charged for this attempt — summed over the walk by the
+/// caller with `saturating_add`.
+pub(super) fn cost_of(
+    _pricing: Option<&ModelPricing>,
+    _usage: Option<&TokenUsage>,
+    _outcome: Outcome,
+    _presumption: Option<f64>,
+) -> (Option<Cost>, CostBasis, u64) {
+    (None, CostBasis::Unbilled, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token_priced() -> ModelPricing {
+        ModelPricing {
+            input_per_1k: 0.010,
+            output_per_1k: 0.030,
+            per_request: None,
+            cached_input_per_1k: None,
+        }
+    }
+
+    fn flat(fee: f64) -> ModelPricing {
+        ModelPricing {
+            input_per_1k: 0.0,
+            output_per_1k: 0.0,
+            per_request: Some(fee),
+            cached_input_per_1k: None,
+        }
+    }
+
+    fn usage() -> TokenUsage {
+        TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 500,
+            total_tokens: 1500,
+            ..TokenUsage::default()
+        }
+    }
+
+    #[test]
+    fn a_failure_before_billing_without_usage_is_unbilled_even_when_priced() {
+        let (cost, basis, charged) = cost_of(
+            Some(&token_priced()),
+            None,
+            Outcome::Failed(Billing::NotBilled),
+            Some(0.5),
+        );
+        assert!(cost.is_none());
+        assert_eq!(basis, CostBasis::Unbilled);
+        assert_eq!(charged, 0);
+    }
+
+    #[test]
+    fn unpriced_is_unpriced_whatever_the_usage() {
+        for (outcome, usage) in [
+            (Outcome::Served, Some(usage())),
+            (Outcome::Served, None),
+            (Outcome::Failed(Billing::NotBilled), Some(usage())),
+            (Outcome::Failed(Billing::Unknown), Some(usage())),
+            (Outcome::Failed(Billing::Unknown), None),
+        ] {
+            let (cost, basis, charged) = cost_of(None, usage.as_ref(), outcome, None);
+            assert!(cost.is_none(), "{outcome:?}");
+            assert_eq!(basis, CostBasis::Unpriced, "{outcome:?}");
+            assert_eq!(charged, 0, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn reported_usage_is_priced_from_usage() {
+        let pricing = token_priced();
+        let (cost, basis, charged) = cost_of(Some(&pricing), Some(&usage()), Outcome::Served, None);
+        let cost = cost.expect("priced");
+        // 1000 in @ $0.010/1k + 500 out @ $0.030/1k = $0.025.
+        assert!(
+            (cost.total_cost - 0.025).abs() < 1e-12,
+            "{}",
+            cost.total_cost
+        );
+        assert_eq!(basis, CostBasis::Priced);
+        assert_eq!(charged, 25_000);
+    }
+
+    #[test]
+    fn a_served_then_rejected_response_is_priced_from_its_usage() {
+        // Failed(NotBilled) with reported usage: the provider billed
+        // the response, the adapter rejected it (gh#241 S3e).
+        let pricing = token_priced();
+        let (cost, basis, charged) = cost_of(
+            Some(&pricing),
+            Some(&usage()),
+            Outcome::Failed(Billing::NotBilled),
+            None,
+        );
+        assert_eq!(basis, CostBasis::Priced);
+        assert_eq!(charged, 25_000);
+        assert!(cost.is_some());
+    }
+
+    #[test]
+    fn served_flat_priced_without_usage_costs_the_fee() {
+        let (cost, basis, charged) = cost_of(Some(&flat(0.04)), None, Outcome::Served, None);
+        let cost = cost.expect("flat fee is a cost");
+        assert!((cost.total_cost - 0.04).abs() < 1e-12);
+        assert_eq!(basis, CostBasis::Priced);
+        assert_eq!(charged, 40_000);
+    }
+
+    #[test]
+    fn served_token_priced_without_usage_is_unmetered_and_charged_its_presumption() {
+        let (cost, basis, charged) =
+            cost_of(Some(&token_priced()), None, Outcome::Served, Some(0.02));
+        assert!(cost.is_none());
+        assert_eq!(basis, CostBasis::Unmetered);
+        assert_eq!(charged, 20_000);
+    }
+
+    #[test]
+    fn an_outcome_unknown_failure_is_presumed_and_charged_its_presumption() {
+        let (cost, basis, charged) = cost_of(
+            Some(&token_priced()),
+            None,
+            Outcome::Failed(Billing::Unknown),
+            Some(0.02),
+        );
+        assert!(cost.is_none());
+        assert_eq!(basis, CostBasis::Presumed);
+        assert_eq!(charged, 20_000);
+    }
+
+    #[test]
+    fn a_presumed_failure_with_reported_usage_keeps_the_cost_as_a_lower_bound() {
+        let pricing = token_priced();
+        let (cost, basis, charged) = cost_of(
+            Some(&pricing),
+            Some(&usage()),
+            Outcome::Failed(Billing::Unknown),
+            Some(0.010),
+        );
+        let cost = cost.expect("reported usage prices as a lower bound");
+        assert!((cost.total_cost - 0.025).abs() < 1e-12);
+        assert_eq!(basis, CostBasis::Presumed);
+        // max(presumption $0.010, cost $0.025) = $0.025.
+        assert_eq!(charged, 25_000);
+    }
+
+    #[test]
+    fn timeouts_and_non_connect_transport_errors_are_outcome_unknown() {
+        assert_eq!(
+            billing_of(&GatewayError::Timeout {
+                adapter: "a".into(),
+                model: "m".into(),
+                duration_ms: 100,
+            }),
+            Billing::Unknown
+        );
+        assert_eq!(
+            billing_of(&GatewayError::ProviderError {
+                adapter: "a".into(),
+                message: "x".into(),
+                status: Some(429),
+            }),
+            Billing::NotBilled
+        );
+        assert_eq!(
+            billing_of(&GatewayError::Authentication {
+                adapter: "a".into(),
+                message: "x".into(),
+            }),
+            Billing::NotBilled
+        );
+        // A constructed reqwest error is hard to build faithfully;
+        // the connect classification is pinned by `is_connect` itself
+        // (reqwest), and the match arm is exercised by the engine's
+        // timeout test in S7.
+    }
+}

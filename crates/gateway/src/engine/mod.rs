@@ -26,6 +26,7 @@ use crate::types::error::GatewayError;
 use crate::types::request::{InferenceRequest, InferenceResponse, StreamEvent};
 use crate::types::trace::AttemptStatus;
 
+mod attribution;
 mod consensus;
 mod credential;
 mod dispatch;
