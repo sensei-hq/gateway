@@ -11290,7 +11290,10 @@ async fn every_served_response_carries_its_attribution() {
         a.charged_usd_micros,
         crate::types::cost::usd_to_micros_ceil(cost.total_cost)
     );
-    assert_eq!(a.credential_source, None);
+    assert_eq!(
+        a.credential_source,
+        Some(crate::types::credential::CredentialSource::Operator)
+    );
 }
 
 #[tokio::test]

@@ -3,10 +3,6 @@
 //! the operator priced the model. See §2.9 of
 //! `docs/superpowers/specs/2026-12-15-gh241-cost-attribution-caller-caps.md`.
 
-// `billing_of` is consumed by S7/S9; until then the rule is
-// exercised by this module's tests only.
-#![allow(dead_code)]
-
 use kernel::types::config::ModelPricing;
 use kernel::types::cost::{Attribution, Cost, CostBasis, TokenUsage};
 use kernel::types::credential::CredentialSource;
@@ -115,17 +111,22 @@ pub(super) fn attribute(
     presumption: Option<f64>,
     prior_charged_micros: u64,
 ) -> Attribution {
-    let _ = (outcome, presumption, prior_charged_micros);
+    let (cost, cost_basis, charged) = cost_of(
+        candidate.model_config.pricing.as_ref(),
+        usage,
+        outcome,
+        presumption,
+    );
     Attribution {
         call_id,
         router: candidate.router.clone(),
         model: candidate.model.clone(),
         api_model_id: dispatched_model.to_string(),
         usage: usage.cloned(),
-        cost: None,
-        cost_basis: CostBasis::Unbilled,
+        cost,
+        cost_basis,
         cost_estimated: candidate.cost_estimate.as_ref().map(|e| e.estimated),
-        charged_usd_micros: 0,
+        charged_usd_micros: prior_charged_micros.saturating_add(charged),
         credential_source: None,
     }
 }
@@ -168,8 +169,8 @@ pub(super) fn ledger_row(a: &Attribution, facts: RowFacts<'_>) -> InferenceCall 
         tier: facts.request.auth.as_ref().and_then(|au| au.tier.clone()),
         run_id: None,
         credential_source: facts.credential_source,
-        cost_basis: None,
-        charged_usd_micros: None,
+        cost_basis: Some(a.cost_basis),
+        charged_usd_micros: Some(a.charged_usd_micros),
     }
 }
 
