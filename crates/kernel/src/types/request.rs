@@ -1013,6 +1013,11 @@ pub struct InferenceResponse {
     /// [`ExecutionTrace`]: super::trace::ExecutionTrace
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<Box<RoutingDecision>>,
+    /// `Some` on every `Ok` returned by `Gateway::execute` (gh#241
+    /// S6b). `None` only on values built outside the engine or
+    /// deserialized from JSON written before this field existed.
+    /// Boxed for the same stack-size reason as `routing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution: Option<Box<Attribution>>,
 }
 
