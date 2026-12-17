@@ -22,6 +22,11 @@ pub(super) enum StepOutcome {
     /// cannot disagree about which call is being described.
     /// Boxed to keep the enum small (the other variants carry no data).
     Done(Box<(InferenceResponse, InferenceCall)>),
+    /// The candidate answered but the reply violates the request's
+    /// output contract (gh#239 S5): the walk stores the rejection
+    /// and breaks — never falls back.
+    #[allow(dead_code)] // constructed by the S5 check in the green commit
+    Rejected(Box<crate::types::error::StructuredOutputRejection>),
     /// The candidate failed in a way that permits stepping down the chain (no
     /// adapter registered, or an error whose `should_trigger_fallback` is true);
     /// `execute` continues to the next candidate.
@@ -69,6 +74,11 @@ impl super::Gateway {
         // rather than about a walk that could not succeed (see
         // `engine::util::preflight`).
         super::util::preflight(&config, request)?;
+
+        // Compile the output contract once per call, before any
+        // reservation or provider call (gh#239 S5): an invalid schema
+        // is refused here, before the walk spends anything.
+        let contract = crate::structured::OutputContract::for_payload(&request.payload)?;
 
         // 2. Build SelectionCriteria from request — the ONE construction site
         // (shared with streaming and the `selected_pricing` probe).
@@ -155,6 +165,7 @@ impl super::Gateway {
         // One attribution identity per call (gh#241 S6b), whether or
         // not a store is attached; earlier attempts' charges fold
         // into the terminal row's `charged_usd_micros`.
+        let mut rejected: Option<Box<crate::types::error::StructuredOutputRejection>> = None;
         let call_id = Uuid::new_v4();
         let mut prior_charged_micros: u64 = 0;
         // The last failure's attribution inputs (gh#241 S7), captured
@@ -184,6 +195,7 @@ impl super::Gateway {
                     call_id,
                     &mut prior_charged_micros,
                     &mut failure_facts,
+                    contract.as_ref(),
                 )
                 .await
             {
@@ -225,6 +237,10 @@ impl super::Gateway {
                     super::commit_quota(&self.store, &reservation, &call).await;
                     return Ok(response);
                 }
+                StepOutcome::Rejected(rejection) => {
+                    rejected = Some(rejection);
+                    break;
+                }
                 StepOutcome::FallBack => continue,
                 StepOutcome::DeadRouter { router, reason } => {
                     dead_routers
@@ -241,7 +257,9 @@ impl super::Gateway {
         // first still-in-flight one to a terminal `ModelNotReady` (which never
         // triggers fallback) instead of the generic `AllAttemptsFailed`. With no
         // probe attached this block is skipped and behaviour is byte-identical.
-        if let Some(probe) = &self.probe {
+        if rejected.is_none()
+            && let Some(probe) = &self.probe
+        {
             for attempt in &attempts {
                 let phase = probe.phase(&attempt.model).await;
                 if phase.is_in_flight() {
@@ -430,7 +448,7 @@ impl super::Gateway {
     /// routing decision, which does not exist until the walk is over (see
     /// [`build_trace`]).
     #[tracing::instrument(
-        skip(self, request, candidate, attempts, contributions, call_id, prior_charged_micros, failure_facts),
+        skip(self, request, candidate, attempts, contributions, call_id, prior_charged_micros, failure_facts, _contract),
         fields(
             sequence,
             router = %candidate.router,
@@ -450,6 +468,7 @@ impl super::Gateway {
         call_id: Uuid,
         prior_charged_micros: &mut u64,
         failure_facts: &mut Option<super::attribution::FailureFacts>,
+        _contract: Option<&crate::structured::OutputContract>,
     ) -> StepOutcome {
         let start = Instant::now();
 

@@ -12439,3 +12439,874 @@ async fn a_stream_that_finds_no_candidate_reports_no_attribution() {
     );
     assert!(err.attribution().is_none());
 }
+
+// ---------------------------------------------------------------------------
+// gh#239 S5: unary structured-output enforcement and accounting
+// ---------------------------------------------------------------------------
+
+struct ScriptedChatFake {
+    id: &'static str,
+    content: Option<String>,
+    usage: Option<TokenUsage>,
+    finish_reason: Option<crate::types::io::FinishReason>,
+    tool_calls: Vec<crate::types::request::ToolCall>,
+    degraded: bool,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    seen: Arc<std::sync::Mutex<Option<crate::types::io::ChatRequest>>>,
+}
+
+impl ScriptedChatFake {
+    fn new(id: &'static str, content: &str) -> Self {
+        Self {
+            id,
+            content: Some(content.to_string()),
+            usage: Some(TokenUsage {
+                input_tokens: 1000,
+                output_tokens: 500,
+                total_tokens: 1500,
+                ..TokenUsage::default()
+            }),
+            finish_reason: Some(crate::types::io::FinishReason::Stop),
+            tool_calls: Vec::new(),
+            degraded: false,
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            seen: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::adapters::capability::Model for ScriptedChatFake {
+    fn id(&self) -> &str {
+        self.id
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::adapters::capability::ChatModel for ScriptedChatFake {
+    async fn chat(
+        &self,
+        _cfg: &RouterConfig,
+        req: &crate::types::io::ChatRequest,
+    ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.seen.lock().unwrap() = Some(req.clone());
+        Ok(crate::types::io::ChatResponse {
+            content: self.content.clone(),
+            tool_calls: self.tool_calls.clone(),
+            usage: self.usage.clone(),
+            model: req.model.clone(),
+            finish_reason: self.finish_reason,
+            degraded: self.degraded,
+        })
+    }
+}
+
+fn verdict_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["verdict"],
+        "properties": {
+            "verdict": {"enum": ["pass", "fail"]},
+            "confidence": {"type": "number"}
+        }
+    })
+}
+
+fn with_response_format(req: &mut InferenceRequest, rf: crate::types::request::ResponseFormat) {
+    let Payload::Chat {
+        response_format, ..
+    } = &mut req.payload
+    else {
+        panic!("chat payload expected");
+    };
+    *response_format = Some(rf);
+}
+
+fn schema_request() -> InferenceRequest {
+    let mut req = priced_chat_request();
+    with_response_format(
+        &mut req,
+        crate::types::request::ResponseFormat::JsonSchema {
+            name: "verdict".to_string(),
+            schema: verdict_schema(),
+            strict: false,
+        },
+    );
+    req
+}
+
+async fn scripted_priced_gateway(fake: Arc<ScriptedChatFake>) -> Gateway {
+    let gw = Gateway::new(
+        priced_gateway_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    );
+    gw.adapters.register_chat(fake).await;
+    gw
+}
+
+fn rejection_of(err: &GatewayError) -> &crate::types::error::StructuredOutputRejection {
+    match err {
+        GatewayError::StructuredOutputInvalid(r) => r,
+        other => panic!("expected StructuredOutputInvalid, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_conforming_structured_reply_is_returned_unchanged() {
+    let fake = Arc::new(ScriptedChatFake::new(
+        "priced",
+        r#"{"verdict":"pass","confidence":0.9}"#,
+    ));
+    let gw = scripted_priced_gateway(fake.clone()).await;
+    let resp = gw.execute(&schema_request()).await.expect("conforming");
+    assert!(resp.success);
+    assert_eq!(
+        resp.content.as_deref(),
+        Some(r#"{"verdict":"pass","confidence":0.9}"#)
+    );
+    assert_eq!(fake.calls(), 1);
+    let seen = fake.seen.lock().unwrap().clone().expect("request seen");
+    assert!(seen.response_format.is_some(), "schema reached the adapter");
+}
+
+#[tokio::test]
+async fn a_non_json_reply_to_a_schema_request_is_a_typed_error_not_content() {
+    let fake = Arc::new(ScriptedChatFake::new("priced", "hello there"));
+    let gw = scripted_priced_gateway(fake).await;
+    let err = gw.execute(&schema_request()).await.expect_err("typed");
+    let r = rejection_of(&err);
+    assert!(
+        matches!(
+            r.failure,
+            crate::types::error::StructuredOutputFailure::NotJson { line: 1, .. }
+        ),
+        "got {:?}",
+        r.failure
+    );
+}
+
+#[tokio::test]
+async fn a_schema_violating_reply_is_a_typed_error_naming_the_schema_paths() {
+    let fake = Arc::new(ScriptedChatFake::new("priced", r#"{"verdict":"maybe"}"#));
+    let gw = scripted_priced_gateway(fake).await;
+    let err = gw.execute(&schema_request()).await.expect_err("typed");
+    let r = rejection_of(&err);
+    let crate::types::error::StructuredOutputFailure::SchemaMismatch { violations, total } =
+        &r.failure
+    else {
+        panic!("expected SchemaMismatch, got {:?}", r.failure);
+    };
+    assert!(*total >= 1);
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.schema_path.contains("verdict") && v.schema_path.contains("enum")),
+        "violations: {violations:?}"
+    );
+    assert!(
+        !err.to_string().contains('/'),
+        "Display carries no pointer: {err}"
+    );
+}
+
+#[tokio::test]
+async fn a_truncated_structured_reply_reports_truncated_and_the_finish_reason() {
+    let mut fake = ScriptedChatFake::new("priced", r#"{"verdict":"pa"#);
+    fake.finish_reason = Some(crate::types::io::FinishReason::Length);
+    let gw = scripted_priced_gateway(Arc::new(fake)).await;
+    let err = gw.execute(&schema_request()).await.expect_err("typed");
+    let r = rejection_of(&err);
+    assert_eq!(
+        r.failure,
+        crate::types::error::StructuredOutputFailure::Truncated
+    );
+    assert_eq!(
+        r.finish_reason,
+        Some(crate::types::io::FinishReason::Length)
+    );
+}
+
+#[tokio::test]
+async fn a_request_without_response_format_is_not_validated() {
+    let fake = Arc::new(ScriptedChatFake::new("priced", "hello there"));
+    let gw = scripted_priced_gateway(fake).await;
+    let resp = gw
+        .execute(&priced_chat_request())
+        .await
+        .expect("unvalidated reply passes through");
+    assert_eq!(resp.content.as_deref(), Some("hello there"));
+}
+
+fn priced_model_cfg(id: &str, pricing: Option<ModelPricing>, structured: bool) -> ModelConfig {
+    ModelConfig {
+        id: id.to_string(),
+        api_model_id: None,
+        provider: id.to_string(),
+        family: None,
+        capabilities: vec![Capability::TextChat],
+        context_window: 4096,
+        max_output_tokens: 1024,
+        pricing,
+        catalog: None,
+        supports_structured_output: structured,
+        supports_tool_calling: true,
+        supports_vision: true,
+    }
+}
+
+fn all_triggers_chain(
+    models: Vec<ModelConfig>,
+    routers: Vec<&str>,
+    entries: Vec<ChainEntry>,
+) -> Gateway {
+    let mut config = priced_gateway_config();
+    for r in routers {
+        config.routers.insert(
+            r.to_string(),
+            RouterConfig {
+                adapter: None,
+                url: "http://localhost".to_string(),
+                api_key_env: None,
+                api_key: None,
+                bearer_token: None,
+                enabled: true,
+                timeout_ms: None,
+                headers: HashMap::new(),
+            },
+        );
+    }
+    for m in models {
+        config.models.insert(m.id.clone(), m);
+    }
+    config.chains.insert(
+        "c".to_string(),
+        FallbackChainConfig {
+            id: "c".to_string(),
+            capability: Capability::TextChat,
+            models: entries,
+            fallback_triggers: vec![
+                FallbackTrigger::RateLimit,
+                FallbackTrigger::Timeout,
+                FallbackTrigger::ProviderError,
+                FallbackTrigger::ModelUnavailable,
+                FallbackTrigger::BudgetExceeded,
+            ],
+        },
+    );
+    Gateway::new(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+}
+
+#[tokio::test]
+async fn an_invalid_structured_reply_never_falls_back_even_with_every_trigger_listed() {
+    let bad = Arc::new(ScriptedChatFake::new("bad", "not json"));
+    let good = Arc::new(ScriptedChatFake::new("good", r#"{"verdict":"pass"}"#));
+    let pricing = priced_gateway_config().models["priced"].pricing.clone();
+    let gw = all_triggers_chain(
+        vec![
+            priced_model_cfg("bad", pricing.clone(), true),
+            priced_model_cfg("good", pricing, true),
+        ],
+        vec!["bad", "good"],
+        vec![chain_entry("bad", "bad", 1), chain_entry("good", "good", 2)],
+    );
+    gw.adapters.register_chat(bad.clone()).await;
+    gw.adapters.register_chat(good.clone()).await;
+
+    let mut req = chain_request();
+    with_response_format(
+        &mut req,
+        crate::types::request::ResponseFormat::JsonSchema {
+            name: "verdict".to_string(),
+            schema: verdict_schema(),
+            strict: false,
+        },
+    );
+    let err = gw.execute(&req).await.expect_err("typed, no fall-back");
+    let r = rejection_of(&err);
+    assert_eq!(r.model, "bad");
+    assert_eq!(bad.calls(), 1);
+    assert_eq!(good.calls(), 0, "the next candidate is never called");
+}
+
+#[tokio::test]
+async fn a_retry_that_ignores_the_rejected_model_is_served_by_the_next_candidate() {
+    use crate::types::request::RoutingPreferences;
+    let bad = Arc::new(ScriptedChatFake::new("bad", "not json"));
+    let good = Arc::new(ScriptedChatFake::new("good", r#"{"verdict":"pass"}"#));
+    let pricing = priced_gateway_config().models["priced"].pricing.clone();
+    let gw = all_triggers_chain(
+        vec![
+            priced_model_cfg("bad", pricing.clone(), true),
+            priced_model_cfg("good", pricing, true),
+        ],
+        vec!["bad", "good"],
+        vec![chain_entry("bad", "bad", 1), chain_entry("good", "good", 2)],
+    );
+    gw.adapters.register_chat(bad.clone()).await;
+    gw.adapters.register_chat(good.clone()).await;
+
+    let mut req = chain_request();
+    with_response_format(
+        &mut req,
+        crate::types::request::ResponseFormat::JsonSchema {
+            name: "verdict".to_string(),
+            schema: verdict_schema(),
+            strict: false,
+        },
+    );
+    let err = gw.execute(&req).await.expect_err("first call rejected");
+    let rejected_model = rejection_of(&err).model.clone();
+
+    let mut retry = req.clone();
+    retry.routing = Some(RoutingPreferences {
+        sort: None,
+        only: None,
+        ignore: Some(crate::types::request::CandidateSet {
+            routers: Vec::new(),
+            models: vec![rejected_model],
+        }),
+        order: None,
+        ranking: None,
+    });
+    let resp = gw.execute(&retry).await.expect("retry served by next");
+    assert_eq!(resp.model.as_deref(), Some("good"));
+    assert_eq!(good.calls(), 1);
+}
+
+#[tokio::test]
+async fn a_structured_request_falls_past_an_unsupporting_candidate_and_names_the_model_that_answered()
+ {
+    let unsupported = err_fake("bad", |a| GatewayError::Unsupported {
+        adapter: a.to_string(),
+        what: "response_format".to_string(),
+    });
+    let good = Arc::new(ScriptedChatFake::new("good", r#"{"verdict":"pass"}"#));
+    let pricing = priced_gateway_config().models["priced"].pricing.clone();
+    let gw = all_triggers_chain(
+        vec![
+            priced_model_cfg("bad", pricing.clone(), true),
+            priced_model_cfg("good", pricing, true),
+        ],
+        vec!["bad", "good"],
+        vec![chain_entry("bad", "bad", 1), chain_entry("good", "good", 2)],
+    );
+    gw.adapters.register_chat(unsupported).await;
+    gw.adapters.register_chat(good).await;
+
+    let mut req = chain_request();
+    with_response_format(
+        &mut req,
+        crate::types::request::ResponseFormat::JsonSchema {
+            name: "verdict".to_string(),
+            schema: verdict_schema(),
+            strict: false,
+        },
+    );
+    let resp = gw.execute(&req).await.expect("second candidate serves");
+    assert_eq!(resp.model.as_deref(), Some("good"));
+    assert_eq!(resp.attempts.len(), 2);
+    assert_eq!(
+        resp.attempts[0].status,
+        crate::types::trace::AttemptStatus::Failed
+    );
+}
+
+#[tokio::test]
+async fn a_chain_entry_flagged_without_structured_output_is_skipped_not_attempted() {
+    let bad = Arc::new(ScriptedChatFake::new("bad", r#"{"verdict":"pass"}"#));
+    let good = Arc::new(ScriptedChatFake::new("good", r#"{"verdict":"pass"}"#));
+    let pricing = priced_gateway_config().models["priced"].pricing.clone();
+    let gw = all_triggers_chain(
+        vec![
+            priced_model_cfg("bad", pricing.clone(), false),
+            priced_model_cfg("good", pricing, true),
+        ],
+        vec!["bad", "good"],
+        vec![chain_entry("bad", "bad", 1), chain_entry("good", "good", 2)],
+    );
+    gw.adapters.register_chat(bad.clone()).await;
+    gw.adapters.register_chat(good).await;
+
+    let mut req = chain_request();
+    with_response_format(
+        &mut req,
+        crate::types::request::ResponseFormat::JsonSchema {
+            name: "verdict".to_string(),
+            schema: verdict_schema(),
+            strict: false,
+        },
+    );
+    let resp = gw.execute(&req).await.expect("served by good");
+    assert_eq!(resp.model.as_deref(), Some("good"));
+    assert_eq!(bad.calls(), 0, "flagged candidate never attempted");
+}
+
+#[tokio::test]
+async fn an_invalid_structured_reply_is_recorded_with_the_tokens_and_cost_the_provider_billed() {
+    use crate::store::GatewayStore;
+    let store = Arc::new(InMemoryStore::default());
+    let gw = Gateway::new(
+        priced_gateway_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone());
+    gw.adapters
+        .register_chat(Arc::new(ScriptedChatFake::new("priced", "not json")))
+        .await;
+
+    let session_id = Uuid::new_v4();
+    let mut req = schema_request();
+    req.session_id = Some(session_id);
+    let err = gw.execute(&req).await.expect_err("rejected");
+    let r = rejection_of(&err);
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.status, crate::store::CallStatus::Failed);
+    assert_eq!(row.input_tokens, Some(1000));
+    assert_eq!(row.output_tokens, Some(500));
+    assert!(row.cost_usd > 0.0, "cost_usd {}", row.cost_usd);
+    assert_eq!(row.id, r.attribution.call_id);
+    let error_type = row.error_type.as_deref().expect("error_type");
+    assert!(
+        error_type.starts_with("structured_output_invalid:"),
+        "{error_type}"
+    );
+
+    let traces = store.get_traces_by_call(row.id).await.expect("traces");
+    assert_eq!(traces.len(), 1);
+    assert!(
+        traces[0].trace.actual_cost.is_some(),
+        "trace actual_cost present"
+    );
+
+    let billed = err.billed().expect("billed");
+    assert_eq!(billed.adapter, row.adapter);
+    assert_eq!(billed.model, row.model);
+    assert_eq!(billed.usage.map(|u| u.input_tokens), row.input_tokens);
+    assert_eq!(billed.cost.map(|c| c.total_cost), Some(row.cost_usd));
+}
+
+#[tokio::test]
+async fn a_rejected_reply_commits_its_reservation_exactly_once_with_the_provider_actuals() {
+    let store = Arc::new(RecordingStore::default());
+    let constraints = ConstraintsConfig {
+        tiers: HashMap::from([(
+            "free".to_string(),
+            TierConstraints {
+                quota: requests_per_day(2),
+                per_capability: HashMap::new(),
+            },
+        )]),
+        default: None,
+    };
+    let mut config = priced_gateway_config();
+    config.constraints = constraints;
+    let gw = Gateway::new(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone() as Arc<dyn crate::store::GatewayStore>);
+    gw.adapters
+        .register_chat(Arc::new(ScriptedChatFake::new("priced", "not json")))
+        .await;
+
+    let mut req = schema_request();
+    req.session_id = Some(Uuid::new_v4());
+    req.auth = Some(AuthContext {
+        subject_id: Uuid::new_v4(),
+        tier: Some("free".to_string()),
+    });
+    let err = gw.execute(&req).await.expect_err("rejected");
+    assert!(
+        matches!(err, GatewayError::StructuredOutputInvalid(_)),
+        "{err:?}"
+    );
+
+    let calls = store.quota_calls();
+    let commits: Vec<&QuotaCall> = calls
+        .iter()
+        .filter(|c| matches!(c, QuotaCall::Commit { .. }))
+        .collect();
+    assert_eq!(commits.len(), 1, "committed exactly once: {calls:?}");
+    let QuotaCall::Commit { actual, .. } = commits[0] else {
+        unreachable!()
+    };
+    assert_eq!(actual.requests, 1);
+    assert_eq!(actual.input_tokens, 1000);
+    assert_eq!(actual.output_tokens, 500);
+    // cost 1000@0.0008 + 500@0.004 = $0.0028 -> 3 millis.
+    assert_eq!(actual.cost_usd_millis, 3);
+    assert!(
+        !calls.iter().any(|c| matches!(c, QuotaCall::Release { .. })),
+        "never released: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_reply_ends_its_hold_so_the_limit_counts_it() {
+    use crate::store::GatewayStore;
+    let store = Arc::new(InMemoryStore::default());
+    let subject = Uuid::new_v4();
+    let constraints = ConstraintsConfig {
+        tiers: HashMap::from([(
+            "free".to_string(),
+            TierConstraints {
+                quota: requests_per_day(2),
+                per_capability: HashMap::new(),
+            },
+        )]),
+        default: None,
+    };
+    let mut config = priced_gateway_config();
+    config.constraints = constraints;
+    let gw = Gateway::new(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone());
+    gw.adapters
+        .register_chat(Arc::new(ScriptedChatFake::new("priced", "not json")))
+        .await;
+
+    let mk = |bad: bool| {
+        let mut r = if bad {
+            schema_request()
+        } else {
+            priced_chat_request()
+        };
+        r.session_id = Some(Uuid::new_v4());
+        r.auth = Some(AuthContext {
+            subject_id: subject,
+            tier: Some("free".to_string()),
+        });
+        r
+    };
+    gw.execute(&mk(true)).await.expect_err("rejected");
+    // The hold ended as a commit, not a leak: one slot used, one left.
+    gw.execute(&mk(false))
+        .await
+        .expect("second call within limit");
+    let err = gw.execute(&mk(false)).await.expect_err("limit exhausted");
+    assert!(
+        matches!(err, GatewayError::QuotaExceeded { .. }),
+        "got {err:?}"
+    );
+    let usage = store
+        .get_usage_since(subject, chrono::Utc::now() - chrono::Duration::hours(1))
+        .await
+        .expect("usage");
+    assert_eq!(usage.requests, 2);
+}
+
+#[tokio::test]
+async fn a_rejection_carries_its_cost_with_no_store_attached() {
+    let fake = Arc::new(ScriptedChatFake::new("priced", "not json"));
+    let gw = scripted_priced_gateway(fake).await;
+    let err = gw.execute(&schema_request()).await.expect_err("rejected");
+    let r = rejection_of(&err);
+    assert_eq!(
+        r.attribution.cost_basis,
+        crate::types::cost::CostBasis::Priced
+    );
+    assert!(r.attribution.cost.as_ref().unwrap().total_cost > 0.0);
+    assert!(err.billed().unwrap().cost.is_some());
+}
+
+#[tokio::test]
+async fn a_wildcard_error_handler_that_calls_billed_charges_a_rejected_reply() {
+    use crate::store::GatewayStore;
+    let store = Arc::new(InMemoryStore::default());
+    let gw = Gateway::new(
+        priced_gateway_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone());
+    gw.adapters
+        .register_chat(Arc::new(ScriptedChatFake::new("priced", "not json")))
+        .await;
+    let session_id = Uuid::new_v4();
+    let mut req = schema_request();
+    req.session_id = Some(session_id);
+
+    // The consumer shape: only Ok and Err arms; the wildcard charges billed().
+    let charged: f64 = match gw.execute(&req).await {
+        Ok(_) => 0.0,
+        Err(e) => e
+            .billed()
+            .and_then(|b| b.cost)
+            .map(|c| c.total_cost)
+            .unwrap_or(0.0),
+    };
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(charged, rows[0].cost_usd);
+    assert!(charged > 0.0);
+}
+
+#[tokio::test]
+async fn an_invalid_structured_reply_counts_as_a_healthy_endpoint() {
+    let mut gw = Gateway::new(
+        priced_gateway_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    );
+    gw.adapters
+        .register_chat(Arc::new(ScriptedChatFake::new("priced", "not json")))
+        .await;
+    let outcomes: RecordedOutcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    gw.recorders
+        .push(Arc::new(OutcomeRecorder(outcomes.clone())));
+
+    let _ = gw.execute(&schema_request()).await.expect_err("rejected");
+    let outcomes = outcomes.lock().unwrap();
+    assert_eq!(outcomes.len(), 1, "one outcome dispatched");
+    assert_eq!(outcomes[0].0, crate::gates::AttemptPhase::Complete);
+    assert!(outcomes[0].1, "the endpoint answered: success");
+    assert_eq!(outcomes[0].2, Some(500));
+}
+
+#[tokio::test]
+async fn an_invalid_schema_is_refused_before_any_provider_call() {
+    let store = Arc::new(RecordingStore::default());
+    let constraints = ConstraintsConfig {
+        tiers: HashMap::from([(
+            "free".to_string(),
+            TierConstraints {
+                quota: requests_per_day(100),
+                per_capability: HashMap::new(),
+            },
+        )]),
+        default: None,
+    };
+    let mut config = priced_gateway_config();
+    config.constraints = constraints;
+    let gw = Gateway::new(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone() as Arc<dyn crate::store::GatewayStore>);
+    let fake = Arc::new(ScriptedChatFake::new("priced", "{}"));
+    gw.adapters.register_chat(fake.clone()).await;
+
+    let mut req = priced_chat_request();
+    req.session_id = Some(Uuid::new_v4());
+    req.auth = Some(AuthContext {
+        subject_id: Uuid::new_v4(),
+        tier: Some("free".to_string()),
+    });
+    with_response_format(
+        &mut req,
+        crate::types::request::ResponseFormat::JsonSchema {
+            name: "bad".to_string(),
+            schema: serde_json::json!({"type": 7}),
+            strict: false,
+        },
+    );
+    let err = gw.execute(&req).await.expect_err("invalid schema refused");
+    assert!(
+        matches!(err, GatewayError::InvalidRequest { .. }),
+        "got {err:?}"
+    );
+    assert_eq!(fake.calls(), 0, "zero adapter calls");
+    assert!(
+        store.quota_calls().is_empty(),
+        "zero reservations: {:?}",
+        store.quota_calls()
+    );
+    assert!(store.calls_for("priced").is_empty(), "zero rows");
+}
+
+#[tokio::test]
+async fn the_rejection_and_its_ledger_row_do_not_contain_the_reply_text() {
+    use crate::store::GatewayStore;
+    const SENTINEL: &str = "SENTINEL-reply-text";
+
+    // Sentinel as a model-chosen PROPERTY NAME (additionalProperties).
+    for (label, schema, content) in [
+        (
+            "property name",
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": {"type": "integer"}
+            }),
+            format!(r#"{{"{SENTINEL}": "x"}}"#),
+        ),
+        (
+            "instance value",
+            serde_json::json!({
+                "type": "object",
+                "properties": {"a": {"enum": ["ok"]}}
+            }),
+            format!(r#"{{"a": "{SENTINEL}"}}"#),
+        ),
+    ] {
+        let store = Arc::new(InMemoryStore::default());
+        let gw = Gateway::new(
+            priced_gateway_config(),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        )
+        .with_store(store.clone());
+        gw.adapters
+            .register_chat(Arc::new(ScriptedChatFake::new("priced", &content)))
+            .await;
+        let session_id = Uuid::new_v4();
+        let mut req = priced_chat_request();
+        req.session_id = Some(session_id);
+        with_response_format(
+            &mut req,
+            crate::types::request::ResponseFormat::JsonSchema {
+                name: "t".to_string(),
+                schema,
+                strict: false,
+            },
+        );
+        let err = gw.execute(&req).await.expect_err("rejected");
+        let r = rejection_of(&err);
+        assert!(!err.to_string().contains(SENTINEL), "{label}: Display");
+        assert!(!format!("{err:?}").contains(SENTINEL), "{label}: Debug");
+        assert!(
+            !format!("{:?}", r.failure).contains(SENTINEL),
+            "{label}: failure Debug"
+        );
+        let last = r.attempts_detail.last().expect("rejected attempt");
+        assert!(
+            !last.error.as_deref().unwrap_or("").contains(SENTINEL),
+            "{label}: attempt error"
+        );
+        let rows = store
+            .get_inference_calls_by_session(session_id)
+            .await
+            .expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert!(
+            !rows[0]
+                .error_type
+                .as_deref()
+                .unwrap_or("")
+                .contains(SENTINEL),
+            "{label}: row error_type"
+        );
+        let row_json = serde_json::to_string(&rows[0]).expect("row JSON");
+        assert!(!row_json.contains(SENTINEL), "{label}: row JSON");
+    }
+}
+
+fn tool_call_turn_fake() -> ScriptedChatFake {
+    let mut fake = ScriptedChatFake::new("priced", "");
+    fake.content = None;
+    fake.finish_reason = Some(crate::types::io::FinishReason::ToolCalls);
+    fake.tool_calls = vec![crate::types::request::ToolCall {
+        id: "call_1".to_string(),
+        name: "ping".to_string(),
+        arguments: "{}".to_string(),
+    }];
+    fake
+}
+
+fn ping_tool() -> crate::types::request::ToolDefinition {
+    crate::types::request::ToolDefinition {
+        name: "ping".to_string(),
+        description: None,
+        input_schema: serde_json::json!({"type": "object"}),
+    }
+}
+
+#[tokio::test]
+async fn a_tool_call_turn_with_declared_tools_is_not_validated() {
+    let gw = scripted_priced_gateway(Arc::new(tool_call_turn_fake())).await;
+    let mut req = schema_request();
+    match &mut req.payload {
+        Payload::Chat { tools, .. } => *tools = vec![ping_tool()],
+        _ => unreachable!(),
+    }
+    let resp = gw.execute(&req).await.expect("tool turn passes");
+    assert!(resp.success);
+    assert_eq!(resp.tool_calls.len(), 1);
+}
+
+#[tokio::test]
+async fn a_tool_call_reply_to_a_request_without_tools_is_validated() {
+    let gw = scripted_priced_gateway(Arc::new(tool_call_turn_fake())).await;
+    let err = gw
+        .execute(&schema_request())
+        .await
+        .expect_err("typed Empty");
+    let r = rejection_of(&err);
+    assert_eq!(
+        r.failure,
+        crate::types::error::StructuredOutputFailure::Empty
+    );
+}
+
+#[tokio::test]
+async fn a_tool_call_reply_under_tool_choice_none_is_validated() {
+    use crate::types::request::ToolChoice;
+    let gw = scripted_priced_gateway(Arc::new(tool_call_turn_fake())).await;
+    let mut req = schema_request();
+    match &mut req.payload {
+        Payload::Chat {
+            tools, tool_choice, ..
+        } => {
+            *tools = vec![ping_tool()];
+            *tool_choice = Some(ToolChoice::None);
+        }
+        _ => unreachable!(),
+    }
+    let err = gw.execute(&req).await.expect_err("typed Empty");
+    let r = rejection_of(&err);
+    assert_eq!(
+        r.failure,
+        crate::types::error::StructuredOutputFailure::Empty
+    );
+}
+
+#[tokio::test]
+async fn a_degraded_placeholder_reply_is_returned_as_before_and_never_reported_as_billed() {
+    use crate::store::GatewayStore;
+    let store = Arc::new(InMemoryStore::default());
+    let gw = test_gateway().with_store(store.clone());
+    register_noop(&gw).await;
+    let mut req = chat_request();
+    with_response_format(
+        &mut req,
+        crate::types::request::ResponseFormat::JsonSchema {
+            name: "verdict".to_string(),
+            schema: verdict_schema(),
+            strict: false,
+        },
+    );
+    let resp = gw.execute(&req).await.expect("degraded reply returned");
+    assert!(!resp.success, "degraded placeholder as before");
+    assert!(resp.attribution.is_some());
+    let rows = store
+        .get_inference_calls_by_session(req.session_id.unwrap_or_default())
+        .await
+        .expect("rows");
+    assert!(
+        rows.iter()
+            .all(|r| r.status == crate::store::CallStatus::Success),
+        "no rejection row: {rows:?}"
+    );
+}
