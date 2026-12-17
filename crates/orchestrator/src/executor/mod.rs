@@ -37,6 +37,25 @@ use support::{
     fold_journal, input_hash, project_agent_outputs, ready_nodes,
 };
 
+/// Who a run's model calls are metered against (gh#241 S19). One
+/// [`Executor`] drives many runs, so the caller is resolved per run, at
+/// dispatch — never a per-executor value (that would charge every run to
+/// one subject) and never a journaled field (limits frozen at submit
+/// would outlive a cap the operator lowered mid-pause; the journal stays
+/// untouched). Independent of `with_issuer`: the issuer is a human-gate
+/// principal, the caller is a metering identity — a consumer's resolver
+/// may derive one from the other.
+#[async_trait::async_trait]
+pub trait CallerResolver: Send + Sync {
+    /// The caller for `run`. `Ok(None)` dispatches without identity
+    /// (refused by the gateway under `require_auth`); `Err` fails the
+    /// node and nothing is dispatched.
+    async fn caller(
+        &self,
+        run: RunId,
+    ) -> Result<Option<kernel::types::request::AuthContext>, OrchestratorError>;
+}
+
 /// The deterministic executor over a durable journal, wired to the gateway.
 #[derive(Clone)]
 pub struct Executor {
@@ -151,6 +170,12 @@ pub struct Executor {
     /// only the approver-list / issuer match runs. Set via
     /// [`with_authorizer`](Self::with_authorizer).
     authorizer: Option<Arc<dyn orchestrator_core::Authorizer>>,
+    /// gh#241 S19: resolves the billing identity (`AuthContext`) for the
+    /// run being driven; both gateway call sites stamp it onto requests
+    /// that carry no auth of their own. `None` (the default) ⇒ no stamping,
+    /// byte-identical dispatch. Set via
+    /// [`with_caller_resolver`](Self::with_caller_resolver).
+    caller_resolver: Option<Arc<dyn CallerResolver>>,
 }
 
 /// The terminal outcome of a run: the nodes that completed, the first failure,
@@ -1126,6 +1151,7 @@ impl Executor {
             resumed: false,
             issuer: None,
             authorizer: None,
+            caller_resolver: None,
         }
     }
 
@@ -1400,6 +1426,16 @@ impl Executor {
     /// approver-list / issuer match still runs.
     pub fn with_authorizer(mut self, authorizer: Arc<dyn orchestrator_core::Authorizer>) -> Self {
         self.authorizer = Some(authorizer);
+        self
+    }
+
+    /// Wire the per-run caller resolver (gh#241 S19): at both gateway call
+    /// sites, a request carrying no auth is stamped with the
+    /// [`CallerResolver`]'s `AuthContext` for the run being driven, so
+    /// every call charges that caller. Default none ⇒ byte-identical
+    /// dispatch.
+    pub fn with_caller_resolver(mut self, resolver: Arc<dyn CallerResolver>) -> Self {
+        self.caller_resolver = Some(resolver);
         self
     }
 

@@ -489,7 +489,10 @@ async fn every_gateway_call_a_run_makes_carries_its_caller() {
         crate::metering::with_run(run, async { exec.dispatch_metered(&request, &meter).await })
             .await
             .expect("dispatch returns");
-    dispatched.expect("served");
+    match dispatched {
+        Ok(_) => {}
+        Err(_) => panic!("the builder's request must serve"),
+    }
     assert_rows_charged_to(&store.rows(), subject, caller);
 }
 
@@ -671,7 +674,7 @@ async fn a_dollar_capped_callers_streamed_agent_loop_stops_at_the_cap() {
     );
     let rows = store.rows();
     assert_rows_charged_to(&rows, subject, caller);
-    let charged: u64 = rows.iter().map(|r| r.charged_usd_micros).sum();
+    let charged: u64 = rows.iter().map(|r| r.charged_usd_micros.unwrap_or(0)).sum();
     assert!(charged > 0, "served turns charged the caller");
     assert!(
         charged <= 100_000,
