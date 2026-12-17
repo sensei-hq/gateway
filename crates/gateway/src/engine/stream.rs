@@ -531,7 +531,7 @@ impl super::Gateway {
                         }
                     }
 
-                    let tokens = usage_acc.unwrap_or_default();
+                    let tokens = usage_acc.clone().unwrap_or_default();
 
                     // Throughput is only knowable here. The acquisition dispatch at the
                     // top of this block recorded LATENCY (time until the stream started
@@ -654,10 +654,19 @@ impl super::Gateway {
                         Some(call) => super::commit_quota(&store, &reservation, call).await,
                         None => super::release_quota(&store, &reservation).await,
                     }
+                    let mut done_attribution = Box::new(super::attribution::attribute(
+                        Uuid::new_v4(),
+                        candidate,
+                        &candidate.api_model_id,
+                        usage_acc.as_ref(),
+                        super::attribution::Outcome::Served,
+                        presumption,
+                        0,
+                    ));
+                    done_attribution.credential_source = credential_source;
                     yield StreamEvent::Done {
                         model: candidate.model.clone(),
-                        tokens,
-                        cost,
+                        attribution: done_attribution,
                         routing: decision,
                     };
                     return;

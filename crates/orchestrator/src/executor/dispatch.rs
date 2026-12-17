@@ -615,6 +615,7 @@ struct Prepared<'a> {
 /// than a reported figure. A streamed `Done` from chunks that carried no usage
 /// holds the default; treating it as unreported keeps the charge rules
 /// identical to the unary path, where `usage: None` marks the same thing.
+#[allow(dead_code)] // removed by the S8 green assembly rewrite
 fn usage_is_default(u: &kernel::types::cost::TokenUsage) -> bool {
     u.input_tokens == 0
         && u.output_tokens == 0
@@ -1458,7 +1459,7 @@ impl Executor {
     /// other terminal stream error fails with its message. Chunks already
     /// forwarded stay forwarded — observation only — and the turn journals
     /// nothing, exactly like a unary gateway failure.
-    async fn drain_stream(
+    pub(super) async fn drain_stream(
         &self,
         run: RunId,
         node: &NodeId,
@@ -1531,18 +1532,13 @@ impl Executor {
                 }
                 kernel::types::request::StreamEvent::Done {
                     model,
-                    tokens,
-                    cost,
+                    attribution,
                     routing,
                 } => {
                     finished = true;
                     done_model = Some(model);
-                    done_usage = if usage_is_default(&tokens) {
-                        None
-                    } else {
-                        Some(tokens)
-                    };
-                    done_cost = cost;
+                    done_usage = attribution.usage.clone();
+                    done_cost = attribution.cost.as_ref().map_or(0.0, |c| c.total_cost);
                     done_routing = routing;
                 }
                 kernel::types::request::StreamEvent::Error {

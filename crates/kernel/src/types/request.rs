@@ -1108,8 +1108,11 @@ pub enum StreamEvent {
     },
     Done {
         model: String,
-        tokens: TokenUsage,
-        cost: f64,
+        /// The finished call's attribution (gh#241 S8): usage, priced
+        /// cost and basis, and the charge — replacing the ambiguous
+        /// zero-means-unknown `tokens`/`cost` scalars. Boxed to match
+        /// the `InferenceResponse::routing` precedent.
+        attribution: Box<Attribution>,
         /// Why these candidates came out in this order — the same
         /// [`RoutingDecision`] `execute` puts on [`InferenceResponse::routing`].
         /// `None` when no strategy ordered anything (a tier-1 direct request).
@@ -2587,14 +2590,27 @@ mod tests {
 
         let event = StreamEvent::Done {
             model: "m".to_string(),
-            tokens: TokenUsage::default(),
-            cost: 0.01,
+            attribution: Box::new(Attribution {
+                call_id: uuid::Uuid::new_v4(),
+                router: "r".to_string(),
+                model: "m".to_string(),
+                api_model_id: "m".to_string(),
+                usage: None,
+                cost: None,
+                cost_basis: crate::types::cost::CostBasis::Unpriced,
+                cost_estimated: None,
+                charged_usd_micros: 0,
+                credential_source: None,
+            }),
             routing: None,
         };
         match event {
-            StreamEvent::Done { model, cost, .. } => {
+            StreamEvent::Done {
+                model, attribution, ..
+            } => {
                 assert_eq!(model, "m");
-                assert!((cost - 0.01).abs() < f64::EPSILON);
+                assert_eq!(attribution.model, "m");
+                assert!(attribution.cost.is_none());
             }
             _ => panic!("wrong variant"),
         }

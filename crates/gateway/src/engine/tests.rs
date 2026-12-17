@@ -5011,15 +5011,14 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
     }
     match &events[2] {
         StreamEvent::Done {
-            model,
-            tokens,
-            cost,
-            ..
+            model, attribution, ..
         } => {
             assert_eq!(model, "priced");
+            let tokens = attribution.usage.as_ref().expect("reported usage");
             assert_eq!(tokens.input_tokens, 1000);
             assert_eq!(tokens.output_tokens, 500);
             // input 1000/1000*0.0008 = 0.0008; output 500/1000*0.004 = 0.002; total 0.0028
+            let cost = attribution.cost.as_ref().expect("priced cost").total_cost;
             assert!((cost - 0.0028).abs() < 1e-9, "got {cost}");
         }
         other => panic!("expected Done, got {other:?}"),
@@ -11919,4 +11918,251 @@ async fn a_call_that_times_out_is_presumed_and_charged() {
         .expect("rows");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].charged_micros(), a.charged_usd_micros);
+}
+
+// ---------------------------------------------------------------------------
+// gh#241 S8: StreamEvent::Done carries attribution
+// ---------------------------------------------------------------------------
+
+struct StreamUsageFake {
+    usage: Option<TokenUsage>,
+}
+
+impl crate::adapters::capability::Model for StreamUsageFake {
+    fn id(&self) -> &str {
+        "priced"
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::adapters::capability::ChatModel for StreamUsageFake {
+    async fn chat(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+        Ok(crate::types::io::ChatResponse::default())
+    }
+
+    async fn chat_stream(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<
+        std::pin::Pin<
+            Box<
+                dyn futures::Stream<Item = Result<crate::types::request::StreamChunk, GatewayError>>
+                    + Send,
+            >,
+        >,
+        GatewayError,
+    > {
+        let usage = self.usage.clone();
+        let chunks = vec![
+            Ok(crate::types::request::StreamChunk {
+                content: "hello".to_string(),
+                finish_reason: None,
+                usage: None,
+                tool_calls: Vec::new(),
+            }),
+            Ok(crate::types::request::StreamChunk {
+                content: String::new(),
+                finish_reason: Some("stop".to_string()),
+                usage,
+                tool_calls: Vec::new(),
+            }),
+        ];
+        Ok(Box::pin(futures::stream::iter(chunks)))
+    }
+}
+
+fn done_attribution(events: &[StreamEvent]) -> Box<crate::types::cost::Attribution> {
+    match events.last() {
+        Some(StreamEvent::Done { attribution, .. }) => attribution.clone(),
+        other => panic!("expected Done, got {other:?}"),
+    }
+}
+
+async fn priced_stream_gateway(
+    pricing: Option<ModelPricing>,
+    usage: Option<TokenUsage>,
+    with_store: bool,
+) -> (Gateway, Option<Arc<InMemoryStore>>) {
+    let mut config = priced_gateway_config();
+    if pricing.is_some() {
+        config
+            .models
+            .get_mut("priced")
+            .expect("priced model")
+            .pricing = pricing;
+    } else {
+        config
+            .models
+            .get_mut("priced")
+            .expect("priced model")
+            .pricing = None;
+    }
+    let gw = Gateway::new(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    );
+    gw.adapters
+        .register_chat(Arc::new(StreamUsageFake { usage }))
+        .await;
+    if with_store {
+        let store = Arc::new(InMemoryStore::default());
+        let store2 = store.clone();
+        (gw.with_store(store), Some(store2))
+    } else {
+        (gw, None)
+    }
+}
+
+#[tokio::test]
+async fn a_finished_stream_carries_the_same_attribution_as_its_row() {
+    use crate::store::GatewayStore;
+    let usage = TokenUsage {
+        input_tokens: 1000,
+        output_tokens: 500,
+        total_tokens: 1500,
+        ..TokenUsage::default()
+    };
+    let (gw, store) = priced_stream_gateway(
+        priced_gateway_config().models["priced"].pricing.clone(),
+        Some(usage),
+        true,
+    )
+    .await;
+    let store = store.expect("store");
+    let session_id = Uuid::new_v4();
+    let mut req = priced_chat_request();
+    req.session_id = Some(session_id);
+    let events = collect_stream(&gw, &req).await;
+    let a = done_attribution(&events);
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Priced);
+    let cost = a.cost.as_ref().expect("priced");
+    assert!(
+        (cost.total_cost - 0.0028).abs() < 1e-12,
+        "{}",
+        cost.total_cost
+    );
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(a.call_id, row.id);
+    assert_eq!(row.cost_basis, Some(crate::types::cost::CostBasis::Priced));
+    assert_eq!(row.cost_usd, cost.total_cost);
+    assert_eq!(row.charged_usd_micros, Some(a.charged_usd_micros));
+    assert_eq!(row.input_tokens, Some(1000));
+}
+
+#[tokio::test]
+async fn a_stream_without_reported_usage_is_unmetered_not_free() {
+    use crate::store::GatewayStore;
+    let (gw, store) = priced_stream_gateway(
+        priced_gateway_config().models["priced"].pricing.clone(),
+        None,
+        true,
+    )
+    .await;
+    let store = store.expect("store");
+    let session_id = Uuid::new_v4();
+    let mut req = priced_chat_request();
+    req.session_id = Some(session_id);
+    let events = collect_stream(&gw, &req).await;
+    let a = done_attribution(&events);
+    assert!(a.cost.is_none(), "unknown cost is never reported as zero");
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Unmetered);
+    assert!(a.usage.is_none());
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].input_tokens, None);
+    assert_eq!(rows[0].cost_usd, 0.0);
+    assert_eq!(
+        rows[0].cost_basis,
+        Some(crate::types::cost::CostBasis::Unmetered)
+    );
+}
+
+#[tokio::test]
+async fn a_fee_priced_stream_without_usage_no_longer_costs_just_the_fee() {
+    use crate::store::GatewayStore;
+    let mut pricing = priced_gateway_config().models["priced"]
+        .pricing
+        .clone()
+        .unwrap();
+    pricing.per_request = Some(0.01);
+    let (gw, store) = priced_stream_gateway(Some(pricing.clone()), None, true).await;
+    let store = store.expect("store");
+    let session_id = Uuid::new_v4();
+    let mut req = priced_chat_request();
+    req.session_id = Some(session_id);
+    let events = collect_stream(&gw, &req).await;
+    let a = done_attribution(&events);
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Unmetered);
+
+    let candidate = crate::selection::SelectedModel {
+        model: "priced".to_string(),
+        router: "priced".to_string(),
+        router_config: priced_gateway_config().routers["priced"].clone(),
+        model_config: {
+            let mut m = priced_gateway_config().models["priced"].clone();
+            m.pricing = Some(pricing);
+            m
+        },
+        api_model_id: "priced".to_string(),
+        priority: 1,
+        cost_estimate: None,
+        plane: Default::default(),
+    };
+    let presumption = super::util::hold_usd(
+        &candidate,
+        super::util::estimate_input_tokens_pessimistic(&req.payload),
+        None,
+    )
+    .expect("priced candidate presumption");
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].cost_usd, 0.0, "not just the fee");
+    assert_eq!(
+        rows[0].cost_basis,
+        Some(crate::types::cost::CostBasis::Unmetered)
+    );
+    assert_eq!(
+        rows[0].charged_micros(),
+        crate::types::cost::usd_to_micros_ceil(presumption)
+    );
+    assert_eq!(a.charged_usd_micros, rows[0].charged_micros());
+}
+
+#[tokio::test]
+async fn a_store_less_stream_still_attributes_the_call() {
+    let (gw, _) = priced_stream_gateway(
+        priced_gateway_config().models["priced"].pricing.clone(),
+        Some(TokenUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            total_tokens: 15,
+            ..TokenUsage::default()
+        }),
+        false,
+    )
+    .await;
+    let first = done_attribution(&collect_stream(&gw, &priced_chat_request()).await);
+    let second = done_attribution(&collect_stream(&gw, &priced_chat_request()).await);
+    assert_ne!(first.call_id, Uuid::nil());
+    assert_ne!(first.call_id, second.call_id);
 }
