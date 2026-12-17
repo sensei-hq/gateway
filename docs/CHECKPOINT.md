@@ -1,38 +1,21 @@
-# docs/CHECKPOINT.md — current state (update per commit, overwrite, <40 lines)
+# Checkpoint — #240 stack merge + #239/#241 completion
 
-Slice: issue #156 AG-8 egress proxy — IMPLEMENTED, PR open, MERGE BLOCKED (handoff 2026-12-15).
-Branch `issue/156-egress-proxy`; PR #236 OPEN, MERGEABLE, no reviews.
-Done: per-sandbox CONNECT proxy (`EgressProxy`) + env steering; Linux deny-rest
-(landlock `ConnectTcp` to proxy port + TCP-only seccomp, child-hook self-test);
-macOS steering-only with NAMED direct-dial gap; fail-closed on setup failure;
-Deny/Any/ResourceCaps/fs untouched. Pushed; PR #236 created.
-CI on PR: 29 pass (incl. ubuntu build+test, fmt/clippy, CodeQL, coverage).
-Sole blocker: `build · test (macos-latest)`. Attempts 1–2 were cancelled by
-GitHub in the queue at exactly 15m0s (no runner, 0 steps) — infra queue
-timeout, not code. Attempt 3 was queued at handoff; this checkpoint push
-starts a fresh run on the new head.
-Merge block: repo ruleset refuses a plain merge while that check is
-incomplete. Repo auto-merge is disabled. `--admin` was NOT used; it needs
-the user's explicit authorization (asked 2026-12-15, unanswered at handoff).
-Local proof (this Mac, HEAD `49b2ecb`): every step of the CI macOS job in
-`.github/workflows/ci.yml` passes — build workspace, test `--features local`,
-build+test `--no-default-features`, test `--workspace` (exit codes verified
-on a clean rerun after freeing disk).
-Remaining: (1) get macos-latest green (rerun until GitHub assigns a runner)
-OR user-authorized admin merge; (2) merge PR #236; (3) verify issue #156
-CLOSED; (4) reset local to main.
-Next command: `gh pr checks 236 --watch`, then
-`gh pr merge 236 --merge --delete-branch` once green.
-Open questions: admin-merge authorization (user's call).
-Known-broken: none in code found. Infra: GitHub macOS queue cancels jobs
-waiting 15m with no runner. `/Volumes/Builds` was at 100Mi free; freed the
-16G `target/debug/incremental` cache (now ~12Gi free) — never plain
-`cargo clean` (deletes the target symlink); check `df` before big builds.
-Handoff note: the restarted `torii-gateway` daemon runs the OLD
-`~/.cargo/bin/torii-gateway` binary (2026-10-26). This repo is a library
-with no `torii-gateway` bin target, so #156 is NOT in the running daemon
-until the sensei/torii side bumps the dependency and reinstalls.
-Named enforcement limits: macOS direct-dial bypass (no Seatbelt port/host
-filter); Linux port-not-address precision (proxy port is loopback-only, so
-any other address on it is dead); CONNECT-only (plain-HTTP forward
-deferred); child-side DNS unavailable (UDP blocked, proxy resolves).
+## Done
+- #242 foundation merged to main (CI green incl. macOS).
+- #240 stack: PR #243 merged, PR #244 merged. PR #245 CI green except macOS pending; PR #246 stacked CI all-pass.
+- PR-5 (#241 cold: S3a Gemini thinking, S3b Anthropic stream input, S3c cache writes billed, S3d cache_write_per_1k, S21 llama.cpp usage) — PR #247 open off main. Test-first red+green per slice; workspace green at S3d, llama-cpp clippy/tests green at S21.
+
+## Remaining
+- Merge #245 when macOS lands, then update #246 onto main, watch CI, merge.
+- PR-7 #239 cold (S0,S3,S4,S8,S9); PR-6 #241 hot; PR-8 #239 hot; PR-9 caps; PR-10 workflows/store; PR-11 docs + 0.17.0.
+- Relay: controller lemon-pisces sent lane-init step; needs user account secret + muse key deposit before `relay lane init/register` for gateway-worker.
+
+## Next command
+gh pr checks 245 — merge when macOS green; then start PR-7 branch feat/239-structured-cold off origin/main in gateway-239-241 worktree.
+
+## Open questions
+- 9be58dd throttled-poll behaviour (kept; owner revisit candidate).
+- Q13/Q14 spec defaults taken without sign-off (from #240 spec).
+
+## Known-broken
+- Nothing known broken. macOS CI queue on #245 historically slow/cancels.
