@@ -11,6 +11,8 @@ use kernel::types::request::InferenceRequest;
 use kernel::types::trace::Attempt;
 use uuid::Uuid;
 
+use std::sync::Arc;
+
 use crate::selection::SelectedModel;
 use crate::store::{CallStatus, InferenceCall};
 
@@ -181,6 +183,176 @@ pub(super) fn ledger_row(a: &Attribution, facts: RowFacts<'_>) -> InferenceCall 
 /// Attach the attempted walk and its attribution to an exhaustion
 /// error (gh#241 S7): `AllAttemptsFailed` and `AllGated` carry both;
 /// any other error passes through unchanged.
+/// How long a bounded metering write may take before the caller
+/// gives up on it (gh#241 S13/S15): the terminal event must not wait
+/// on a stalled store. The abandoned-row write in [`AbandonGuard`]'s
+/// `Drop` runs under the same budget.
+pub(super) const METERING_WRITE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a dropped in-flight call needs its abandoned row built from
+/// (gh#241 S15): everything `attribute` + `ledger_row` read, captured
+/// at dispatch time. The usage snapshot refreshes as the stream
+/// reports it (`AbandonGuard::note_usage`); the rest is fixed per
+/// candidate.
+pub(super) struct AbandonFacts {
+    pub request: InferenceRequest,
+    pub candidate: SelectedModel,
+    pub call_id: Uuid,
+    pub usage: Option<TokenUsage>,
+    pub presumption: f64,
+    pub prior_charged_micros: u64,
+    pub started: std::time::Instant,
+    pub fallback_sequence: u8,
+    pub credential_source: Option<CredentialSource>,
+}
+
+enum AbandonState {
+    /// Reserved, but no candidate is currently dispatched.
+    Idle,
+    /// A candidate is in flight; dropping now settles it as abandoned.
+    Dispatching(Box<AbandonFacts>),
+    /// A terminal path decided the outcome (and built its row):
+    /// dropping does nothing.
+    Disarmed,
+}
+
+/// Settles a reserved call its caller abandoned (gh#241 S15):
+/// created right after `reserve_quota` at both entry points, told
+/// which candidate is currently dispatched, and disarmed by every
+/// terminal path once the outcome row is built — before awaiting
+/// that row's write, so a drop mid-write never writes a second row.
+/// Dropped armed mid-dispatch it spawns the abandoned row
+/// (`Failed`/`Unknown`, usage seen so far, charged at the
+/// presumption), inserts it within [`METERING_WRITE_BUDGET`], and
+/// commits; dropped armed idle it releases. With no runtime handle
+/// it does nothing and the hold expires (S13).
+pub(super) struct AbandonGuard {
+    store: Option<Arc<dyn crate::store::GatewayStore>>,
+    reservations: Vec<crate::store::Reservation>,
+    state: std::sync::Mutex<AbandonState>,
+}
+
+impl AbandonGuard {
+    pub(super) fn new(
+        store: Option<Arc<dyn crate::store::GatewayStore>>,
+        reservations: Vec<crate::store::Reservation>,
+    ) -> Self {
+        Self {
+            store,
+            reservations,
+            state: std::sync::Mutex::new(AbandonState::Idle),
+        }
+    }
+
+    /// Mark `facts`' candidate as the one now dispatched.
+    pub(super) fn dispatching(&self, facts: AbandonFacts) {
+        *self.state.lock().unwrap() = AbandonState::Dispatching(Box::new(facts));
+    }
+
+    /// No candidate is dispatched right now (between attempts, or the
+    /// stream finished): a drop releases instead of recording.
+    pub(super) fn idle(&self) {
+        *self.state.lock().unwrap() = AbandonState::Idle;
+    }
+
+    /// Refresh the in-flight usage snapshot (stream usage chunks).
+    pub(super) fn note_usage(&self, usage: Option<&TokenUsage>) {
+        if let AbandonState::Dispatching(facts) = &mut *self.state.lock().unwrap() {
+            facts.usage = usage.cloned();
+        }
+    }
+
+    /// Record the credential source once the attempt resolves it.
+    pub(super) fn note_credential_source(&self, source: Option<CredentialSource>) {
+        if let AbandonState::Dispatching(facts) = &mut *self.state.lock().unwrap() {
+            facts.credential_source = source;
+        }
+    }
+
+    /// The outcome is decided and its row built: a drop from here on
+    /// must not write a second (abandoned) row.
+    pub(super) fn disarm(&self) {
+        *self.state.lock().unwrap() = AbandonState::Disarmed;
+    }
+}
+
+impl Drop for AbandonGuard {
+    fn drop(&mut self) {
+        let state = std::mem::replace(&mut *self.state.lock().unwrap(), AbandonState::Disarmed);
+        match state {
+            AbandonState::Disarmed => {}
+            AbandonState::Idle => {
+                if self.reservations.is_empty() {
+                    return;
+                }
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    return;
+                };
+                let store = self.store.clone();
+                let reservations = self.reservations.clone();
+                handle.spawn(async move {
+                    for r in &reservations {
+                        super::release_quota(&store, &Some(r.clone())).await;
+                    }
+                });
+            }
+            AbandonState::Dispatching(facts) => {
+                let Some(store) = self.store.clone() else {
+                    return;
+                };
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    return;
+                };
+                let reservations = self.reservations.clone();
+                handle.spawn(async move {
+                    let mut attribution = Box::new(attribute(
+                        facts.call_id,
+                        &facts.candidate,
+                        &facts.candidate.api_model_id,
+                        facts.usage.as_ref(),
+                        Outcome::Failed(Billing::Unknown),
+                        Some(facts.presumption),
+                        facts.prior_charged_micros,
+                    ));
+                    attribution.credential_source = facts.credential_source;
+                    let call = ledger_row(
+                        &attribution,
+                        RowFacts {
+                            request: &facts.request,
+                            status: CallStatus::Failed,
+                            error_type: Some("abandoned".to_string()),
+                            duration_ms: facts.started.elapsed().as_millis() as u64,
+                            fallback_sequence: facts.fallback_sequence,
+                            credential_source: facts.credential_source,
+                            reservations: reservations.iter().map(|r| r.id).collect(),
+                        },
+                    );
+                    let landed = matches!(
+                        tokio::time::timeout(
+                            METERING_WRITE_BUDGET,
+                            store.insert_inference_call(&call),
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    );
+                    if landed {
+                        let store_opt = Some(store);
+                        for r in &reservations {
+                            super::commit_quota(&store_opt, &Some(r.clone()), &call).await;
+                        }
+                    } else {
+                        tracing::warn!(
+                            call_id = %call.id,
+                            reservations = ?call.reservations,
+                            "abandoned-call row write failed or timed out; hold left to expire (gh#241 S15)"
+                        );
+                    }
+                });
+            }
+        }
+    }
+}
+
 pub(super) fn attach(
     err: GatewayError,
     attempts: Vec<Attempt>,

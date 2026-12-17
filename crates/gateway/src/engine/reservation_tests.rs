@@ -1647,11 +1647,9 @@ async fn a_stream_dropped_mid_flight_is_recorded_and_charged() {
         Some(crate::types::cost::CostBasis::Presumed),
         "charged at the presumption, like any unmetered failure"
     );
-    assert!(
-        row.cost_usd > 0.0,
-        "the presumption priced: {}",
-        row.cost_usd
-    );
+    // cost_usd stays 0 on a Presumed row with no reported usage (the
+    // established Failed(Unknown) shape); the CHARGE is the pin.
+    assert_eq!(row.cost_usd, 0.0);
     assert_eq!(
         row.charged_usd_micros,
         Some(hold),

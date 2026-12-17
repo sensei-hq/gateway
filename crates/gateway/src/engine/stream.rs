@@ -128,6 +128,18 @@ impl super::Gateway {
             .reserve_quota(&config, request, input_tokens, attemptable)
             .await?;
 
+        // Abandon settlement (gh#241 S15): created beside the
+        // reservation, moved into the stream; dropping the stream
+        // mid-flight drops the guard, which settles the in-flight
+        // candidate as a row (or releases when idle).
+        let abandon_guard = super::attribution::AbandonGuard::new(
+            self.store.clone(),
+            reservation
+                .as_ref()
+                .map(|r| vec![r.clone()])
+                .unwrap_or_default(),
+        );
+
         // Owned state moved into the stream (it must be `'static`).
         // Move the selection-skips out for the `'static` closure — consumed only
         // at stream-exhaustion to decide `AllGated` vs a plain terminal error
@@ -343,6 +355,7 @@ impl super::Gateway {
                         },
                     );
                     let stream_start = Instant::now();
+
                     tracing::debug!(adapter = %candidate.router, model = %candidate.model, "streaming candidate");
                     for ev in pending_switches.drain(..) {
                         yield ev;
@@ -351,11 +364,33 @@ impl super::Gateway {
                     // Forward chunks. Accumulate the latest usage (the terminal
                     // chunk carries it) for the final `Done` event.
                     let mut usage_acc: Option<TokenUsage> = None;
+                    abandon_guard.dispatching(super::attribution::AbandonFacts {
+                        request: request.clone(),
+                        candidate: candidate.clone(),
+                        call_id,
+                        usage: usage_acc.clone(),
+                        presumption: super::util::hold_usd(
+                            candidate,
+                            super::util::estimate_input_tokens_pessimistic(&request.payload),
+                            match &request.payload {
+                                crate::types::request::Payload::Chat { max_tokens, .. } => {
+                                    *max_tokens
+                                }
+                                _ => None,
+                            },
+                        )
+                        .unwrap_or(0.0),
+                        prior_charged_micros,
+                        started: attempt_start,
+                        fallback_sequence: idx as u8,
+                        credential_source,
+                    });
                     while let Some(item) = inner.next().await {
                         match item {
                             Ok(chunk) => {
                                 if chunk.usage.is_some() {
                                     usage_acc = chunk.usage;
+                                    abandon_guard.note_usage(usage_acc.as_ref());
                                 }
                                 // Yield content and tool-call deltas. A
                                 // terminal chunk carrying only `finish_reason`
@@ -509,6 +544,7 @@ impl super::Gateway {
                                         },
                                     )
                                 });
+                                abandon_guard.disarm();
                                 let accepted =
                                     record_call_bounded(&store, failed_call.clone()).await;
                                 super::settle_quota(
@@ -531,6 +567,9 @@ impl super::Gateway {
                         }
                     }
 
+                    // The stream finished: no candidate is dispatched
+                    // anymore; the completion outcome below disarms.
+                    abandon_guard.idle();
                     let tokens = usage_acc.clone().unwrap_or_default();
 
                     // Throughput is only knowable here. The acquisition dispatch at the
@@ -633,6 +672,7 @@ impl super::Gateway {
                     // and the routing decision, and cancelling the in-flight
                     // write so no row lands either. "Delivered but unbilled"
                     // must not become "not delivered and unbilled".
+                    abandon_guard.disarm();
                     let accepted = record_call_bounded(&store, call.clone()).await;
                     // Settlement (gh#241 S13), AFTER the record and BEFORE
                     // the terminal yields — code after a `yield` may
@@ -786,6 +826,7 @@ impl super::Gateway {
                         },
                     )
                 });
+                abandon_guard.disarm();
                 let accepted =
                     record_call_bounded(&store, exhausted_call.clone()).await;
                 super::settle_quota(
@@ -851,6 +892,7 @@ impl super::Gateway {
             // released. (Unreachable by construction today — switch
             // targets always attempt — but settlement must not depend
             // on that proof.)
+            abandon_guard.disarm();
             super::release_quota(&store, &reservation).await;
             match super::exhaustion::all_gated_error(&skipped_owned, &contributions) {
                 Some(GatewayError::AllGated { resume_after, .. }) => {
@@ -882,7 +924,7 @@ impl super::Gateway {
 /// stream open. There is no configuration knob on purpose: this is not a tuning
 /// parameter but a liveness guarantee, and a deployment that could raise it
 /// would reintroduce exactly the head-of-line block it exists to prevent.
-const METERING_WRITE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+use super::attribution::METERING_WRITE_BUDGET;
 
 /// Persist one metering row, bounded by [`METERING_WRITE_BUDGET`].
 ///
