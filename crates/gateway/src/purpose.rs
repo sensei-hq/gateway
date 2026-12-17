@@ -177,7 +177,33 @@ pub async fn execute_purpose(
     purpose: &Purpose,
     input: &str,
 ) -> Result<PurposeResult, GatewayError> {
+    execute_purpose_inner(gateway, purpose, input, None).await
+}
+
+/// Execute a purpose workflow **for** `origin` (gh#241 S18): every step
+/// inherits the origin's full identity
+/// (inherit_caller), so each step charges the
+/// caller. [`execute_purpose`] stays the anonymous form — under
+/// `require_auth` its first step refuses.
+pub async fn execute_purpose_for(
+    gateway: &Gateway,
+    purpose: &Purpose,
+    input: &str,
+    origin: &InferenceRequest,
+) -> Result<PurposeResult, GatewayError> {
+    execute_purpose_inner(gateway, purpose, input, Some(origin)).await
+}
+
+async fn execute_purpose_inner(
+    gateway: &Gateway,
+    purpose: &Purpose,
+    input: &str,
+    origin: Option<&InferenceRequest>,
+) -> Result<PurposeResult, GatewayError> {
     let mut step_results: Vec<StepResult> = Vec::new();
+    // Attributions of the steps already paid for (gh#241 S18): a failure
+    // after step one returns them in the WorkflowAborted.
+    let mut served: Vec<kernel::types::cost::Attribution> = Vec::new();
     let total_start = Instant::now();
 
     for (i, step) in purpose.steps.iter().enumerate() {
@@ -187,10 +213,19 @@ pub async fn execute_purpose(
         let step_input = resolve_step_input(&step.input, input, &step_results);
 
         // Build the InferenceRequest for this step
-        let request = build_step_request(step, &step_input);
+        let mut request = build_step_request(step, &step_input);
+        if let Some(origin) = origin {
+            crate::consensus::inherit_caller(&mut request, origin);
+        }
 
         // Execute via gateway
-        let response = gateway.execute(&request).await?;
+        let response = match gateway.execute(&request).await {
+            Ok(r) => r,
+            Err(e) => return Err(crate::consensus::abort_workflow(e, served)),
+        };
+        if let Some(a) = &response.attribution {
+            served.push((**a).clone());
+        }
 
         // Extract text output from response
         let output = response

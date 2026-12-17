@@ -267,6 +267,21 @@ pub enum GatewayError {
         attribution: Option<Box<Attribution>>,
     },
 
+    /// A multi-leg workflow (consensus, purpose — gh#241 S18) stopped
+    /// mid-flight: `source` is the failure that ended it, and
+    /// `served_attributions` names every leg that was already paid for and
+    /// served, so the caller can reconcile instead of discovering paid legs
+    /// one ledger row at a time. Never constructed with an empty served
+    /// list — with nothing served the workflow returns `source` bare — and
+    /// a caller refusal (`QuotaExceeded` / `InvalidRequest`) is the only
+    /// source kind that aborts a consensus debate; other leg failures stay
+    /// per-leg results.
+    #[error("workflow aborted after {} served leg(s): {source}", served_attributions.len())]
+    WorkflowAborted {
+        source: Box<GatewayError>,
+        served_attributions: Vec<Attribution>,
+    },
+
     /// A model in the resolved chain is still provisioning (pulling / loading)
     /// and no ready fallback candidate exists. Terminal for this request — the
     /// caller retries once the supervisor reports the model ready. Never
@@ -362,6 +377,10 @@ impl GatewayError {
 
     pub fn is_retryable(&self) -> bool {
         match self {
+            // A workflow abort retries exactly when its ending failure
+            // would have (gh#241 S18): a quota refusal never, a provider
+            // fault yes.
+            GatewayError::WorkflowAborted { source, .. } => source.is_retryable(),
             GatewayError::AllAttemptsFailed { retryable, .. } => *retryable,
             other => matches!(
                 other,
@@ -421,6 +440,9 @@ impl GatewayError {
             | GatewayError::NotConfigured
             | GatewayError::InvalidConfig(_)
             | GatewayError::InvalidRequest { .. }
+            // A workflow abort is a whole-workflow outcome, not a
+            // candidate fault to elect fallback on (gh#241 S18).
+            | GatewayError::WorkflowAborted { .. }
             | GatewayError::Network(_)
             | GatewayError::Serialization(_) => false,
             // Handled by the early return above (D5); unreachable here, and `true` to stay correct.

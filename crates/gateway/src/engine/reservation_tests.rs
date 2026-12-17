@@ -2265,7 +2265,7 @@ fn workflow_setup() -> (GatewayConfig, HashMap<String, Arc<CountingOkAdapter>>) 
 
 async fn workflow_gateway(
     config: GatewayConfig,
-    store: Arc<RecordingStore>,
+    store: Arc<dyn crate::store::GatewayStore>,
     adapters: &HashMap<String, Arc<CountingOkAdapter>>,
 ) -> Gateway {
     let gw = gw_from(config).with_store(store);
@@ -2405,7 +2405,7 @@ async fn an_anonymous_consensus_is_refused_when_identity_is_required() {
 async fn a_consensus_whose_every_debater_is_refused_returns_the_refusal() {
     let (mut config, adapters) = workflow_setup();
     allow_requests(&mut config, 0);
-    let store = Arc::new(RecordingStore::default());
+    let store = Arc::new(crate::store::InMemoryStore::default());
     let gw = workflow_gateway(config, store.clone(), &adapters).await;
     let origin = workflow_origin(
         Uuid::new_v4(),
@@ -2435,7 +2435,7 @@ async fn a_capped_consensus_fails_as_a_whole_not_per_slot() {
     let (mut config, adapters) = workflow_setup();
     // Room for exactly two of the three debaters.
     allow_requests(&mut config, 2);
-    let store = Arc::new(RecordingStore::default());
+    let store = Arc::new(crate::store::InMemoryStore::default());
     let gw = workflow_gateway(config, store.clone(), &adapters).await;
     let origin = workflow_origin(
         Uuid::new_v4(),
@@ -2475,7 +2475,7 @@ async fn a_refusal_at_the_judge_returns_every_paid_leg() {
     let (mut config, adapters) = workflow_setup();
     // Room for the two debaters and the synthesizer — not the judge.
     allow_requests(&mut config, 3);
-    let store = Arc::new(RecordingStore::default());
+    let store = Arc::new(crate::store::InMemoryStore::default());
     let gw = workflow_gateway(config, store.clone(), &adapters).await;
     let session = Uuid::new_v4();
     let origin = workflow_origin(Uuid::new_v4(), Uuid::new_v4(), session, Uuid::new_v4());
@@ -2495,9 +2495,12 @@ async fn a_refusal_at_the_judge_returns_every_paid_leg() {
         }
         other => panic!("a refusal at the judge aborts the workflow, got {other:?}"),
     };
-    let mut row_ids: Vec<Uuid> = ["r0", "r1", "rs"]
-        .iter()
-        .flat_map(|r| store.calls_for(r).into_iter().map(|row| row.id))
+    let mut row_ids: Vec<Uuid> = store
+        .get_inference_calls_by_session(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.id)
         .collect();
     row_ids.sort();
     let mut served_sorted = served.clone();
@@ -2545,7 +2548,7 @@ async fn a_capped_panel_reports_the_refusal_in_its_slot() {
     // refusal surfaces inside the slot, not as the panel's error.
     let (mut config, adapters) = workflow_setup();
     allow_requests(&mut config, 0);
-    let store = Arc::new(RecordingStore::default());
+    let store = Arc::new(crate::store::InMemoryStore::default());
     let gw = workflow_gateway(config, store.clone(), &adapters).await;
     let mut spec = debate_spec(2, false);
     spec.panel.id = "panel-only".to_string();
@@ -2612,8 +2615,7 @@ fn purpose_gateway(store: Arc<RecordingStore>, allowance: Option<u64>) -> Gatewa
     if let Some(n) = allowance {
         allow_requests(&mut config, n);
     }
-    let gw = gw_from(config).with_store(store);
-    gw
+    gw_from(config).with_store(store)
 }
 
 fn two_step_purpose() -> crate::purpose::Purpose {

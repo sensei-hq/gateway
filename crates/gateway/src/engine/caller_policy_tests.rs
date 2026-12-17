@@ -1445,10 +1445,26 @@ async fn a_caller_only_consensus_never_dispatches_a_leg_on_the_operator_key() {
     request.credential_policy = CredentialPolicy::CallerOnly;
     let err = gw.execute_consensus_addressed(&request).await.unwrap_err();
 
-    assert!(
-        all_gated_provide(&err),
-        "the synthesizer leg fails closed for want of a caller key: {err}"
-    );
+    // gh#241 S18: the synthesizer failure now aborts the workflow NAMING
+    // the two paid debaters (it used to surface bare). The source is
+    // still the fail-closed AllGated/ProvideCredential.
+    match &err {
+        GatewayError::WorkflowAborted {
+            source,
+            served_attributions,
+        } => {
+            assert!(
+                all_gated_provide(source),
+                "the synthesizer leg fails closed for want of a caller key: {source}"
+            );
+            assert_eq!(
+                served_attributions.len(),
+                2,
+                "both paid debaters are named as served"
+            );
+        }
+        other => panic!("expected WorkflowAborted naming the debaters, got {other:?}"),
+    }
     assert_eq!(calls(&a), 1, "the debate ran on caller keys");
     assert_eq!(calls(&b), 1);
     assert_eq!(calls(&s), 0, "the synthesizer never dispatched");
