@@ -136,6 +136,14 @@ mod tests {
         }
     }
 
+    /// The default caller-credential scope (gh#240), behind a `OnceLock`
+    /// because the `ctx` helper returns a borrowing `SelectionCtx`.
+    fn default_caller_credentials() -> &'static crate::selection::CallerCredentialScope {
+        static SCOPE: std::sync::OnceLock<crate::selection::CallerCredentialScope> =
+            std::sync::OnceLock::new();
+        SCOPE.get_or_init(crate::selection::CallerCredentialScope::default)
+    }
+
     fn ctx<'a>(
         gateway_config: &'a GatewayConfig,
         health: &'a dyn EndpointHealthRead,
@@ -160,6 +168,7 @@ mod tests {
             router_health: &NeverCooling,
             model_lockout: &NeverLocked,
             preferences: None,
+            caller_credentials: default_caller_credentials(),
         }
     }
 

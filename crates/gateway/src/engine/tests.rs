@@ -104,6 +104,7 @@ pub(super) fn chat_request() -> InferenceRequest {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -190,6 +191,7 @@ pub(super) fn priced_chat_request() -> InferenceRequest {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -329,6 +331,7 @@ async fn execute_dispatches_rerank_through_the_registered_adapter() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -387,6 +390,7 @@ async fn rerank_without_adapter_is_a_miss_not_unsupported() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -550,6 +554,7 @@ async fn chain_selection_injects_resolved_api_model_id() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -1960,6 +1965,7 @@ async fn reserved_capability_returns_unsupported_not_no_adapter() {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
@@ -2039,6 +2045,7 @@ async fn execute_no_candidates_errors() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -2170,6 +2177,7 @@ async fn execute_with_direct_model() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -3798,6 +3806,10 @@ async fn per_call_credential_reaches_the_adapter() {
         seen: Arc<Mutex<Option<String>>>,
     }
     impl crate::adapters::capability::Model for Capturing {
+        fn uses_router_credential(&self) -> bool {
+            true
+        }
+
         fn id(&self) -> &str {
             "cap"
         }
@@ -3849,6 +3861,10 @@ async fn per_call_credential_reaches_the_stream_adapter() {
         seen: Arc<Mutex<Option<String>>>,
     }
     impl crate::adapters::capability::Model for CapturingStreamer {
+        fn uses_router_credential(&self) -> bool {
+            true
+        }
+
         fn id(&self) -> &str {
             "cap"
         }
@@ -4358,6 +4374,10 @@ pub(super) struct FakeStreamer {
 }
 
 impl crate::adapters::capability::Model for FakeStreamer {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -4427,6 +4447,10 @@ pub(super) struct FakeStreamFailer {
 }
 
 impl crate::adapters::capability::Model for FakeStreamFailer {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -4471,6 +4495,10 @@ pub(super) struct FakeStreamMidFailer {
 }
 
 impl crate::adapters::capability::Model for FakeStreamMidFailer {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -4680,6 +4708,10 @@ pub(super) struct FakeStreamMidFailerWith {
 }
 
 impl crate::adapters::capability::Model for FakeStreamMidFailerWith {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -4746,6 +4778,10 @@ pub(super) struct FakeStreamMidFailerWithUsage {
 }
 
 impl crate::adapters::capability::Model for FakeStreamMidFailerWithUsage {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -4952,6 +4988,7 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -5148,6 +5185,7 @@ async fn execute_stream_non_chat_capability_errors_up_front() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -5184,6 +5222,10 @@ pub(super) struct FakeStreamErrAdapter {
 }
 
 impl crate::adapters::capability::Model for FakeStreamErrAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -8296,6 +8338,7 @@ async fn a_mid_stream_failure_is_recorded_as_a_failure() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -8410,6 +8453,7 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -8972,6 +9016,7 @@ pub(super) fn mid_chat_request() -> InferenceRequest {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -9475,6 +9520,7 @@ pub(super) fn latency_route(gw: &Gateway, config: &GatewayConfig) -> Vec<String>
                 sort: Some(crate::types::request::SortKey::Latency),
                 ..Default::default()
             }),
+            caller_credentials: Default::default(),
         })
         .all_candidates
         .iter()
@@ -9572,6 +9618,7 @@ fn production_selection_reads_the_gateways_live_performance_store() {
             sort: Some(crate::types::request::SortKey::Latency),
             ..Default::default()
         }),
+        caller_credentials: Default::default(),
     };
     let route = || -> Vec<String> {
         gw.selection_service(&config)
@@ -9668,6 +9715,7 @@ pub(super) fn priced_chain_criteria() -> SelectionCriteria {
         // No `sort` ⇒ the weighted default, the one strategy that produces
         // weights at all.
         preferences: None,
+        caller_credentials: Default::default(),
     }
 }
 

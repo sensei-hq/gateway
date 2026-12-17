@@ -44,8 +44,11 @@ impl<'a> AttemptAuth<'a> {
     /// attempt. `headers` are copied as configured: the engine cannot tell
     /// which of them are credentials.
     ///
-    /// With no entry the attempt runs on the candidate's config as it stands.
-    /// The candidate's config is never written.
+    /// With no entry the attempt runs on the candidate's config as it stands,
+    /// unless the request is `CallerOnly` — then resolve refuses with
+    /// `InputRejected`: selection normally skips such a candidate first, and
+    /// this is the structural guard behind it. The candidate's config is
+    /// never written.
     pub(super) fn resolve(
         request: &'a InferenceRequest,
         candidate: &'a SelectedModel,
@@ -62,6 +65,21 @@ impl<'a> AttemptAuth<'a> {
                 }
                 cfg.api_key_env = None;
                 (Cow::Owned(cfg), CredentialSource::Caller)
+            }
+            None if request.credential_policy
+                == crate::types::credential::CredentialPolicy::CallerOnly =>
+            {
+                // Structural guard (gh#240 S3c): selection normally skips
+                // this candidate first; reaching resolve means it was
+                // admitted some other way, and the operator's slots must
+                // still never be presented.
+                return Err(GatewayError::InputRejected {
+                    adapter: candidate.router.clone(),
+                    message: format!(
+                        "request requires a caller credential for router '{}'",
+                        candidate.router
+                    ),
+                });
             }
             None => (Cow::Borrowed(operator), CredentialSource::Operator),
         };
@@ -81,10 +99,25 @@ impl<'a> AttemptAuth<'a> {
     }
 
     /// The config to call `adapter` with. The only way to read it out.
+    ///
+    /// A caller's credential is handed only to an adapter that declares it
+    /// presents the per-call key ([`Model::uses_router_credential`], gh#240
+    /// S4): for any other adapter the attempt is refused with
+    /// `InputRejected` — the credential is never silently dropped onto
+    /// ambient auth. An operator-source attempt is never refused here.
     pub(super) fn for_adapter<M: Model + ?Sized>(
         &self,
-        _adapter: &M,
+        adapter: &M,
     ) -> Result<&RouterConfig, GatewayError> {
+        if self.source == CredentialSource::Caller && !adapter.uses_router_credential() {
+            return Err(GatewayError::InputRejected {
+                adapter: adapter.id().to_string(),
+                message: format!(
+                    "adapter '{}' does not present per-request credentials",
+                    adapter.id()
+                ),
+            });
+        }
         Ok(&self.cfg)
     }
 
@@ -204,6 +237,19 @@ mod tests {
     struct AnyAdapter;
 
     impl Model for AnyAdapter {
+        fn id(&self) -> &str {
+            ROUTER
+        }
+
+        fn uses_router_credential(&self) -> bool {
+            true
+        }
+    }
+
+    /// An adapter that reads no per-call key and does not say so (gh#240 S4).
+    struct UndeclaredAdapter;
+
+    impl Model for UndeclaredAdapter {
         fn id(&self) -> &str {
             ROUTER
         }
@@ -353,6 +399,59 @@ mod tests {
             candidate.router_config.api_key.as_deref() == Some(operator_key().as_str())
                 && candidate.router_config.api_key_env.as_deref() == Some(OPERATOR_KEY_ENV),
             "the slots are cleared on the attempt's copy, not on the candidate's config"
+        );
+    }
+
+    #[test]
+    fn resolve_refuses_caller_only_without_a_credential() {
+        use crate::types::credential::CredentialPolicy;
+        let candidate = candidate(api_key_router());
+        let mut request = chat_request();
+        request.credential_policy = CredentialPolicy::CallerOnly;
+
+        match AttemptAuth::resolve(&request, &candidate) {
+            Err(GatewayError::InputRejected { message, .. }) => assert!(
+                !message.contains(&caller_key()),
+                "the refusal never names a key: {message}"
+            ),
+            _ => panic!("CallerOnly without a credential for the router is refused structurally"),
+        }
+    }
+
+    #[test]
+    fn a_caller_credential_for_an_adapter_that_does_not_declare_it_is_rejected() {
+        let candidate = candidate(api_key_router());
+        let request = request_with_a_key_for(ROUTER);
+        let auth = resolved(&request, &candidate);
+
+        match auth.for_adapter(&UndeclaredAdapter) {
+            Err(GatewayError::InputRejected { message, .. }) => {
+                assert!(
+                    message.contains(ROUTER),
+                    "the refusal names the adapter: {message}"
+                );
+                assert!(
+                    !message.contains(&caller_key()),
+                    "the refusal never names the key: {message}"
+                );
+            }
+            Ok(_) => panic!("a caller credential is refused, never silently dropped"),
+            Err(other) => panic!("expected InputRejected, got {other}"),
+        }
+    }
+
+    #[test]
+    fn an_operator_configured_key_on_such_an_adapter_is_left_alone() {
+        let candidate = candidate(api_key_router());
+        let request = chat_request();
+        let auth = resolved(&request, &candidate);
+
+        let cfg = presented(&auth);
+        assert_eq!(
+            cfg.api_key.as_deref(),
+            Some(operator_key().as_str()),
+            "the refusal applies only to a caller's credential; the operator's \
+             configured key still reaches an adapter that does not declare it"
         );
     }
 

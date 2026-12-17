@@ -10,6 +10,7 @@ pub mod capability;
 pub mod circuit_breaker_gate;
 pub mod context_window;
 pub mod cooldown;
+pub mod credential;
 pub mod lockout;
 pub mod performance;
 pub mod routing_policy;
@@ -66,6 +67,9 @@ pub struct SelectionCtx<'a> {
     /// The request's routing preferences, read by [`routing_policy::RoutingPolicyGate`].
     /// `None` ⇒ no filtering.
     pub preferences: Option<&'a RoutingPreferences>,
+    /// The request's per-caller credential scope (gh#240), read by
+    /// [`credential::CallerCredentialGate`].
+    pub caller_credentials: &'a crate::selection::CallerCredentialScope,
 }
 
 pub enum GateVerdict {

@@ -16,6 +16,27 @@
 
 use serde::{Deserialize, Serialize};
 
+/// What the engine does when the request carries no credential for a
+/// candidate's router (gh#240).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CredentialPolicy {
+    /// Use the router's own configured credential (the behaviour before gh#240).
+    #[default]
+    OperatorFallback,
+    /// Only candidates whose router has an entry in
+    /// [`InferenceRequest::credentials`](crate::types::request::InferenceRequest)
+    /// are eligible. The operator's key slots are never presented for this request.
+    CallerOnly,
+}
+
+impl CredentialPolicy {
+    pub fn is_operator_fallback(&self) -> bool {
+        matches!(self, Self::OperatorFallback)
+    }
+}
+
 /// Whose credential an attempt was configured to present (gh#240).
 ///
 /// Recorded on each [`Attempt`](crate::types::trace::Attempt) and on the ledger
@@ -51,6 +72,20 @@ mod tests {
         assert_eq!(oauth_token("sk-ant-static"), None);
         // An empty token is still an (empty) oauth marker, not an api_key.
         assert_eq!(oauth_token("oauth:"), Some(""));
+    }
+
+    #[test]
+    fn caller_only_round_trips_as_snake_case() {
+        for (policy, wire) in [
+            (CredentialPolicy::OperatorFallback, r#""operator_fallback""#),
+            (CredentialPolicy::CallerOnly, r#""caller_only""#),
+        ] {
+            assert_eq!(serde_json::to_string(&policy).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<CredentialPolicy>(wire).unwrap(),
+                policy
+            );
+        }
     }
 
     #[test]

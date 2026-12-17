@@ -832,4 +832,14 @@ mod tests {
         let err = adapter.embed(&blank_cfg(), &req).await.unwrap_err();
         assert_missing_model(&err);
     }
+
+    #[tokio::test]
+    async fn bedrock_does_not_present_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = BedrockAdapter::with_region("us-east-1").await.unwrap();
+        assert!(
+            !adapter.uses_router_credential(),
+            "Bedrock authenticates through the ambient AWS chain, so a              per-request credential is refused instead of silently dropped"
+        );
+    }
 }

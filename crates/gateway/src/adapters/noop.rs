@@ -261,4 +261,12 @@ mod tests {
         let second = stream.next().await;
         assert!(second.is_none());
     }
+
+    #[test]
+    fn the_noop_adapter_does_not_present_router_credentials() {
+        assert!(
+            !NoopAdapter.uses_router_credential(),
+            "the degraded placeholder never serves a caller-keyed attempt"
+        );
+    }
 }

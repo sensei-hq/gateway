@@ -733,6 +733,10 @@ impl GeminiAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for GeminiAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         ADAPTER_ID
     }
@@ -1578,5 +1582,15 @@ mod tests {
         };
         let err = adapter.embed(&keyed_config(), &req).await.unwrap_err();
         assert_missing_model(&err);
+    }
+
+    #[test]
+    fn gemini_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = GeminiAdapter::new().expect("a gemini adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
     }
 }

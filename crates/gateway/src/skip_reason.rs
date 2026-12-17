@@ -73,6 +73,9 @@ pub enum SkipReason {
         reason: crate::gates::lockout::LockReason,
         until: Option<Instant>,
     },
+    /// `CredentialPolicy::CallerOnly` and the request carries no credential
+    /// for this router (gh#240).
+    CallerCredentialRequired,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -108,6 +111,12 @@ impl std::fmt::Display for SkipReason {
             SkipReason::CircuitOpen { .. } => write!(f, "circuit breaker open"),
             SkipReason::Cooling { .. } => write!(f, "router cooling down"),
             SkipReason::LockedOut { reason, .. } => write!(f, "model locked out ({reason:?})"),
+            SkipReason::CallerCredentialRequired => {
+                write!(
+                    f,
+                    "request requires a caller credential; none supplied for this router"
+                )
+            }
         }
     }
 }
@@ -159,6 +168,13 @@ impl SkipReason {
             SkipReason::OverContextWindow { .. } => {
                 GateStatus::Terminal(HumanAction::UseLargerContextWindow)
             }
+            // Terminal, not Structural: under `CallerOnly` a candidate without
+            // a caller credential can never become servable by waiting, and
+            // the remedy (supply the credential) is the caller's to give
+            // (gh#240).
+            SkipReason::CallerCredentialRequired => {
+                GateStatus::Terminal(HumanAction::ProvideCredential)
+            }
             SkipReason::ModelNotFound
             | SkipReason::RouterNotFound
             | SkipReason::RouterDisabled
@@ -181,6 +197,19 @@ mod tests {
     /// `NoCandidates` rather than a pause — is pinned at the whole-service level
     /// in `selection.rs`'s `excluding_every_candidate_is_terminal_not_pausable`,
     /// not here.
+    #[test]
+    fn a_missing_caller_credential_is_terminal_and_names_the_remedy() {
+        let reason = SkipReason::CallerCredentialRequired;
+        assert_eq!(
+            reason.gate_status(),
+            GateStatus::Terminal(HumanAction::ProvideCredential)
+        );
+        assert_eq!(
+            reason.to_string(),
+            "request requires a caller credential; none supplied for this router"
+        );
+    }
+
     #[test]
     fn a_policy_exclusion_is_classified_structural_and_renders_its_reason() {
         assert!(matches!(
