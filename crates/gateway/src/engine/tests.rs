@@ -1495,6 +1495,7 @@ async fn execute_enforces_request_quota_as_hard_stop() {
             },
         )]),
         default: None,
+        require_auth: false,
     };
     let gw = constrained_gateway(constraints, store.clone());
     register_noop(&gw).await;
@@ -1544,6 +1545,7 @@ async fn execute_without_auth_bypasses_quota() {
             quota: requests_per_day(1),
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let gw = constrained_gateway(constraints, store);
     register_noop(&gw).await;
@@ -1562,6 +1564,7 @@ async fn execute_uses_default_tier_when_tier_absent() {
             quota: requests_per_day(1),
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let gw = constrained_gateway(constraints, store);
     register_noop(&gw).await;
@@ -1589,6 +1592,7 @@ async fn execute_enforces_per_capability_override() {
             },
         )]),
         default: None,
+        require_auth: false,
     };
     let gw = constrained_gateway(constraints, store);
     register_noop(&gw).await;
@@ -1616,6 +1620,7 @@ fn try_new_with_store_rejects_quota_constraints_without_a_store() {
             quota: requests_per_day(1),
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let err = match Gateway::try_new_with_store(
         config,
@@ -1662,6 +1667,7 @@ fn try_new_with_store_refuses_a_dollar_tier_on_a_soft_store() {
             }],
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let soft: Arc<dyn crate::store::GatewayStore> =
         Arc::new(SoftOnlyStore(Arc::new(InMemoryStore::default())));
@@ -1693,6 +1699,7 @@ fn try_new_with_store_accepts_a_dollar_tier_on_a_holding_store() {
             }],
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let holding: Arc<dyn crate::store::GatewayStore> = Arc::new(InMemoryStore::default());
     Gateway::try_new_with_store(
@@ -1713,6 +1720,7 @@ fn try_new_with_store_accepts_quota_constraints_with_a_store() {
             quota: requests_per_day(1),
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let store: Arc<dyn crate::store::GatewayStore> = Arc::new(InMemoryStore::default());
     Gateway::try_new_with_store(
@@ -1736,6 +1744,7 @@ async fn execute_fails_closed_when_quotas_are_configured_but_no_store_is_attache
             quota: requests_per_day(1),
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let gw = Gateway::new(
         config,
@@ -1766,6 +1775,7 @@ async fn concurrent_reserved_calls_cannot_exceed_a_hard_limit() {
             quota: requests_per_day(5),
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let gw = constrained_gateway(constraints, store.clone());
     register_noop(&gw).await;
@@ -1869,6 +1879,7 @@ async fn default_reserve_falls_back_to_the_soft_check() {
             quota: requests_per_day(1),
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let gw = Gateway::new(
         config,
@@ -7751,6 +7762,7 @@ async fn subscription_quota_exhaustion_does_not_demote_or_lock() {
             },
         )]),
         default: None,
+        require_auth: false,
     };
     let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
     let gw = Gateway::new(config, AdapterRegistry::new(), cb).with_store(store);
@@ -11923,6 +11935,7 @@ async fn an_error_raised_before_any_attempt_has_no_attribution() {
             },
         )]),
         default: None,
+        require_auth: false,
     };
     let gw = constrained_gateway(constraints, store.clone());
     register_noop(&gw).await;

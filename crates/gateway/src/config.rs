@@ -363,6 +363,7 @@ mod tests {
                 },
             )]),
             default: None,
+            require_auth: false,
         };
         let config = GatewayBuilder::new()
             .add_router("ollama", ollama_router())

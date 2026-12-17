@@ -2046,3 +2046,155 @@ async fn caller_limits_on_a_soft_store_are_refused() {
     }
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+// ---------------------------------------------------------------------------
+// gh#241 S17: require_auth
+// ---------------------------------------------------------------------------
+
+fn require_auth_gateway() -> Gateway {
+    let mut config = priced_gateway_config();
+    config.constraints.require_auth = true;
+    gw_from(config)
+}
+
+#[tokio::test]
+async fn an_anonymous_call_is_refused_when_identity_is_required() {
+    let gw = require_auth_gateway();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: hits.clone(),
+        }))
+        .await;
+    let req = priced_chat_request(); // no auth
+    let err = gw.execute(&req).await.expect_err("anonymous refused");
+    assert!(
+        matches!(err, GatewayError::InvalidRequest { .. }),
+        "execute: got {err:?}"
+    );
+    assert!(!err.is_retryable());
+    match gw.execute_stream(&req).await {
+        Err(e) => {
+            assert!(
+                matches!(e, GatewayError::InvalidRequest { .. }),
+                "execute_stream: got {e:?}"
+            );
+            assert!(!e.is_retryable());
+        }
+        Ok(_) => panic!("execute_stream: anonymous must refuse"),
+    }
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "zero adapter calls"
+    );
+}
+
+#[tokio::test]
+async fn an_anonymous_panel_is_refused_as_a_whole() {
+    use crate::types::config::{ConsensusConfig, PanelConfig, PanelSlot, RoleSpec};
+    let mut config = priced_gateway_config();
+    config.constraints.require_auth = true;
+    config.panels.insert(
+        "p".to_string(),
+        PanelConfig {
+            id: "p".to_string(),
+            capability: Capability::TextChat,
+            distinct_by: crate::types::config::DistinctBy::None,
+            strict: false,
+            slots: vec![PanelSlot {
+                chain: "c".to_string(),
+                label: None,
+                system_prompt: None,
+            }],
+        },
+    );
+    config.consensus.insert(
+        "cons".to_string(),
+        ConsensusConfig {
+            id: "cons".to_string(),
+            capability: Capability::TextChat,
+            panel: PanelConfig {
+                id: "debate".to_string(),
+                capability: Capability::TextChat,
+                distinct_by: crate::types::config::DistinctBy::None,
+                strict: false,
+                slots: vec![PanelSlot {
+                    chain: "c".to_string(),
+                    label: None,
+                    system_prompt: None,
+                }],
+            },
+            synthesizer: RoleSpec {
+                chain: "c".to_string(),
+                system_prompt: None,
+            },
+            judge: None,
+            judge_quorum: None,
+        },
+    );
+    let gw = gw_from(config);
+    let panel = gw
+        .config
+        .read()
+        .await
+        .panels
+        .get("p")
+        .cloned()
+        .expect("panel p");
+    let req = priced_chat_request(); // no auth
+    let err = gw
+        .execute_panel(&req, &panel)
+        .await
+        .expect_err("anonymous panel refused as a whole");
+    assert!(
+        matches!(err, GatewayError::InvalidRequest { .. }),
+        "execute_panel: got {err:?}"
+    );
+    let mut addressed = req.clone();
+    addressed.consensus = Some("cons".to_string());
+    let err = gw
+        .execute_consensus_addressed(&addressed)
+        .await
+        .expect_err("anonymous addressed consensus refused as a whole");
+    assert!(
+        matches!(err, GatewayError::InvalidRequest { .. }),
+        "execute_consensus_addressed: got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_anonymous_call_is_served_when_identity_is_not_required() {
+    let gw = gw_from(priced_gateway_config());
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }))
+        .await;
+    gw.execute(&priced_chat_request())
+        .await
+        .expect("anonymous serves by default");
+}
+
+#[tokio::test]
+async fn an_identified_call_with_no_limits_is_served_under_require_auth() {
+    let gw = require_auth_gateway();
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }))
+        .await;
+    let mut req = priced_chat_request();
+    req.session_id = Some(Uuid::new_v4());
+    req.auth = Some(AuthContext {
+        subject_id: Uuid::new_v4(),
+        tier: None,
+        caller: None,
+    });
+    gw.execute(&req)
+        .await
+        .expect("identified, unlimited: served — the flag requires identity, not a cap");
+}
