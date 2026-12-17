@@ -625,6 +625,13 @@ pub(super) fn stream_error_to_gateway(
     resume_after: Option<chrono::DateTime<chrono::Utc>>,
     attribution: Option<Box<kernel::types::cost::Attribution>>,
 ) -> GatewayError {
+    // A structured-output rejection (gh#239 S11) is terminal and
+    // non-retryable: the reply was billed and refused, and re-driving
+    // the same request buys the same refusal. The message is
+    // content-free by gateway construction, so it rides through.
+    if code == "structured_output_invalid" {
+        return GatewayError::InvalidRequest { message };
+    }
     if code == "all_gated" {
         return GatewayError::AllGated {
             attempts_detail: Vec::new(),
@@ -725,6 +732,9 @@ impl Executor {
         request: &InferenceRequest,
         meter: &Meter<'_>,
     ) -> Result<Result<InferenceResponse, Refusal>, GatewayError> {
+        // Fail closed on an output contract (gh#239 S11), before the
+        // gate, the clamp probe, and any gateway call.
+        super::support::refuse_output_contract(request)?;
         // Bound to a named local: it must live to the end of the function, and only a
         // budgeted run — token cap, money cap or both (AG-12) — acquires it at all.
         let _serialised = match meter.capped() {
@@ -1412,6 +1422,11 @@ impl Executor {
         request: &InferenceRequest,
         meter: &Meter<'_>,
     ) -> Result<Result<InferenceResponse, Refusal>, GatewayError> {
+        // Fail closed on an output contract (gh#239 S11) ahead of
+        // `prepare_metered` — its sole caller-side twin of the unary
+        // refusal (`prepare_metered` itself returns only `Refusal`,
+        // so the `GatewayError` channel lives here).
+        super::support::refuse_output_contract(request)?;
         let prepared = match self.prepare_metered(request, meter).await {
             Ok(prepared) => prepared,
             Err(refusal) => return Ok(Err(refusal)),

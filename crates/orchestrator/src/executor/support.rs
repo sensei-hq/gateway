@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use kernel::types::capability::Capability;
+use kernel::types::error::GatewayError;
 use kernel::types::request::{InferenceRequest, Message, MessageRole, Payload, ToolDefinition};
 use orchestrator_core::{
     ChildStatus, ContentRef, ContextRef, EdgeKind, EffectId, EffectOutput, Graph, JournalEvent,
@@ -784,6 +785,27 @@ pub(crate) fn build_chat_request_with_correlation(
         session_id: None,
         project_id: None,
     }
+}
+
+/// Refuse a request carrying an output contract (gh#239 S11): the
+/// orchestrator's meter is `journaled + live`, so a charge recorded
+/// only on an `Err` reply would be lost on resume — until Err-charging
+/// exists, the orchestrator must not buy a reply it cannot account
+/// for. A structured rejection is exactly that shape (billed, replied,
+/// refused), so dispatch refuses before any gateway call. No builder
+/// in this crate sets a response format; this guards future ones.
+pub(crate) fn refuse_output_contract(request: &InferenceRequest) -> Result<(), GatewayError> {
+    if let Payload::Chat {
+        response_format, ..
+    } = &request.payload
+        && response_format.is_some()
+    {
+        return Err(GatewayError::InvalidRequest {
+            message: "response_format requests are refused by the orchestrator:                       a billed rejection cannot be journaled or charged on resume"
+                .to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// The selector's one-shot request (gh#239 S11 extraction): system +
