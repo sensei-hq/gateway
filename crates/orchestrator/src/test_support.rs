@@ -873,6 +873,55 @@ impl ChatModel for MeteredAdapter {
     }
 }
 
+/// Adapter double whose stream fails at setup with a timed rate
+/// limit (gh#241 S9): the exhausted stream reports `all_gated`.
+struct RateLimitedStreamAdapter;
+
+impl Model for RateLimitedStreamAdapter {
+    fn id(&self) -> &str {
+        "r"
+    }
+}
+
+#[async_trait]
+impl ChatModel for RateLimitedStreamAdapter {
+    async fn chat(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &ChatRequest,
+    ) -> Result<ChatResponse, GatewayError> {
+        unreachable!("streaming only")
+    }
+
+    async fn chat_stream(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &ChatRequest,
+    ) -> Result<
+        Pin<Box<dyn futures::Stream<Item = Result<StreamChunk, GatewayError>> + Send>>,
+        GatewayError,
+    > {
+        Err(GatewayError::RateLimit {
+            adapter: "r".to_string(),
+            retry_after_ms: Some(60_000),
+        })
+    }
+}
+
+/// A gateway on chain `"c"` whose adapter fails every stream at setup
+/// with a timed rate limit (gh#241 S9).
+pub async fn failing_stream_gateway() -> Gateway {
+    let adapters = AdapterRegistry::new();
+    adapters
+        .register_chat(Arc::new(RateLimitedStreamAdapter))
+        .await;
+    Gateway::new(
+        single_chain_config(),
+        adapters,
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+}
+
 /// A gateway on chain `"c"` whose adapter always succeeds and reports `usage` on
 /// every response (`None` reproduces the other doubles' unmetered behaviour, so a
 /// caller can also use this to exercise the additivity path explicitly).

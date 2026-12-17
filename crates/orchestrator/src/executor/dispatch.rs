@@ -623,11 +623,12 @@ fn stream_error_to_gateway(
     code: String,
     message: String,
     resume_after: Option<chrono::DateTime<chrono::Utc>>,
+    attribution: Option<Box<kernel::types::cost::Attribution>>,
 ) -> GatewayError {
     if code == "all_gated" {
         return GatewayError::AllGated {
             attempts_detail: Vec::new(),
-            attribution: None,
+            attribution,
             resume_after,
             skipped: Vec::new(),
             human_action: None,
@@ -1529,8 +1530,14 @@ impl Executor {
                     code,
                     message,
                     resume_after,
+                    attribution,
                 } => {
-                    return Err(stream_error_to_gateway(code, message, resume_after));
+                    return Err(stream_error_to_gateway(
+                        code,
+                        message,
+                        resume_after,
+                        attribution,
+                    ));
                 }
             }
         }

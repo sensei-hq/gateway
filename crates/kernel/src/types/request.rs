@@ -1130,6 +1130,12 @@ pub enum StreamEvent {
         /// `None` for every other error (plain provider failure, mid-stream
         /// fault, terminal all-gated needing human action).
         resume_after: Option<chrono::DateTime<chrono::Utc>>,
+        /// The failed call's attribution (gh#241 S9), mirroring
+        /// [`GatewayError::attribution()`](crate::types::error::GatewayError::attribution):
+        /// `Some` exactly when a failed ledger row was built for this
+        /// call; `None` when no attempt was made (gate rejection,
+        /// no candidates) — never a fabricated zero.
+        attribution: Option<Box<Attribution>>,
     },
 }
 
@@ -2638,6 +2644,7 @@ mod tests {
             code: "500".into(),
             message: "fail".into(),
             resume_after: None,
+            attribution: None,
         };
         match event {
             StreamEvent::Error { code, message, .. } => {

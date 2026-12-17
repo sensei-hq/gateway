@@ -532,6 +532,7 @@ impl super::Gateway {
                                     code: stream_error_code(&e),
                                     message: e.to_string(),
                                     resume_after: None,
+                                    attribution: None,
                                 };
                                 return;
                             }
@@ -825,6 +826,7 @@ impl super::Gateway {
                                 code: "all_gated".to_string(),
                                 message: fail_message,
                                 resume_after,
+                                attribution: None,
                             };
                         }
                         _ => {
@@ -832,6 +834,7 @@ impl super::Gateway {
                                 code: fail_code,
                                 message: fail_message,
                                 resume_after: None,
+                                attribution: None,
                             };
                         }
                     }
@@ -840,6 +843,7 @@ impl super::Gateway {
                         code: fail_code,
                         message: fail_message,
                         resume_after: None,
+                        attribution: None,
                     };
                 }
                 return;
@@ -861,6 +865,7 @@ impl super::Gateway {
                         code: "all_gated".to_string(),
                         message: last_fail_message,
                         resume_after,
+                        attribution: None,
                     };
                 }
                 _ => {
@@ -868,6 +873,7 @@ impl super::Gateway {
                         code: last_fail_code,
                         message: last_fail_message,
                         resume_after: None,
+                        attribution: None,
                     };
                 }
             }
