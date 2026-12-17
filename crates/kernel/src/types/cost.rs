@@ -22,8 +22,9 @@ use super::config::ModelPricing;
 /// - `reasoning_tokens` — thinking/reasoning tokens (OpenAI
 ///   `completion_tokens_details.reasoning_tokens`, Gemini
 ///   `thoughtsTokenCount`). A subset of `output_tokens` where the
-///   provider counts it there (OpenAI); otherwise the provider's own
-///   thinking count. Billed at the output rate.
+///   provider counts it there (OpenAI); on Gemini it is counted outside
+///   `candidatesTokenCount`, so the adapter adds it into `output_tokens`
+///   (#241 S3a). Either way it is billed at the output rate.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u32,
