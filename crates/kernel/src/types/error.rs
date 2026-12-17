@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::capability::Capability;
 use super::config::{FallbackTrigger, MeterUnit, Window};
-use super::cost::{Attribution, TokenUsage};
+use super::cost::{Attribution, Cost, TokenUsage};
 
 /// A caller-actionable remedy attached to a terminal `AllGated` when no candidate
 /// has a timed retry (every candidate is health-locked terminally, over budget, or
@@ -420,6 +420,18 @@ impl StructuredOutputRejection {
     }
 }
 
+/// The bill on a billed failure (gh#239 §2.3): what to charge when
+/// `StructuredOutputInvalid` reaches a metering `Err` arm.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct BilledFailure<'a> {
+    pub adapter: &'a str,
+    pub model: &'a str,
+    pub api_model_id: &'a str,
+    pub usage: Option<&'a TokenUsage>,
+    pub cost: Option<&'a Cost>,
+}
+
 impl GatewayError {
     /// Could trying again later plausibly succeed?
     ///
@@ -432,6 +444,16 @@ impl GatewayError {
     /// The failed call's attribution, when an attempt was made and a
     /// failed call was built (gh#241 S7). `None` means no attempt was
     /// made and no ledger row exists for this error.
+    /// `Some` when this error describes a call the provider billed.
+    /// A consumer that reserves or commits spend outside
+    /// `GatewayStore` calls this in EVERY `Err` arm, wildcard arms
+    /// included, and commits what it returns instead of releasing
+    /// its reservation.
+    pub fn billed(&self) -> Option<BilledFailure<'_>> {
+        let _ = self;
+        None
+    }
+
     pub fn attribution(&self) -> Option<&Attribution> {
         match self {
             Self::AllAttemptsFailed { attribution, .. } | Self::AllGated { attribution, .. } => {
@@ -729,6 +751,81 @@ mod tests {
         assert!(!err.should_trigger_fallback(&[FallbackTrigger::ProviderError]));
         assert!(!err.should_trigger_fallback(&[FallbackTrigger::RateLimit]));
         assert!(!err.should_trigger_fallback(&[FallbackTrigger::Timeout]));
+    }
+
+    #[test]
+    fn billed_is_some_only_for_a_billed_variant() {
+        // One sample of every other variant shape returns None.
+        let others: Vec<GatewayError> = vec![
+            GatewayError::RateLimit {
+                adapter: "a".into(),
+                retry_after_ms: None,
+            },
+            GatewayError::Timeout {
+                adapter: "a".into(),
+                model: "m".into(),
+                duration_ms: 1,
+            },
+            GatewayError::ProviderError {
+                adapter: "a".into(),
+                message: "m".into(),
+                status: Some(500),
+            },
+            GatewayError::InputRejected {
+                adapter: "a".into(),
+                message: "m".into(),
+                usage: Some(TokenUsage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    total_tokens: 2,
+                    ..TokenUsage::default()
+                }),
+            },
+            GatewayError::AllAttemptsFailed {
+                attempts: 1,
+                errors: "x".into(),
+                attempts_detail: Vec::new(),
+                retryable: false,
+                attribution: None,
+            },
+            GatewayError::NotConfigured,
+        ];
+        for v in &others {
+            assert!(v.billed().is_none(), "{v:?}");
+        }
+
+        // The rejection returns its bill.
+        let err = GatewayError::StructuredOutputInvalid(Box::new(StructuredOutputRejection::new(
+            "anthropic".into(),
+            "claude".into(),
+            "claude-4".into(),
+            StructuredOutputFailure::NotJson { line: 1, column: 3 },
+            None,
+            Box::new(crate::types::cost::Attribution {
+                call_id: uuid::Uuid::new_v4(),
+                router: "anthropic".into(),
+                model: "claude".into(),
+                api_model_id: "claude-4".into(),
+                usage: Some(TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    total_tokens: 15,
+                    ..TokenUsage::default()
+                }),
+                cost: Some(Cost::flat(0.01)),
+                cost_basis: crate::types::cost::CostBasis::Priced,
+                cost_estimated: None,
+                charged_usd_micros: 10_000,
+                credential_source: None,
+            }),
+            Vec::new(),
+        )));
+        let billed = err.billed().expect("a billed variant");
+        assert_eq!(billed.adapter, "anthropic");
+        assert_eq!(billed.model, "claude");
+        assert_eq!(billed.api_model_id, "claude-4");
+        assert_eq!(billed.usage.map(|u| u.input_tokens), Some(10));
+        assert_eq!(billed.cost.map(|c| c.total_cost), Some(0.01));
     }
 
     #[test]
