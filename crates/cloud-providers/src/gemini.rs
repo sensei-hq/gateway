@@ -1122,6 +1122,24 @@ mod tests {
     }
 
     #[test]
+    fn thinking_tokens_are_part_of_output() {
+        // #241 S3a: Gemini counts thoughtsTokenCount OUTSIDE
+        // candidatesTokenCount, and totalTokenCount is their sum with the
+        // prompt — thinking tokens are output tokens and must be priced.
+        let json = r#"{
+            "promptTokenCount": 200,
+            "candidatesTokenCount": 100,
+            "totalTokenCount": 340,
+            "thoughtsTokenCount": 40
+        }"#;
+        let u: GeminiUsageMetadata = serde_json::from_str(json).unwrap();
+        let got = usage_from_gemini(&Some(u)).unwrap();
+        assert_eq!(got.output_tokens, 140, "candidates + thoughts");
+        assert_eq!(got.reasoning_tokens, 40);
+        assert_eq!(got.total_tokens, 340, "prompt + candidates + thoughts");
+    }
+
+    #[test]
     fn budget_thinking_maps_to_thinking_budget_and_records_loss() {
         use kernel::types::request::{ReasoningEffort, ThinkingConfig};
         let budget = ChatRequest {
