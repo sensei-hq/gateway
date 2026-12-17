@@ -893,6 +893,7 @@ mod tests {
                     output_per_1k: 0.004,
                     per_request: None,
                     cached_input_per_1k: None,
+                    cache_write_per_1k: None,
                 }),
                 catalog: None,
                 supports_structured_output: true,
@@ -1987,6 +1988,7 @@ mod tests {
                 output_per_1k: 1.0,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             });
         }
         let cb = test_cb();
@@ -2573,6 +2575,7 @@ mod tests {
                         output_per_1k: price,
                         per_request: None,
                         cached_input_per_1k: None,
+                        cache_write_per_1k: None,
                     }),
                     catalog: None,
                     supports_structured_output: true,

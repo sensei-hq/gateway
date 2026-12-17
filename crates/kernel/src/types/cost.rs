@@ -369,6 +369,34 @@ mod tests {
     }
 
     #[test]
+    fn cache_writes_use_their_own_rate_when_configured() {
+        use crate::types::config::ModelPricing;
+        let mut pricing = ModelPricing {
+            input_per_1k: 0.010,
+            output_per_1k: 0.030,
+            per_request: Some(0.0),
+            cached_input_per_1k: Some(0.001),
+            cache_write_per_1k: Some(0.002),
+        };
+        let usage = TokenUsage {
+            cache_write_tokens: 5000,
+            ..TokenUsage::default()
+        };
+        let cost = Cost::from_pricing(&usage, &pricing);
+        assert!(
+            (cost.total_cost - 0.010).abs() < 1e-9,
+            "5k writes at $0.002/1k = $0.010, got input {} total {}",
+            cost.input_cost,
+            cost.total_cost
+        );
+        assert!((cost.input_cost - 0.010).abs() < 1e-9);
+
+        // Validation still guards the rate the formula trusts.
+        pricing.cache_write_per_1k = Some(-1.0);
+        assert!(pricing.validate().is_err());
+    }
+
+    #[test]
     fn cache_writes_are_billed_at_the_input_rate() {
         // #241 S3c: cache writes sit outside input_tokens but are billed
         // work — the provider charged for writing them — so the shared
@@ -505,12 +533,14 @@ mod tests {
             output_per_1k: 0.030,
             per_request: Some(0.04),
             cached_input_per_1k: Some(0.001),
+            cache_write_per_1k: None,
         });
         assert_same(ModelPricing {
             input_per_1k: 0.010,
             output_per_1k: 0.030,
             per_request: None,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         });
     }
 

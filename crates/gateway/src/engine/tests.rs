@@ -146,6 +146,7 @@ pub(super) fn priced_gateway_config() -> GatewayConfig {
                 output_per_1k: 0.004,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }),
             catalog: None,
             supports_structured_output: true,
@@ -1389,6 +1390,7 @@ async fn execute_prices_cached_reads_at_the_cached_rate() {
         output_per_1k: 0.004,
         per_request: None,
         cached_input_per_1k: Some(0.0001),
+        cache_write_per_1k: None,
     });
     let gw = Gateway::new(config, AdapterRegistry::new(), cb);
     gw.adapters
@@ -4957,6 +4959,7 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
                 output_per_1k: 0.004,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }),
             catalog: None,
             supports_structured_output: true,
@@ -7555,6 +7558,7 @@ async fn all_over_budget_returns_allgated_raise_budget() {
             output_per_1k: 0.004,
             per_request: None,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         }),
     );
     let gw = ab_gateway(config);
@@ -8411,6 +8415,7 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
                 output_per_1k: 0.004,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }),
             catalog: None,
             supports_structured_output: true,
@@ -9699,6 +9704,7 @@ pub(super) fn priced_failing_and_noop() -> GatewayConfig {
             output_per_1k: price,
             per_request: None,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         });
     }
     config

@@ -572,6 +572,7 @@ async fn price_single_chain_full(
             output_per_1k,
             per_request,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         });
     }
     gateway.update_config(config).await;
@@ -597,6 +598,7 @@ pub async fn price_chain_with_second_model(
             output_per_1k: out,
             per_request: None,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         });
     }
     config
