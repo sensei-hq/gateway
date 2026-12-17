@@ -1502,19 +1502,27 @@ async fn execute_enforces_request_quota_as_hard_stop() {
 
     gw.execute(&req).await.unwrap(); // within quota, records 1
     let err = gw.execute(&req).await.unwrap_err(); // exceeds
-    assert!(
-        matches!(
-            err,
-            GatewayError::QuotaExceeded {
-                unit: MeterUnit::Requests,
-                window: Window::Day,
-                limit: 1,
-                used: 1,
-                ..
-            }
-        ),
-        "expected QuotaExceeded, got {err:?}"
-    );
+    match err {
+        GatewayError::QuotaExceeded {
+            unit,
+            window,
+            limit,
+            used,
+            subject: refused_subject,
+            requested,
+        } => {
+            assert_eq!(unit, MeterUnit::Requests);
+            assert_eq!(window, Window::Day);
+            assert_eq!(limit, 1);
+            assert_eq!(used, 1);
+            assert_eq!(
+                refused_subject, subject,
+                "the refusal names the subject (gh#241 S11)"
+            );
+            assert_eq!(requested, 1, "and what the call asked for");
+        }
+        other => panic!("expected QuotaExceeded, got {other:?}"),
+    }
     // The blocked call contacted no provider, so only the first recorded.
     let usage = store
         .get_usage_since(subject, Utc::now() - chrono::Duration::hours(1))
@@ -7709,12 +7717,16 @@ async fn subscription_quota_exhaustion_does_not_demote_or_lock() {
             window,
             limit,
             used,
+            subject: refused_subject,
+            requested,
             ..
         } => {
             assert_eq!(unit, MeterUnit::Requests);
             assert_eq!(window, Window::Day);
             assert_eq!(limit, 1);
             assert_eq!(used, 1);
+            assert_eq!(refused_subject, subject);
+            assert_eq!(requested, 1);
         }
         other => panic!(
             "a subscription quota must hard-stop as QuotaExceeded, never demote/AllGated, got: {other}"

@@ -89,7 +89,7 @@ pub enum GatewayError {
 
     /// A subject's subscription quota is exhausted for this unit/window. A hard
     /// stop (per-subject, not per-provider), so it does not trigger fallback.
-    #[error("quota exceeded: {used} of {limit} {unit:?} used in this {window:?}")]
+    #[error("{}", quota_exceeded_message(*unit, *window, *limit, *used, *subject, *requested))]
     QuotaExceeded {
         unit: MeterUnit,
         window: Window,
@@ -302,6 +302,33 @@ impl From<reqwest::Error> for GatewayError {
         } else {
             GatewayError::Network(e)
         }
+    }
+}
+
+/// The two `QuotaExceeded` sentences (gh#241 S11): who refused and
+/// what was asked, or — when the ask alone exceeds the limit — that
+/// it can never fit (in which form the subject id is not printed).
+fn quota_exceeded_message(
+    unit: MeterUnit,
+    window: Window,
+    limit: u64,
+    used: u64,
+    subject: Uuid,
+    requested: u64,
+) -> String {
+    let effective_limit = if unit == MeterUnit::CostUsdMillis {
+        limit.saturating_mul(1_000)
+    } else {
+        limit
+    };
+    if requested > effective_limit {
+        format!(
+            "quota exceeded: a single request of {requested} {unit:?} can never fit              the {limit} {unit:?} limit for this {window:?}"
+        )
+    } else {
+        format!(
+            "quota exceeded for subject {subject}: requested {requested} {unit:?}              in this {window:?} (used {used} of {limit} {unit:?})"
+        )
     }
 }
 

@@ -232,7 +232,7 @@ pub trait GatewayStore: Send + Sync {
                     limit: limit.limit,
                     used,
                     subject,
-                    requested: 0,
+                    requested: delta,
                 });
             }
         }
@@ -456,7 +456,7 @@ impl GatewayStore for InMemoryStore {
                     limit: limit.limit,
                     used,
                     subject,
-                    requested: 0,
+                    requested: delta,
                 });
             }
         }
