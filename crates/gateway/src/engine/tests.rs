@@ -1270,6 +1270,60 @@ async fn an_addressed_consensus_reads_only_the_prompt_of_its_request() {
     );
 }
 
+/// Chat adapter reporting only cache writes: 10_000 written, nothing else.
+pub(super) struct CacheWritingAdapter;
+impl crate::adapters::capability::Model for CacheWritingAdapter {
+    fn id(&self) -> &str {
+        "priced"
+    }
+}
+#[async_trait::async_trait]
+impl crate::adapters::capability::ChatModel for CacheWritingAdapter {
+    async fn chat(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+        Ok(crate::types::io::ChatResponse {
+            content: Some("ok".to_string()),
+            tool_calls: Vec::new(),
+            usage: Some(TokenUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                total_tokens: 0,
+                cached_read_tokens: 0,
+                cache_write_tokens: 10_000,
+                reasoning_tokens: 0,
+            }),
+            model: Some("priced".to_string()),
+            finish_reason: None,
+            degraded: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_cacheable_prompt_is_charged_for_what_it_wrote() {
+    // #241 S3c: cache writes are billed at the input rate, so a prompt
+    // the provider wrote into its cache is charged for the writing.
+    let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
+    let gw = Gateway::new(priced_gateway_config(), AdapterRegistry::new(), cb);
+    gw.adapters
+        .register_chat(Arc::new(CacheWritingAdapter))
+        .await;
+
+    let response = gw.execute(&priced_chat_request()).await.unwrap();
+    let cost = response
+        .actual_cost
+        .expect("actual_cost from usage x pricing");
+    // priced_gateway_config prices input at 0.0008/1k: 10_000 writes = 0.008.
+    assert!(
+        (cost.input_cost - 0.008).abs() < 1e-12,
+        "cache writes charged at the input rate: got {}",
+        cost.input_cost
+    );
+}
+
 #[tokio::test]
 async fn execute_fills_actual_cost_from_usage_and_pricing() {
     let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());

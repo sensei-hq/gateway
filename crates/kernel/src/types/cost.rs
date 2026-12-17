@@ -368,6 +368,29 @@ mod tests {
     }
 
     #[test]
+    fn cache_writes_are_billed_at_the_input_rate() {
+        // #241 S3c: cache writes sit outside input_tokens but are billed
+        // work — the provider charged for writing them — so the shared
+        // formula prices them at the input rate.
+        let usage = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 500,
+            total_tokens: 1500,
+            cached_read_tokens: 100,
+            cache_write_tokens: 900,
+            reasoning_tokens: 0,
+        };
+        let cost = Cost::from_usage_with_cached(&usage, 0.010, 0.030, Some(0.001));
+        let expected_input =
+            (900.0 / 1000.0) * 0.010 + (100.0 / 1000.0) * 0.001 + (900.0 / 1000.0) * 0.010;
+        assert!(
+            (cost.input_cost - expected_input).abs() < 1e-12,
+            "fresh input + cached reads + cache writes at the input rate: {} vs {expected_input}",
+            cost.input_cost
+        );
+    }
+
+    #[test]
     fn cost_cache_write_tokens_are_not_billed() {
         // Cache writes keep their pre-#203 billing: they sit outside
         // input_tokens and carry no rate of their own, so they cost $0.
