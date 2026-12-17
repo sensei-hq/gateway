@@ -94,7 +94,7 @@ jobs:
   # builds vault with `sqlx` and the local engines), so an unexercised
   # feature is a break that ships in a tag.
   #
-  # - Light features run check + clippy + test: `local`, `metrics`, `coldboot`,
+  # - Light features run check + clippy + test: `local`, `metrics`, `conformance`, `coldboot`,
   #   `sqlx`, `test-support`. (`local` and no-default already *execute* in
   #   `test`; they are legs here for clippy coverage, the former runs tests
   #   again for matrix completeness. No-default here is clippy-only for the
@@ -139,6 +139,10 @@ jobs:
           - name: gateway/metrics
             package: sensei-gateway
             feature_args: --features metrics
+            test: "true"
+          - name: gateway/conformance
+            package: sensei-gateway
+            feature_args: --features conformance
             test: "true"
           - name: gateway/local-hf-download
             package: sensei-gateway
