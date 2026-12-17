@@ -28,6 +28,12 @@ impl super::Gateway {
         }
 
         let config = self.config.read().await.clone();
+        // Compile the output contract once, before formation and
+        // fan-out (gh#239 S10): a bad schema fails the panel here
+        // rather than once per slot inside each slot's `execute`.
+        // The compiled value is discarded — each slot's `execute`
+        // recompiles its own (S5); this call is the fail-fast gate.
+        let _ = crate::structured::OutputContract::for_payload(&request.payload)?;
         let formed = crate::panel::form_panel(&config, panel)?;
 
         // Fan out: one execute() per slot, scoped to the slot's chain.
@@ -60,9 +66,15 @@ impl super::Gateway {
                 Err(_) => Some(slot.family.clone()),
             };
 
-            if let Ok(resp) = &result
-                && let Some(c) = &resp.actual_cost
-            {
+            // A billed-but-rejected slot (gh#239 S10) contributes its
+            // `billed()` cost exactly like a served slot's actual
+            // cost: the provider charged for the generation either
+            // way, and the panel total must equal the spend.
+            let billed_cost = match &result {
+                Ok(resp) => resp.actual_cost.clone(),
+                Err(e) => e.billed().and_then(|b| b.cost).cloned(),
+            };
+            if let Some(c) = &billed_cost {
                 total_cost.input_tokens += c.input_tokens;
                 total_cost.output_tokens += c.output_tokens;
                 total_cost.total_tokens += c.total_tokens;

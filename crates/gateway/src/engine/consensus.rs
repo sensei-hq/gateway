@@ -190,6 +190,30 @@ impl super::Gateway {
         let input = request_input_text(&request.payload).ok_or_else(|| {
             GatewayError::InvalidConfig("consensus request payload has no text input".to_string())
         })?;
+        // Addressed consensus rebuilds its legs from the prompt text
+        // alone, so a `response_format` or `tool_choice` on the
+        // payload cannot be honoured (gh#239 S10) — refuse it here
+        // rather than silently dropping the constraint the caller
+        // sent to bind the output.
+        if let crate::types::request::Payload::Chat {
+            response_format,
+            tool_choice,
+            ..
+        } = &request.payload
+        {
+            if response_format.is_some() {
+                return Err(GatewayError::InvalidRequest {
+                    message: "addressed consensus cannot honour response_format;                               use execute or execute_stream"
+                        .to_string(),
+                });
+            }
+            if tool_choice.is_some() {
+                return Err(GatewayError::InvalidRequest {
+                    message: "addressed consensus cannot honour tool_choice;                               use execute or execute_stream"
+                        .to_string(),
+                });
+            }
+        }
         self.execute_consensus_inner(&spec, &input, Some(request))
             .await
     }
