@@ -48,6 +48,7 @@ pub(super) fn preflight(
     validate_decision_payload(&request.payload)?;
     validate_payload_kind(request)?;
     validate_routing(request.routing.as_ref())?;
+    validate_auth(&config.constraints, request)?;
     validate_model_pin(request)?;
     validate_credentials(request, config)?;
     Ok(())
@@ -182,6 +183,23 @@ fn payload_kind(payload: &Payload) -> &'static str {
 /// Rejecting the pair on one entry point only would be the same defect as a
 /// preference reaching one entry point and not the other, which is why this runs
 /// in [`preflight`].
+/// Refuse an anonymous request when identity is required
+/// (gh#241 S17): with `require_auth` set, no code path reaches a
+/// provider without an `AuthContext`. The flag requires identity,
+/// not a cap — an identified call with no limits still serves.
+pub(crate) fn validate_auth(
+    constraints: &crate::types::config::ConstraintsConfig,
+    request: &InferenceRequest,
+) -> Result<(), GatewayError> {
+    if constraints.require_auth && request.auth.is_none() {
+        return Err(GatewayError::InvalidRequest {
+            message: "authentication required: request carries no auth context                       (require_auth is enabled)"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_routing(routing: Option<&RoutingPreferences>) -> Result<(), GatewayError> {
     let both = routing.is_some_and(|p| p.order.is_some() && p.ranking.is_some());
     if both {
