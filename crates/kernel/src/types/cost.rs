@@ -89,6 +89,7 @@ impl Cost {
             input_per_1k,
             output_per_1k,
             None,
+            None,
             per_request_fee,
         )
     }
@@ -98,16 +99,24 @@ impl Cost {
     /// clamped so a provider count that overshoots `input_tokens` can
     /// never bill negative fresh input. `None` bills cached reads at
     /// the full input rate (the pre-#203 formula).
-    /// Cache writes are billed at the input rate (#241 S3c — the provider
-    /// charged for writing them); reasoning rides inside `output_tokens`
-    /// at the output rate.
+    /// Cache writes are billed at the input rate here (#241 S3c — the
+    /// provider charged for writing them); [`Cost::from_pricing`] bills
+    /// them at `cache_write_per_1k` when configured (#241 S3d). Reasoning
+    /// rides inside `output_tokens` at the output rate.
     pub fn from_usage_with_cached(
         usage: &TokenUsage,
         input_per_1k: f64,
         output_per_1k: f64,
         cached_per_1k: Option<f64>,
     ) -> Self {
-        Self::from_usage_with_fee_and_cached(usage, input_per_1k, output_per_1k, cached_per_1k, 0.0)
+        Self::from_usage_with_fee_and_cached(
+            usage,
+            input_per_1k,
+            output_per_1k,
+            cached_per_1k,
+            None,
+            0.0,
+        )
     }
 
     /// `from_usage_with_cached` plus the model's flat per-request fee.
@@ -116,13 +125,15 @@ impl Cost {
         input_per_1k: f64,
         output_per_1k: f64,
         cached_per_1k: Option<f64>,
+        cache_write_per_1k: Option<f64>,
         per_request_fee: f64,
     ) -> Self {
         let fresh_input = usage.input_tokens.saturating_sub(usage.cached_read_tokens);
         let cached_rate = cached_per_1k.unwrap_or(input_per_1k);
+        let write_rate = cache_write_per_1k.unwrap_or(input_per_1k);
         let input_cost = (fresh_input as f64 / 1000.0) * input_per_1k
             + (usage.cached_read_tokens as f64 / 1000.0) * cached_rate
-            + (usage.cache_write_tokens as f64 / 1000.0) * input_per_1k;
+            + (usage.cache_write_tokens as f64 / 1000.0) * write_rate;
         let output_cost = (usage.output_tokens as f64 / 1000.0) * output_per_1k;
         Self {
             input_tokens: usage.input_tokens,
@@ -155,8 +166,9 @@ impl Cost {
 
     /// The one costing formula: usage priced by an operator's
     /// [`ModelPricing`]. Equal to [`Cost::from_usage_with_fee_and_cached`]
-    /// fed the pricing's four fields: `input_cost` covers fresh input and
-    /// cached reads (at `cached_input_per_1k`, else the input rate),
+    /// fed the pricing's fields: `input_cost` covers fresh input, cached
+    /// reads (at `cached_input_per_1k`, else the input rate) and cache
+    /// writes (at `cache_write_per_1k`, else the input rate),
     /// `output_cost` covers `output_tokens`, and `per_request` (else `0.0`)
     /// is the fee.
     pub fn from_pricing(usage: &TokenUsage, pricing: &ModelPricing) -> Self {
@@ -165,6 +177,7 @@ impl Cost {
             pricing.input_per_1k,
             pricing.output_per_1k,
             pricing.cached_input_per_1k,
+            pricing.cache_write_per_1k,
             pricing.per_request.unwrap_or(0.0),
         )
     }
@@ -520,6 +533,7 @@ mod tests {
                 pricing.input_per_1k,
                 pricing.output_per_1k,
                 pricing.cached_input_per_1k,
+                pricing.cache_write_per_1k,
                 pricing.per_request.unwrap_or(0.0),
             );
             assert_eq!(

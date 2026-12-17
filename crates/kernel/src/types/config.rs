@@ -204,16 +204,21 @@ impl ModelPricing {
         if let Some(cached) = self.cached_input_per_1k {
             check("cached_input_per_1k", cached)?;
         }
+        if let Some(write) = self.cache_write_per_1k {
+            check("cache_write_per_1k", write)?;
+        }
         Ok(())
     }
 
     /// True when no token-denominated rate is non-zero (`input_per_1k`,
-    /// `output_per_1k`, and `cached_input_per_1k` when set). The cost is then
-    /// the flat `per_request` fee and needs no usage.
+    /// `output_per_1k`, `cached_input_per_1k`, and `cache_write_per_1k`
+    /// when set). The cost is then the flat `per_request` fee and needs
+    /// no usage.
     pub fn is_flat(&self) -> bool {
         self.input_per_1k == 0.0
             && self.output_per_1k == 0.0
             && self.cached_input_per_1k.is_none_or(|rate| rate == 0.0)
+            && self.cache_write_per_1k.is_none_or(|rate| rate == 0.0)
     }
 }
 
