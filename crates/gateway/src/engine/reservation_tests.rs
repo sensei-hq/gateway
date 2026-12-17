@@ -284,3 +284,53 @@ async fn a_loop_of_sub_milli_calls_trips_a_dollar_cap() {
         "refused within four calls (served {served} first)"
     );
 }
+
+/// gh#241 S11: a quota refusal reports WHO was refused and WHAT the
+/// call asked for — the subject key and the requested delta ride on
+/// the error, not just the limit that was crossed.
+#[tokio::test]
+async fn a_quota_refusal_reports_the_key_and_what_the_call_asked_for() {
+    let store = Arc::new(crate::store::InMemoryStore::default());
+    let mut config = priced_gateway_config();
+    config.constraints.tiers.insert(
+        "free".to_string(),
+        TierConstraints {
+            quota: requests_per_day(1),
+            per_capability: HashMap::new(),
+        },
+    );
+    config.constraints.default = None;
+    let gw = gw_from(config).with_store(store);
+    gw.adapters.register_chat(Arc::new(UsageAdapter)).await;
+
+    let subject = Uuid::new_v4();
+    let mk = || {
+        let mut req = priced_chat_request();
+        req.session_id = Some(Uuid::new_v4());
+        req.auth = Some(AuthContext {
+            subject_id: subject,
+            tier: Some("free".to_string()),
+        });
+        req
+    };
+    gw.execute(&mk()).await.expect("first call within quota");
+    let err = gw.execute(&mk()).await.expect_err("second call refused");
+    match err {
+        GatewayError::QuotaExceeded {
+            unit,
+            window,
+            limit,
+            used,
+            subject: refused_subject,
+            requested,
+        } => {
+            assert_eq!(refused_subject, subject);
+            assert_eq!(requested, 1, "one request was asked for");
+            assert_eq!(unit, MeterUnit::Requests);
+            assert_eq!(window, Window::Day);
+            assert_eq!(limit, 1);
+            assert_eq!(used, 1);
+        }
+        other => panic!("expected QuotaExceeded, got {other:?}"),
+    }
+}

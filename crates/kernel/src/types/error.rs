@@ -1,6 +1,7 @@
 use super::capability::Capability;
 use super::config::{FallbackTrigger, MeterUnit, Window};
 use super::cost::{Attribution, TokenUsage};
+use uuid::Uuid;
 
 /// A caller-actionable remedy attached to a terminal `AllGated` when no candidate
 /// has a timed retry (every candidate is health-locked terminally, over budget, or
@@ -94,6 +95,10 @@ pub enum GatewayError {
         window: Window,
         limit: u64,
         used: u64,
+        /// The subject whose quota refused (gh#241 S11).
+        subject: Uuid,
+        /// What this call asked for in `unit` (its pre-call delta).
+        requested: u64,
     },
 
     #[error("timeout after {duration_ms}ms for model '{model}' on adapter '{adapter}'")]
@@ -957,6 +962,41 @@ mod tests {
                 skipped: Vec::new(),
             }
             .should_trigger_fallback(&all_triggers)
+        );
+    }
+
+    #[test]
+    fn quota_exceeded_display_names_the_request() {
+        let subject = Uuid::new_v4();
+        let err = GatewayError::QuotaExceeded {
+            unit: MeterUnit::Requests,
+            window: Window::Day,
+            limit: 100,
+            used: 100,
+            subject,
+            requested: 5,
+        };
+        let text = err.to_string();
+        assert!(text.contains("5"), "names what was asked: {text}");
+        assert!(text.contains(&subject.to_string()), "names who: {text}");
+    }
+
+    #[test]
+    fn a_request_larger_than_the_limit_says_it_can_never_fit() {
+        let subject = Uuid::new_v4();
+        let err = GatewayError::QuotaExceeded {
+            unit: MeterUnit::Requests,
+            window: Window::Day,
+            limit: 100,
+            used: 0,
+            subject,
+            requested: 500,
+        };
+        let text = err.to_string();
+        assert!(text.contains("can never fit"), "says so plainly: {text}");
+        assert!(
+            !text.contains(&subject.to_string()),
+            "the subject id is not printed: {text}"
         );
     }
 }

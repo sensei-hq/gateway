@@ -231,6 +231,8 @@ pub trait GatewayStore: Send + Sync {
                     window: limit.window,
                     limit: limit.limit,
                     used,
+                    subject,
+                    requested: 0,
                 });
             }
         }
@@ -453,6 +455,8 @@ impl GatewayStore for InMemoryStore {
                     window: limit.window,
                     limit: limit.limit,
                     used,
+                    subject,
+                    requested: 0,
                 });
             }
         }

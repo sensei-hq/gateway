@@ -1510,6 +1510,7 @@ async fn execute_enforces_request_quota_as_hard_stop() {
                 window: Window::Day,
                 limit: 1,
                 used: 1,
+                ..
             }
         ),
         "expected QuotaExceeded, got {err:?}"
@@ -7708,6 +7709,7 @@ async fn subscription_quota_exhaustion_does_not_demote_or_lock() {
             window,
             limit,
             used,
+            ..
         } => {
             assert_eq!(unit, MeterUnit::Requests);
             assert_eq!(window, Window::Day);
