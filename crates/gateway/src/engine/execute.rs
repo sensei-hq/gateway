@@ -183,13 +183,8 @@ impl super::Gateway {
         // dispatched candidate below, disarmed by every terminal path
         // once its row is built. A cancelled/abandoned `execute`
         // future drops it and the in-flight attempt settles as a row.
-        let abandon_guard = super::attribution::AbandonGuard::new(
-            self.store.clone(),
-            reservation
-                .as_ref()
-                .map(|r| vec![r.clone()])
-                .unwrap_or_default(),
-        );
+        let abandon_guard =
+            super::attribution::AbandonGuard::new(self.store.clone(), reservation.clone());
 
         for (sequence, candidate) in (1_u8..).zip(result.all_candidates.iter().take(max_attempts)) {
             if let Some(action) = dead_routers.get(&candidate.router) {
@@ -233,7 +228,7 @@ impl super::Gateway {
                     call_id,
                     &mut prior_charged_micros,
                     &mut failure_facts,
-                    reservation.as_ref().map(|r| r.id),
+                    reservation.iter().map(|r| r.id).collect(),
                     &abandon_guard,
                 )
                 .await;
@@ -303,7 +298,9 @@ impl super::Gateway {
                     // first (gh#241 S15): the release below is the
                     // settlement, not the guard's.
                     abandon_guard.disarm();
-                    super::release_quota(&self.store, &reservation).await;
+                    for r in &reservation {
+                        super::release_quota(&self.store, &Some(r.clone())).await;
+                    }
                     return Err(GatewayError::ModelNotReady {
                         model: attempt.model.clone(),
                         phase,
@@ -410,7 +407,7 @@ impl super::Gateway {
                     duration_ms: last.duration_ms,
                     fallback_sequence: last.sequence.saturating_sub(1),
                     credential_source: last.credential_source,
-                    reservations: reservation.as_ref().map(|r| vec![r.id]).unwrap_or_default(),
+                    reservations: reservation.iter().map(|r| r.id).collect(),
                 },
             )),
             _ => None,
@@ -495,7 +492,7 @@ impl super::Gateway {
     /// routing decision, which does not exist until the walk is over (see
     /// [`build_trace`]).
     #[tracing::instrument(
-        skip(self, request, candidate, attempts, contributions, call_id, prior_charged_micros, failure_facts, reservation_id, abandon),
+        skip(self, request, candidate, attempts, contributions, call_id, prior_charged_micros, failure_facts, reservation_ids, abandon),
         fields(
             sequence,
             router = %candidate.router,
@@ -515,7 +512,7 @@ impl super::Gateway {
         call_id: Uuid,
         prior_charged_micros: &mut u64,
         failure_facts: &mut Option<super::attribution::FailureFacts>,
-        reservation_id: Option<Uuid>,
+        reservation_ids: Vec<Uuid>,
         abandon: &super::attribution::AbandonGuard,
     ) -> StepOutcome {
         let start = Instant::now();
@@ -687,7 +684,7 @@ impl super::Gateway {
                         duration_ms,
                         fallback_sequence: sequence.saturating_sub(1),
                         credential_source,
-                        reservations: reservation_id.map(|id| vec![id]).unwrap_or_default(),
+                        reservations: reservation_ids.clone(),
                     },
                 );
                 // Outcome decided, row built: disarm BEFORE awaiting

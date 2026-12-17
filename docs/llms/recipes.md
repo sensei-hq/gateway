@@ -197,7 +197,7 @@ let gateway = Gateway::new(config, adapters, cb).with_store(store); // a store i
 
 // Request: tag it with the subject + tier (resolved by your auth layer / Kavach).
 let req = InferenceRequest {
-    auth: Some(AuthContext { subject_id: team_uuid, tier: Some("free".into()) }),
+    auth: Some(AuthContext { subject_id: team_uuid, tier: Some("free".into()), caller: None }),
     .. // capability, payload, etc.
 };
 // Over quota ⇒ Err(GatewayError::QuotaExceeded { .. }) BEFORE any provider call.

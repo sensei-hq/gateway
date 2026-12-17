@@ -388,10 +388,12 @@ fn fold_usage_since(
     since: DateTime<Utc>,
 ) -> UsageTotals {
     let mut totals = UsageTotals::default();
-    for c in calls
-        .iter()
-        .filter(|c| c.subject_id == Some(subject_id) && c.recorded_at >= since)
-    {
+    for c in calls.iter().filter(|c| {
+        // gh#241 S16: a row folds under BOTH its subject key and
+        // its caller key — `get_usage_since(key)` matches either.
+        (c.subject_id == Some(subject_id) || c.caller_id == Some(subject_id))
+            && c.recorded_at >= since
+    }) {
         add_call(&mut totals, c);
     }
     totals

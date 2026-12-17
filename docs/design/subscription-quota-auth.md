@@ -133,6 +133,7 @@ limits** (limits come from config).
 pub struct AuthContext {
     pub subject_id: Uuid,       // account quota against this team/tenant
     pub tier: Option<String>,   // selects the configured TierConstraints
+    pub caller: Option<CallerCaps>, // gh#241 S16: per-caller key + own limits
 }
 // InferenceRequest gains:  #[serde(default, skip_serializing_if = "Option::is_none")]
 //                          pub auth: Option<AuthContext>,

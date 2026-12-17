@@ -132,13 +132,8 @@ impl super::Gateway {
         // reservation, moved into the stream; dropping the stream
         // mid-flight drops the guard, which settles the in-flight
         // candidate as a row (or releases when idle).
-        let abandon_guard = super::attribution::AbandonGuard::new(
-            self.store.clone(),
-            reservation
-                .as_ref()
-                .map(|r| vec![r.clone()])
-                .unwrap_or_default(),
-        );
+        let abandon_guard =
+            super::attribution::AbandonGuard::new(self.store.clone(), reservation.clone());
 
         // Owned state moved into the stream (it must be `'static`).
         // Move the selection-skips out for the `'static` closure — consumed only
@@ -540,7 +535,7 @@ impl super::Gateway {
                                                 as u64,
                                             fallback_sequence: idx as u8,
                                             credential_source,
-                                            reservations: reservation.as_ref().map(|r| vec![r.id]).unwrap_or_default(),
+                                            reservations: reservation.iter().map(|r| r.id).collect(),
                                         },
                                     )
                                 });
@@ -646,7 +641,7 @@ impl super::Gateway {
                                 duration_ms: attempt_start.elapsed().as_millis() as u64,
                                 fallback_sequence: idx as u8,
                                 credential_source,
-                                reservations: reservation.as_ref().map(|r| vec![r.id]).unwrap_or_default(),
+                                reservations: reservation.iter().map(|r| r.id).collect(),
                             },
                         )
                     });
@@ -822,7 +817,7 @@ impl super::Gateway {
                             duration_ms: attempt_start.elapsed().as_millis() as u64,
                             fallback_sequence: idx as u8,
                             credential_source,
-                            reservations: reservation.as_ref().map(|r| vec![r.id]).unwrap_or_default(),
+                            reservations: reservation.iter().map(|r| r.id).collect(),
                         },
                     )
                 });
@@ -893,7 +888,9 @@ impl super::Gateway {
             // targets always attempt — but settlement must not depend
             // on that proof.)
             abandon_guard.disarm();
-            super::release_quota(&store, &reservation).await;
+            for r in &reservation {
+                super::release_quota(&store, &Some(r.clone())).await;
+            }
             match super::exhaustion::all_gated_error(&skipped_owned, &contributions) {
                 Some(GatewayError::AllGated { resume_after, .. }) => {
                     yield StreamEvent::Error {
