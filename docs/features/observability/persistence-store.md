@@ -91,8 +91,17 @@ their terminal `StreamEvent::Error`, mirroring `execute` field-for-field:
 | Outcome | Row | `output_tokens` | `cost_usd` |
 |---|---|---|---|
 | Stream completes | `Success` | reported usage | costed from usage |
+| Stream completes but the reply is rejected | `Failed` | reported usage | costed from usage |
 | Stream dies mid-generation | `Failed` | usage reported before the death | costed from that usage |
 | Every candidate fails at setup | `Failed` | `None` — unknown, as `execute` writes | `0.0` |
+
+The rejected-reply row is a streamed structured-output refusal
+(gh#239): the stream completed and the provider billed the reply, but
+the text violated the request's `response_format`, so the row is
+`Failed` with `error_type` `structured_output_invalid: …` and the
+reported usage priced — the same shape `execute` writes for a unary
+rejection. The chunks themselves were held and never reached the
+consumer (see `docs/features/inference/streaming.md`).
 
 The middle row is the one that differs from `execute`, and only because
 `execute` has no partial-success concept: those tokens were generated and the
