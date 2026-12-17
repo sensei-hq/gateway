@@ -12,11 +12,12 @@
 //! model-generated content into errors and ledger rows. Violations
 //! locate the failure in the caller's schema only.
 
+// Consumed by the engine in gh#239 S5/S7 (PR-8); until then the
+// contract is exercised by this module's tests only.
 #![allow(dead_code)]
 
 use kernel::types::error::GatewayError;
 use kernel::types::io::FinishReason;
-#[allow(unused_imports)]
 use kernel::types::request::{Payload, ResponseFormat};
 use serde::{Deserialize, Serialize};
 
@@ -98,16 +99,53 @@ enum ContractKind {
 
 impl OutputContract {
     /// `Ok(None)` when the payload has no `response_format`.
-    pub(crate) fn for_payload(_payload: &Payload) -> Result<Option<Self>, GatewayError> {
-        Ok(None)
+    pub(crate) fn for_payload(payload: &Payload) -> Result<Option<Self>, GatewayError> {
+        let Payload::Chat {
+            response_format, ..
+        } = payload
+        else {
+            return Ok(None);
+        };
+        Ok(match response_format {
+            None => None,
+            Some(ResponseFormat::JsonObject) => Some(Self {
+                kind: ContractKind::JsonObject,
+            }),
+            Some(ResponseFormat::JsonSchema { .. }) => Some(Self {
+                kind: ContractKind::JsonSchema,
+            }),
+        })
     }
 
     pub(crate) fn check(
         &self,
-        _content: Option<&str>,
-        _finish_reason: Option<FinishReason>,
+        content: Option<&str>,
+        finish_reason: Option<FinishReason>,
     ) -> Result<(), StructuredOutputFailure> {
-        let _ = &self.kind;
+        let Some(content) = content.filter(|c| !c.trim().is_empty()) else {
+            return Err(StructuredOutputFailure::Empty);
+        };
+        let value: serde_json::Value = match serde_json::from_str(content) {
+            Ok(value) => value,
+            Err(_) if finish_reason == Some(FinishReason::Length) => {
+                return Err(StructuredOutputFailure::Truncated);
+            }
+            Err(e) => {
+                return Err(StructuredOutputFailure::NotJson {
+                    line: e.line(),
+                    column: e.column(),
+                });
+            }
+        };
+        // Parse level (S3): a JsonSchema contract only requires one
+        // JSON document; S4 adds conformance. JsonObject requires the
+        // document to be an object on every provider.
+        if matches!(self.kind, ContractKind::JsonObject) && !value.is_object() {
+            return Err(StructuredOutputFailure::SchemaMismatch {
+                violations: vec![SchemaViolation::new("/type")],
+                total: 1,
+            });
+        }
         Ok(())
     }
 }
