@@ -376,10 +376,13 @@ pub(crate) fn map_status_error(
 
 /// POST `body` as JSON with bearer auth and parse the response as `R`.
 ///
-/// A non-success status maps to [`GatewayError::ProviderError`] tagged with
-/// `adapter`, carrying the raw response body and the HTTP status; a JSON parse
-/// failure maps the same way. This is the shared "submit" half of the async-job
-/// (video) adapters — see [`get_json_bearer`] for the poll half.
+/// A non-success status maps through [`error_from_response`], tagged with
+/// `adapter`: `401` → [`GatewayError::Authentication`], `429` →
+/// [`GatewayError::RateLimit`] carrying any `Retry-After`, every other code →
+/// [`GatewayError::ProviderError`] carrying the raw body and the HTTP status.
+/// A JSON parse failure is a `ProviderError` carrying the (success) status.
+/// This is the shared "submit" half of the async-job (video) adapters — see
+/// [`get_json_bearer`] for the poll half.
 pub async fn post_json_bearer<B, R>(
     client: &Client,
     url: &str,
@@ -400,12 +403,7 @@ where
         .map_err(|e| map_reqwest_error(adapter, "(unknown)", e))?;
     let status = resp.status();
     if !status.is_success() {
-        let body_text = resp.text().await.unwrap_or_default();
-        return Err(GatewayError::ProviderError {
-            adapter: adapter.into(),
-            message: body_text,
-            status: Some(status.as_u16()),
-        });
+        return Err(error_from_response(adapter, resp).await);
     }
     resp.json::<R>()
         .await
@@ -418,10 +416,11 @@ where
 
 /// GET with bearer auth and parse the response as `R`.
 ///
-/// A non-success status maps to [`GatewayError::ProviderError`] tagged with
-/// `adapter` (raw body as the message, no HTTP status attached — matching the
-/// poll-loop convention); a JSON parse failure maps the same way. This is the
-/// shared "poll" half of the async-job adapters — see [`post_json_bearer`].
+/// A non-success status maps through [`error_from_response`], exactly as in
+/// [`post_json_bearer`], so a refused poll is classified like a refused
+/// submit. A JSON parse failure is a [`GatewayError::ProviderError`] with no
+/// status: the HTTP exchange succeeded, its body did not parse. This is the
+/// shared "poll" half of the async-job adapters.
 pub async fn get_json_bearer<R>(
     client: &Client,
     url: &str,
@@ -438,12 +437,7 @@ where
         .await
         .map_err(|e| map_reqwest_error(adapter, "(unknown)", e))?;
     if !resp.status().is_success() {
-        let body_text = resp.text().await.unwrap_or_default();
-        return Err(GatewayError::ProviderError {
-            adapter: adapter.into(),
-            message: body_text,
-            status: None,
-        });
+        return Err(error_from_response(adapter, resp).await);
     }
     resp.json::<R>()
         .await
@@ -693,6 +687,118 @@ mod tests {
             }
             other => panic!("expected ProviderError, got {other:?}"),
         }
+    }
+
+    /// What the bearer helper for `http_method` returns when the provider answers
+    /// `response`: `post_json_bearer` for `"POST"`, `get_json_bearer` otherwise.
+    async fn bearer_error(
+        http_method: &'static str,
+        response: wiremock::ResponseTemplate,
+    ) -> GatewayError {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method(http_method))
+            .and(wiremock::matchers::path("/job"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let url = format!("{}/job", server.uri());
+        let client = default_client().unwrap();
+        let outcome: Result<serde_json::Value, GatewayError> = if http_method == "POST" {
+            post_json_bearer(&client, &url, "test-key", "acme", &serde_json::json!({})).await
+        } else {
+            get_json_bearer(&client, &url, "test-key", "acme").await
+        };
+        outcome.expect_err("the helper turns this response into an error")
+    }
+
+    fn refusal(status: u16) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(status).set_body_string("refused")
+    }
+
+    /// gh#240 S0: the submit helper of the async-job adapters maps a refusal like
+    /// `map_status_error`, so `classify` sees a 401 and a 429 for what they are.
+    #[tokio::test]
+    async fn post_json_bearer_maps_401_and_429_to_their_variants() {
+        let unauthorized = bearer_error("POST", refusal(401)).await;
+        assert!(
+            matches!(
+                &unauthorized,
+                GatewayError::Authentication { adapter, message }
+                    if adapter == "acme" && message == "refused"
+            ),
+            "expected Authentication for a 401, got {unauthorized:?}"
+        );
+
+        let limited = bearer_error("POST", refusal(429).insert_header("retry-after", "3")).await;
+        assert!(
+            matches!(
+                &limited,
+                GatewayError::RateLimit { adapter, retry_after_ms: Some(3000) }
+                    if adapter == "acme"
+            ),
+            "expected RateLimit carrying the Retry-After for a 429, got {limited:?}"
+        );
+
+        let forbidden = bearer_error("POST", refusal(403)).await;
+        assert!(
+            matches!(
+                &forbidden,
+                GatewayError::ProviderError { adapter, message, status: Some(403) }
+                    if adapter == "acme" && message == "refused"
+            ),
+            "expected ProviderError carrying the status for a 403, got {forbidden:?}"
+        );
+    }
+
+    /// gh#240 S0: the poll helper used to drop the HTTP status, so no poll refusal could be
+    /// classified. It maps like the submit helper; only a body that cannot be parsed, which
+    /// is not an HTTP failure, still carries no status.
+    #[tokio::test]
+    async fn get_json_bearer_carries_the_status() {
+        for status in [400, 402, 403, 500] {
+            let err = bearer_error("GET", refusal(status)).await;
+            assert!(
+                matches!(
+                    &err,
+                    GatewayError::ProviderError { adapter, message, status: carried }
+                        if adapter == "acme" && message == "refused" && *carried == Some(status)
+                ),
+                "expected ProviderError carrying {status}, got {err:?}"
+            );
+        }
+
+        let unauthorized = bearer_error("GET", refusal(401)).await;
+        assert!(
+            matches!(
+                &unauthorized,
+                GatewayError::Authentication { adapter, message }
+                    if adapter == "acme" && message == "refused"
+            ),
+            "expected Authentication for a 401, got {unauthorized:?}"
+        );
+
+        let limited = bearer_error("GET", refusal(429).insert_header("retry-after", "3")).await;
+        assert!(
+            matches!(
+                &limited,
+                GatewayError::RateLimit { adapter, retry_after_ms: Some(3000) }
+                    if adapter == "acme"
+            ),
+            "expected RateLimit carrying the Retry-After for a 429, got {limited:?}"
+        );
+
+        let unparseable = bearer_error(
+            "GET",
+            wiremock::ResponseTemplate::new(200).set_body_string("not json"),
+        )
+        .await;
+        assert!(
+            matches!(
+                &unparseable,
+                GatewayError::ProviderError { status: None, .. }
+            ),
+            "a body that cannot be parsed carries no status, got {unparseable:?}"
+        );
     }
 
     fn chunk(text: &str) -> StreamChunk {

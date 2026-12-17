@@ -3,7 +3,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
 use crate::async_job::{JobConfig, poll_until_complete};
-use crate::base::build_client;
+use crate::base::{build_client, error_from_response};
 use kernel::types::config::RouterConfig;
 use kernel::types::error::GatewayError;
 use kernel::types::io::{ImageRequest, ImageResponse, VideoRequest, VideoResponse};
@@ -120,12 +120,7 @@ impl kernel::adapters::capability::ImageModel for ReplicateAdapter {
 
         let status = resp.status();
         if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(GatewayError::ProviderError {
-                adapter: "replicate".into(),
-                message: body_text,
-                status: Some(status.as_u16()),
-            });
+            return Err(error_from_response("replicate", resp).await);
         }
 
         let prediction: ReplicatePredictionResponse =
@@ -149,12 +144,7 @@ impl kernel::adapters::capability::ImageModel for ReplicateAdapter {
                 .await?;
 
             if !resp.status().is_success() {
-                let body_text = resp.text().await.unwrap_or_default();
-                return Err(GatewayError::ProviderError {
-                    adapter: "replicate".into(),
-                    message: body_text,
-                    status: None,
-                });
+                return Err(error_from_response("replicate", resp).await);
             }
 
             let pred: ReplicatePredictionResponse =
@@ -239,12 +229,7 @@ impl kernel::adapters::capability::VideoModel for ReplicateAdapter {
 
         let status = resp.status();
         if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(GatewayError::ProviderError {
-                adapter: "replicate".into(),
-                message: body_text,
-                status: Some(status.as_u16()),
-            });
+            return Err(error_from_response("replicate", resp).await);
         }
 
         let prediction: ReplicatePredictionResponse =
@@ -269,12 +254,7 @@ impl kernel::adapters::capability::VideoModel for ReplicateAdapter {
                 .await?;
 
             if !resp.status().is_success() {
-                let body_text = resp.text().await.unwrap_or_default();
-                return Err(GatewayError::ProviderError {
-                    adapter: "replicate".into(),
-                    message: body_text,
-                    status: None,
-                });
+                return Err(error_from_response("replicate", resp).await);
             }
 
             let pred: ReplicatePredictionResponse =

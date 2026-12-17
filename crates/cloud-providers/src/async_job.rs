@@ -75,6 +75,14 @@ pub trait JobStatus: Sized {
 ///
 /// `check_status` returns `Ok(Some(result))` when done, `Ok(None)` when still
 /// processing, or `Err` on failure.
+///
+/// A throttled poll (`GatewayError::RateLimit`) is not a failure of the job: the provider
+/// accepted it and it is still running, so the poll is asked again after the wait
+/// `throttle_wait` allows. Only a throttle whose wait does not fit in what is left of
+/// `max_wait` is returned, so a poll that is throttled until the budget is spent ends as
+/// that `RateLimit` and not as a `Timeout`. Returning it earlier would abandon a job the
+/// provider bills for, and the gateway answers a `RateLimit` by starting the job again on
+/// its next candidate. Every other `Err` ends the wait at once.
 pub async fn poll_until_complete<T, F, Fut>(
     config: &JobConfig,
     mut check_status: F,
@@ -84,19 +92,81 @@ where
     Fut: std::future::Future<Output = Result<Option<T>, GatewayError>>,
 {
     let start = std::time::Instant::now();
+    // The throttle the last poll was answered with, while it is the latest answer. A
+    // wait that fitted the budget can still overrun it by the sleep's own slack, and
+    // what stopped the job then is the throttle, not a job that ran too long.
+    let mut throttled: Option<GatewayError> = None;
     loop {
         if start.elapsed() > config.max_wait {
-            return Err(GatewayError::Timeout {
+            return Err(throttled.unwrap_or_else(|| GatewayError::Timeout {
                 adapter: "video".into(),
                 model: String::new(),
                 duration_ms: start.elapsed().as_millis() as u64,
-            });
+            }));
         }
-        match check_status().await? {
-            Some(result) => return Ok(result),
-            None => tokio::time::sleep(config.poll_interval).await,
+        match check_status().await {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => {
+                throttled = None;
+                tokio::time::sleep(config.poll_interval).await;
+            }
+            Err(refused) => match throttle_wait(config, start, &refused) {
+                Some(wait) => {
+                    tokio::time::sleep(wait).await;
+                    throttled = Some(refused);
+                }
+                None => return Err(refused),
+            },
         }
     }
+}
+
+/// Make one request of an accepted job, such as fetching its result, asking again when
+/// the provider throttles it.
+///
+/// `started` is when the job's wait began and `config.max_wait` is counted from it, so the
+/// request shares the budget the poll loop ran under. A throttle is waited out as in
+/// [`poll_until_complete`]; any other outcome is returned as it is.
+pub async fn retry_while_throttled<T, F, Fut>(
+    config: &JobConfig,
+    started: std::time::Instant,
+    mut request: F,
+) -> Result<T, GatewayError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, GatewayError>>,
+{
+    loop {
+        match request().await {
+            Err(refused) => match throttle_wait(config, started, &refused) {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => return Err(refused),
+            },
+            answered => return answered,
+        }
+    }
+}
+
+/// How long to wait before asking again after `refused`, or `None` when it must be
+/// returned to the caller.
+///
+/// Only a throttle is waited out. The wait is the provider's `Retry-After` and never
+/// less than the poll interval. `None` when that wait would end after `max_wait`,
+/// counted from `started`: no request could follow it, so sleeping would only delay the
+/// same `RateLimit`.
+fn throttle_wait(
+    config: &JobConfig,
+    started: std::time::Instant,
+    refused: &GatewayError,
+) -> Option<Duration> {
+    let GatewayError::RateLimit { retry_after_ms, .. } = refused else {
+        return None;
+    };
+    let asked = retry_after_ms
+        .map(Duration::from_millis)
+        .unwrap_or_default();
+    let wait = asked.max(config.poll_interval);
+    (started.elapsed().saturating_add(wait) <= config.max_wait).then_some(wait)
 }
 
 #[cfg(test)]
@@ -221,5 +291,242 @@ mod tests {
             matches!(err, GatewayError::Timeout { .. }),
             "expected Timeout error, got: {err:?}",
         );
+    }
+
+    /// What a provider answers when it throttles a request, with the `Retry-After` it sent.
+    fn throttled(retry_after_ms: Option<u64>) -> GatewayError {
+        GatewayError::RateLimit {
+            adapter: "video".into(),
+            retry_after_ms,
+        }
+    }
+
+    /// A poll that answers each of `answers` in turn and counts how often it was asked.
+    /// Asked again after the last one, it reports the job as still running.
+    struct ScriptedPoll {
+        answers: std::sync::Mutex<std::collections::VecDeque<Result<Option<u32>, GatewayError>>>,
+        asked: AtomicU32,
+    }
+
+    impl ScriptedPoll {
+        fn new(answers: Vec<Result<Option<u32>, GatewayError>>) -> Self {
+            Self {
+                answers: std::sync::Mutex::new(answers.into()),
+                asked: AtomicU32::new(0),
+            }
+        }
+
+        async fn ask(&self) -> Result<Option<u32>, GatewayError> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.answers.lock().unwrap().pop_front().unwrap_or(Ok(None))
+        }
+
+        fn asked(&self) -> u32 {
+            self.asked.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A budget long enough that no test here reaches it by waiting out a short throttle.
+    fn roomy() -> JobConfig {
+        JobConfig {
+            poll_interval: Duration::from_millis(5),
+            max_wait: Duration::from_secs(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_throttled_poll_is_waited_out_and_the_job_completes() {
+        // A 429 on a status check says nothing about the job: it was accepted and is
+        // still running. Ending the wait there abandons a job the provider will bill.
+        let poll = ScriptedPoll::new(vec![
+            Err(throttled(None)),
+            Err(throttled(Some(10))),
+            Ok(Some(42)),
+        ]);
+
+        let result = poll_until_complete(&roomy(), || poll.ask()).await;
+
+        assert_eq!(
+            result.ok(),
+            Some(42),
+            "the job finished and its result is returned"
+        );
+        assert_eq!(poll.asked(), 3, "each throttle is followed by another poll");
+    }
+
+    #[tokio::test]
+    async fn a_throttled_poll_waits_as_long_as_the_provider_asked() {
+        let poll = ScriptedPoll::new(vec![Err(throttled(Some(150))), Ok(Some(1))]);
+        let started = std::time::Instant::now();
+
+        let result = poll_until_complete(&roomy(), || poll.ask()).await;
+
+        assert_eq!(result.ok(), Some(1));
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "the next poll honours Retry-After, not the 5ms poll interval; waited {:?}",
+            started.elapsed(),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_throttle_that_never_clears_ends_as_the_rate_limit_not_a_timeout() {
+        // Polled again and again inside the budget, and when the budget cannot hold
+        // another wait the caller is told what stopped it: the provider's throttle.
+        let config = JobConfig {
+            poll_interval: Duration::from_millis(10),
+            max_wait: Duration::from_millis(80),
+        };
+        let asked = AtomicU32::new(0);
+
+        let result: Result<u32, _> = poll_until_complete(&config, || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(throttled(None))
+        })
+        .await;
+
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, GatewayError::RateLimit { .. }),
+            "expected the RateLimit, got: {err:?}",
+        );
+        assert!(
+            asked.load(Ordering::SeqCst) > 1,
+            "the throttle is waited out while the budget lasts, asked {} time(s)",
+            asked.load(Ordering::SeqCst),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_throttle_longer_than_the_budget_is_returned_at_once() {
+        // Retry-After reaches past max_wait, so no poll can follow it. Sleeping until
+        // the budget ran out would only delay the same answer.
+        let config = JobConfig {
+            poll_interval: Duration::from_millis(5),
+            max_wait: Duration::from_secs(5),
+        };
+        let poll = ScriptedPoll::new(vec![Err(throttled(Some(7_000)))]);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            poll_until_complete(&config, || poll.ask()),
+        )
+        .await
+        .expect("returned without waiting");
+
+        let err = result.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GatewayError::RateLimit {
+                    retry_after_ms: Some(7_000),
+                    ..
+                }
+            ),
+            "expected the RateLimit carrying its Retry-After, got: {err:?}",
+        );
+        assert_eq!(poll.asked(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_a_throttle_is_waited_out() {
+        // A rejected key, an unpaid account, a forbidden request and a server fault
+        // are not "still running": each ends the wait on the first answer.
+        let refusals = [
+            GatewayError::Authentication {
+                adapter: "video".into(),
+                message: "bad key".into(),
+            },
+            GatewayError::ProviderError {
+                adapter: "video".into(),
+                message: "payment required".into(),
+                status: Some(402),
+            },
+            GatewayError::ProviderError {
+                adapter: "video".into(),
+                message: "forbidden".into(),
+                status: Some(403),
+            },
+            GatewayError::ProviderError {
+                adapter: "video".into(),
+                message: "boom".into(),
+                status: Some(500),
+            },
+        ];
+        for refusal in refusals {
+            let expected = refusal.to_string();
+            let poll = ScriptedPoll::new(vec![Err(refusal)]);
+
+            let result = poll_until_complete(&roomy(), || poll.ask()).await;
+
+            assert_eq!(result.unwrap_err().to_string(), expected);
+            assert_eq!(poll.asked(), 1, "{expected} must not be polled again");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_throttled_request_of_an_accepted_job_is_asked_again() {
+        // fal's result fetch runs after the job has finished. A 429 there must not
+        // throw the finished job away.
+        let asked = AtomicU32::new(0);
+
+        let result = retry_while_throttled(&roomy(), std::time::Instant::now(), || async {
+            if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(throttled(None))
+            } else {
+                Ok("the result")
+            }
+        })
+        .await;
+
+        assert_eq!(result.ok(), Some("the result"));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_throttled_request_shares_the_budget_the_job_started_under() {
+        // The job began almost max_wait ago: another wait does not fit, so the throttle
+        // is returned on the first answer.
+        let config = JobConfig {
+            poll_interval: Duration::from_millis(200),
+            max_wait: Duration::from_secs(5),
+        };
+        let started = std::time::Instant::now()
+            .checked_sub(Duration::from_millis(4_900))
+            .expect("the clock is older than five seconds");
+        let asked = AtomicU32::new(0);
+
+        let result: Result<u32, _> = retry_while_throttled(&config, started, || async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(throttled(None))
+        })
+        .await;
+
+        assert!(matches!(
+            result.unwrap_err(),
+            GatewayError::RateLimit { .. }
+        ));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_of_an_accepted_job_returns_any_other_refusal_at_once() {
+        let asked = AtomicU32::new(0);
+
+        let result: Result<u32, _> =
+            retry_while_throttled(&roomy(), std::time::Instant::now(), || async {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Err(GatewayError::Authentication {
+                    adapter: "video".into(),
+                    message: "bad key".into(),
+                })
+            })
+            .await;
+
+        assert!(matches!(
+            result.unwrap_err(),
+            GatewayError::Authentication { .. }
+        ));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 }

@@ -1406,6 +1406,9 @@ mod decision_tests;
 #[cfg(test)]
 mod reservation_tests;
 
+#[cfg(all(test, feature = "cloud"))]
+mod async_job_tests;
+
 #[cfg(test)]
 mod min_window_tests {
     use super::*;
