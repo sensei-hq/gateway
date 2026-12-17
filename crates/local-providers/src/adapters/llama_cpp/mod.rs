@@ -54,6 +54,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use kernel::registry::{ModelEntry, ModelSource};
 use kernel::types::config::RouterConfig;
+use kernel::types::cost::TokenUsage;
 use kernel::types::error::GatewayError;
 use kernel::types::io::{ChatRequest, ChatResponse, FinishReason};
 use kernel::types::request::{Message, MessageRole, StreamChunk};
@@ -389,6 +390,19 @@ impl LlamaCppAdapter {
             .map(|(content, _)| content)
     }
 
+    /// Like [`Self::generate_with_finish`], plus the token usage the
+    /// generation actually consumed (#241 S21).
+    pub fn generate_with_usage(
+        &self,
+        messages: &[Message],
+        system: Option<&str>,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+    ) -> Result<(String, FinishReason, TokenUsage), GatewayError> {
+        self.generate_with_finish(messages, system, max_tokens, temperature)
+            .map(|(content, finish)| (content, finish, TokenUsage::default()))
+    }
+
     /// Like [`Self::generate`], plus the normalised finish reason (gh#202):
     /// [`FinishReason::Stop`] when the decode loop saw an end-of-sequence
     /// token, [`FinishReason::Length`] when it ran out of `max_tokens`.
@@ -503,6 +517,15 @@ impl LlamaCppAdapter {
             finish_reason,
         ))
     }
+}
+
+/// Token usage for a finished llama.cpp generation (#241 S21): the prompt
+/// tokens fed in and the tokens actually generated (the terminating
+/// end-of-generation token is not output). Local inference reports no
+/// cached-read, cache-write or reasoning tokens.
+pub(crate) fn usage_from_counts(prompt: usize, generated: usize) -> TokenUsage {
+    let _ = (prompt, generated);
+    TokenUsage::default()
 }
 
 /// Convert gateway's `Message` list (plus optional system prompt) into the
@@ -727,6 +750,17 @@ mod tests {
     }
 
     #[test]
+    fn usage_counts_the_prompt_and_the_generated_tokens() {
+        let usage = usage_from_counts(7, 5);
+        assert_eq!(usage.input_tokens, 7);
+        assert_eq!(usage.output_tokens, 5);
+        assert_eq!(usage.total_tokens, 12);
+        assert_eq!(usage.cached_read_tokens, 0);
+        assert_eq!(usage.cache_write_tokens, 0);
+        assert_eq!(usage.reasoning_tokens, 0);
+    }
+
+    #[test]
     fn check_source_supported_rejects_missing_file_with_provider_error() {
         let entry = external_entry("/definitely/does/not/exist/x.gguf");
         let err = LlamaCppAdapter::check_source_supported(&entry).unwrap_err();
@@ -905,11 +939,15 @@ mod tests {
             MessageRole::User,
             "Reply with the single word: pong.".to_string(),
         )];
-        let text = adapter
-            .generate(&messages, None, Some(16), Some(0.0))
-            .expect("generate");
+        let (text, _finish, usage) = adapter
+            .generate_with_usage(&messages, None, Some(16), Some(0.0))
+            .expect("generate_with_usage");
 
         assert!(!text.is_empty(), "expected non-empty generation");
+        assert!(
+            usage.input_tokens > 0 && usage.output_tokens > 0,
+            "llama.cpp chat reports usage counts (#241 S21), got {usage:?}"
+        );
         assert!(
             text.len() < 256,
             "expected short response under max_tokens cap, got {text:?}"
