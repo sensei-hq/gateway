@@ -2090,6 +2090,8 @@ mod tests {
         // Timed AllGated → Pause (reason names the instant).
         match classify_gateway_error(
             &GatewayError::AllGated {
+                attempts_detail: Vec::new(),
+                attribution: None,
                 resume_after: Some(t),
                 skipped: vec![],
                 human_action: None,
@@ -2114,6 +2116,8 @@ mod tests {
         // `status = 'paused'`.
         match classify_gateway_error(
             &GatewayError::AllGated {
+                attempts_detail: Vec::new(),
+                attribution: None,
                 resume_after: None,
                 skipped: vec![
                     "r:m — estimated 20000 input tokens exceeds the model's 8192-token \
@@ -2149,6 +2153,8 @@ mod tests {
         // instinct kept rather than discarded: a pause no one and nothing can clear is
         // strictly worse than a failure, because it stalls silently instead of reporting.
         let blind = GatewayError::AllGated {
+            attempts_detail: Vec::new(),
+            attribution: None,
             resume_after: None,
             skipped: vec!["r:m — gated".to_string()],
             human_action: None,
@@ -2169,6 +2175,8 @@ mod tests {
         // than the terminal one.
         match classify_gateway_error(
             &GatewayError::AllGated {
+                attempts_detail: Vec::new(),
+                attribution: None,
                 resume_after: Some(t),
                 skipped: vec![
                     "noop:small — circuit breaker open".to_string(),
@@ -2199,6 +2207,8 @@ mod tests {
         // rejected: `TopUpCredits` is a credit/auth remedy, and a run gated on it was
         // just as terminal and just as unrecoverable. Any named human action pauses.
         let credits = GatewayError::AllGated {
+            attempts_detail: Vec::new(),
+            attribution: None,
             resume_after: None,
             skipped: vec!["r:m — model locked out (Auth)".to_string()],
             human_action: Some(HumanAction::TopUpCredits),
@@ -2241,6 +2251,8 @@ mod tests {
         use kernel::types::error::GatewayError;
         let t = chrono::Utc::now() + chrono::Duration::minutes(5);
         let gated = GatewayError::AllGated {
+            attempts_detail: Vec::new(),
+            attribution: None,
             resume_after: Some(t),
             skipped: vec!["hosted:big — circuit breaker open".into()],
             human_action: None,
@@ -2250,6 +2262,7 @@ mod tests {
             GatewayDisposition::Pause { resume_after: Some(r), .. } if r == t
         ));
         let exhausted = GatewayError::AllAttemptsFailed {
+            attribution: None,
             attempts: 1,
             errors: "[laya:english] adapter 'laya' cannot serve this input: image".into(),
             attempts_detail: vec![],

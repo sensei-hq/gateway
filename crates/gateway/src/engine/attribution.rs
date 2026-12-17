@@ -8,6 +8,7 @@ use kernel::types::cost::{Attribution, Cost, CostBasis, TokenUsage};
 use kernel::types::credential::CredentialSource;
 use kernel::types::error::GatewayError;
 use kernel::types::request::InferenceRequest;
+use kernel::types::trace::Attempt;
 use uuid::Uuid;
 
 use crate::selection::SelectedModel;
@@ -172,6 +173,19 @@ pub(super) fn ledger_row(a: &Attribution, facts: RowFacts<'_>) -> InferenceCall 
         cost_basis: Some(a.cost_basis),
         charged_usd_micros: Some(a.charged_usd_micros),
     }
+}
+
+/// Attach the attempted walk and its attribution to an exhaustion
+/// error (gh#241 S7): `AllAttemptsFailed` and `AllGated` carry both;
+/// any other error passes through unchanged.
+#[allow(dead_code)] // wired into execute by the S7 green commit
+pub(super) fn attach(
+    err: GatewayError,
+    attempts: Vec<Attempt>,
+    a: Option<Box<Attribution>>,
+) -> GatewayError {
+    let _ = (attempts, a);
+    err
 }
 
 #[cfg(test)]

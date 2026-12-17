@@ -639,6 +639,8 @@ fn stream_error_to_gateway(
 ) -> GatewayError {
     if code == "all_gated" {
         return GatewayError::AllGated {
+            attempts_detail: Vec::new(),
+            attribution: None,
             resume_after,
             skipped: Vec::new(),
             human_action: None,

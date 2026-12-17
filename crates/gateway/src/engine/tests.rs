@@ -8031,6 +8031,7 @@ async fn an_over_window_candidate_whose_breaker_is_open_still_lets_the_run_pause
         skipped,
         human_action,
         resume_after,
+        ..
     } = &err
     else {
         panic!("expected AllGated, got: {err:?}");
@@ -8092,6 +8093,7 @@ async fn a_request_over_every_window_is_all_gated_with_the_numbers() {
         skipped,
         human_action,
         resume_after,
+        ..
     } = &err
     else {
         panic!(
@@ -11649,4 +11651,272 @@ async fn a_credential_never_reaches_the_attribution_the_error_or_the_row() {
     let err = gw.execute(&req).await.expect_err("fails");
     assert!(!err.to_string().contains(SENTINEL), "{err}");
     assert!(!format!("{err:?}").contains(SENTINEL), "{err:?}");
+}
+
+// ---------------------------------------------------------------------------
+// gh#241 S7: exhaustion errors carry the failed call's attribution
+// ---------------------------------------------------------------------------
+
+fn err_fake(
+    id: &'static str,
+    make: fn(&str) -> GatewayError,
+) -> Arc<dyn crate::adapters::capability::ChatModel> {
+    struct ErrFake {
+        id: &'static str,
+        make: fn(&str) -> GatewayError,
+    }
+    impl crate::adapters::capability::Model for ErrFake {
+        fn id(&self) -> &str {
+            self.id
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::adapters::capability::ChatModel for ErrFake {
+        async fn chat(
+            &self,
+            _cfg: &RouterConfig,
+            _req: &crate::types::io::ChatRequest,
+        ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+            Err((self.make)(self.id))
+        }
+    }
+    Arc::new(ErrFake { id, make })
+}
+
+#[tokio::test]
+async fn an_exhausted_call_returns_the_attribution_of_its_failed_row() {
+    use crate::store::{GatewayStore, InMemoryStore};
+    let store = Arc::new(InMemoryStore::default());
+    let gw = Gateway::new(
+        priced_gateway_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone());
+    gw.adapters
+        .register_chat(err_fake("priced", |a| GatewayError::ProviderError {
+            adapter: a.to_string(),
+            message: "boom".into(),
+            status: Some(500),
+        }))
+        .await;
+
+    let session_id = Uuid::new_v4();
+    let mut req = priced_chat_request();
+    req.session_id = Some(session_id);
+    let err = gw.execute(&req).await.expect_err("exhausted");
+    assert!(
+        matches!(err, GatewayError::AllAttemptsFailed { .. }),
+        "got {err:?}"
+    );
+    let a = err.attribution().expect("failed row attribution");
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Unbilled);
+    assert!(a.cost.is_none());
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, crate::store::CallStatus::Failed);
+    assert_eq!(a.call_id, rows[0].id);
+}
+
+#[tokio::test]
+async fn an_all_gated_exhaustion_after_attempts_keeps_its_attempts_and_attribution() {
+    let rate_limited = |a: &str| GatewayError::RateLimit {
+        adapter: a.to_string(),
+        retry_after_ms: Some(60_000),
+    };
+    let bad1 = ModelConfig {
+        id: "bad1".to_string(),
+        api_model_id: None,
+        provider: "bad1".to_string(),
+        family: None,
+        capabilities: vec![Capability::TextChat],
+        context_window: 4096,
+        max_output_tokens: 1024,
+        pricing: None,
+        catalog: None,
+        supports_structured_output: true,
+        supports_tool_calling: true,
+        supports_vision: true,
+    };
+    let bad2 = ModelConfig {
+        id: "bad2".to_string(),
+        provider: "bad2".to_string(),
+        ..bad1.clone()
+    };
+    let gw = chain_gateway_with(
+        vec![bad1, bad2],
+        vec!["bad1", "bad2"],
+        vec![
+            chain_entry("bad1", "bad1", 1),
+            chain_entry("bad2", "bad2", 2),
+        ],
+    );
+    gw.adapters
+        .register_chat(err_fake("bad1", rate_limited))
+        .await;
+    gw.adapters
+        .register_chat(err_fake("bad2", rate_limited))
+        .await;
+
+    let err = gw.execute(&chain_request()).await.expect_err("all gated");
+    match &err {
+        GatewayError::AllGated {
+            attempts_detail,
+            attribution,
+            ..
+        } => {
+            assert_eq!(attempts_detail.len(), 2, "both attempts kept");
+            let a = attribution.as_deref().expect("attribution attached");
+            assert_eq!(a.model, "bad2", "the last attempted candidate");
+        }
+        other => panic!("expected AllGated, got {other:?}"),
+    }
+    assert!(err.attribution().is_some());
+}
+
+#[tokio::test]
+async fn a_walk_that_finds_no_adapter_is_attributed_as_unbilled() {
+    use crate::store::{GatewayStore, InMemoryStore};
+    let store = Arc::new(InMemoryStore::default());
+    let gw = Gateway::new(
+        priced_gateway_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone());
+    // No adapter registered at all.
+
+    let session_id = Uuid::new_v4();
+    let mut req = priced_chat_request();
+    req.session_id = Some(session_id);
+    let err = gw.execute(&req).await.expect_err("no adapter");
+    let a = err.attribution().expect("attributed despite no adapter");
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Unbilled);
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1, "a failed row exists");
+    assert_eq!(a.call_id, rows[0].id);
+}
+
+#[tokio::test]
+async fn an_error_raised_before_any_attempt_has_no_attribution() {
+    use crate::store::{GatewayStore, InMemoryStore};
+    // NoCandidates: nothing configured can serve the request.
+    let store = Arc::new(InMemoryStore::default());
+    let gw = Gateway::new(
+        priced_gateway_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone());
+    gw.adapters.register_chat(Arc::new(UsageAdapter)).await;
+    let session_id = Uuid::new_v4();
+    let mut req = priced_chat_request();
+    req.model = Some("ghost".to_string());
+    req.session_id = Some(session_id);
+    let err = gw.execute(&req).await.expect_err("no candidates");
+    assert!(
+        matches!(err, GatewayError::NoCandidates { .. }),
+        "got {err:?}"
+    );
+    assert!(err.attribution().is_none());
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert!(rows.is_empty(), "no row before any attempt");
+
+    // QuotaExceeded: refused pre-flight by the store.
+    let store = Arc::new(InMemoryStore::default());
+    let constraints = ConstraintsConfig {
+        tiers: HashMap::from([(
+            "free".to_string(),
+            TierConstraints {
+                quota: requests_per_day(1),
+                per_capability: HashMap::new(),
+            },
+        )]),
+        default: None,
+    };
+    let gw = constrained_gateway(constraints, store.clone());
+    register_noop(&gw).await;
+    let subject = Uuid::new_v4();
+    let req = authed(subject, Some("free"));
+    gw.execute(&req).await.unwrap();
+    let err = gw.execute(&req).await.expect_err("over quota");
+    assert!(
+        matches!(err, GatewayError::QuotaExceeded { .. }),
+        "got {err:?}"
+    );
+    assert!(err.attribution().is_none());
+}
+
+#[tokio::test]
+async fn a_call_that_times_out_is_presumed_and_charged() {
+    use crate::store::{GatewayStore, InMemoryStore};
+    let mut config = test_config_with_failing_and_noop();
+    config
+        .models
+        .get_mut("fail-model")
+        .expect("fail model")
+        .pricing = Some(ModelPricing {
+        input_per_1k: 0.001,
+        output_per_1k: 0.002,
+        per_request: None,
+        cached_input_per_1k: None,
+    });
+    let store = Arc::new(InMemoryStore::default());
+    let gw = Gateway::new(
+        config.clone(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone());
+    gw.adapters.register_chat(Arc::new(SlowAdapter)).await;
+
+    let session_id = Uuid::new_v4();
+    let mut req = chat_request();
+    req.chain = Some("chat_chain".to_string());
+    req.allow_fallback = false;
+    req.timeout_ms = Some(50);
+    req.session_id = Some(session_id);
+    let err = gw.execute(&req).await.expect_err("times out");
+    let a = err.attribution().expect("presumed attribution");
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Presumed);
+    assert!(a.cost.is_none(), "no usage was reported");
+
+    let candidate = crate::selection::SelectedModel {
+        model: "fail-model".to_string(),
+        router: "failing".to_string(),
+        router_config: config.routers["failing"].clone(),
+        model_config: config.models["fail-model"].clone(),
+        api_model_id: "fail-model".to_string(),
+        priority: 1,
+        cost_estimate: None,
+        plane: Default::default(),
+    };
+    let presumption = super::util::hold_usd(
+        &candidate,
+        super::util::estimate_input_tokens_pessimistic(&req.payload),
+        None,
+    )
+    .expect("priced candidate has a presumption");
+    assert_eq!(
+        a.charged_usd_micros,
+        crate::types::cost::usd_to_micros_ceil(presumption)
+    );
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].charged_micros(), a.charged_usd_micros);
 }

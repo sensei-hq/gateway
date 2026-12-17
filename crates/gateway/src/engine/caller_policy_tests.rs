@@ -364,6 +364,7 @@ async fn caller_only_does_not_fall_back_to_an_operator_keyed_router_after_a_call
             resume_after,
             human_action,
             skipped,
+            ..
         } => {
             assert!(
                 resume_after.is_none(),

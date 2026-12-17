@@ -764,6 +764,7 @@ mod tests {
 
     fn all_failed(errors: &[&str]) -> GatewayError {
         GatewayError::AllAttemptsFailed {
+            attribution: None,
             attempts: errors.len(),
             errors: errors.join("; "),
             attempts_detail: errors.iter().map(|e| attempt(e)).collect(),
@@ -773,6 +774,8 @@ mod tests {
 
     fn gated(human_action: Option<HumanAction>) -> GatewayError {
         GatewayError::AllGated {
+            attempts_detail: Vec::new(),
+            attribution: None,
             resume_after: None,
             skipped: vec!["laya:english — over window".into()],
             human_action,
@@ -1597,6 +1600,8 @@ mod tests {
     #[test]
     fn a_gated_row_is_marked_as_not_reaching_the_server() {
         let err = GatewayError::AllGated {
+            attempts_detail: Vec::new(),
+            attribution: None,
             resume_after: None,
             skipped: vec!["llamacpp:nimble-v3 — router cooling down".into()],
             human_action: None,
@@ -1625,6 +1630,7 @@ mod tests {
             let mut a = attempt(&format!("{NETWORK_SEND_MARKER} for url (http://x/)"));
             a.duration_ms = ms;
             Err(GatewayError::AllAttemptsFailed {
+                attribution: None,
                 attempts: 1,
                 errors: String::new(),
                 attempts_detail: vec![a],
@@ -1642,6 +1648,8 @@ mod tests {
     #[test]
     fn an_all_gated_after_an_attempt_reached_the_server() {
         let err = GatewayError::AllGated {
+            attempts_detail: Vec::new(),
+            attribution: None,
             resume_after: None,
             skipped: vec![],
             human_action: None,

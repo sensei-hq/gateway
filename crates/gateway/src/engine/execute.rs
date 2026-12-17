@@ -380,6 +380,7 @@ impl super::Gateway {
             errors,
             attempts_detail: attempts,
             retryable,
+            attribution: None,
         }))
     }
 
