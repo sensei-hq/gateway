@@ -186,6 +186,23 @@ pub trait GatewayStore: Send + Sync {
     // process crash — in-process holds die with the process, and a
     // cross-process counter impl needs expiry. Future impls: stamp holds
     // with a deadline and sweep expired ones.
+    /// Whether this store HOLDS reservations atomically (gh#241 S12):
+    /// `reserve` checks and holds in one critical section, so a
+    /// concurrently reserving call sees the capacity as taken. A store
+    /// answering `false` serves the default soft check, which
+    /// overshoots under concurrency by roughly the in-flight count.
+    ///
+    /// The hard-cap contract: a configured DOLLAR limit
+    /// (`CostUsdMillis`) is enforced only against a holding store —
+    /// the engine refuses the pairing (`InvalidConfig`) rather than
+    /// let concurrent calls jointly overshoot a cap whose whole point
+    /// is the bound. Non-dollar limits keep the soft behaviour.
+    /// DEFAULT: `false` — pre-existing implementors keep compiling and
+    /// serving requests/token caps exactly as before.
+    fn enforces_hard_caps(&self) -> bool {
+        false
+    }
+
     /// Atomically check this call's pre-call `deltas` (one per `(unit,
     /// window)`, see `call_estimate`) against every `limit` — and, for a
     /// store that overrides this, HOLD them so a concurrently reserving call
@@ -341,6 +358,10 @@ fn fold_usage_since(
 
 #[async_trait]
 impl GatewayStore for InMemoryStore {
+    fn enforces_hard_caps(&self) -> bool {
+        true
+    }
+
     async fn insert_inference_call(&self, call: &InferenceCall) -> Result<Uuid, GatewayError> {
         let id = call.id;
         self.calls.lock().unwrap().push(call.clone());

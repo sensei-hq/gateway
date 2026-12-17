@@ -1049,26 +1049,62 @@ impl Gateway {
         let Some(auth) = &request.auth else {
             return Ok(None);
         };
+        let Some(limits) = self.preflight_limits(config, request)? else {
+            return Ok(None);
+        };
+        let store = self.store.as_ref().expect("preflight_limits checked");
 
-        // Resolve the tier's constraints: the named tier, else the default.
+        // One pre-call delta per effective limit; the store's `reserve`
+        // checks the whole set atomically (a hold for impls that override
+        // it, the soft read-then-check for those that don't).
+        let deltas: Vec<(MeterUnit, Window, u64)> = limits
+            .iter()
+            .map(|l| (l.unit, l.window, call_estimate(l.unit, input_tokens)))
+            .collect();
+        let reservation = store.reserve(auth.subject_id, &deltas, &limits).await?;
+        Ok(Some(reservation))
+    }
+
+    /// The limits that apply to `request`'s subject (gh#241 S12): the
+    /// named tier's quota (else the default tier's) plus this
+    /// capability's overrides. Pure — no store, no refusal — so every
+    /// consumer (spend walks here, caller caps in S16) reads the same
+    /// set. Empty when the request carries no auth, no matching tier,
+    /// or the tier declares no limits.
+    fn effective_limits(config: &GatewayConfig, request: &InferenceRequest) -> Vec<QuotaLimit> {
+        let Some(auth) = &request.auth else {
+            return Vec::new();
+        };
         let constraints = auth
             .tier
             .as_deref()
             .and_then(|t| config.constraints.tiers.get(t))
             .or(config.constraints.default.as_ref());
         let Some(constraints) = constraints else {
-            return Ok(None);
+            return Vec::new();
         };
-
-        // Effective limits = tier-wide quota + this capability's overrides.
-        let mut limits: Vec<&QuotaLimit> = constraints.quota.iter().collect();
+        let mut limits: Vec<QuotaLimit> = constraints.quota.clone();
         if let Some(extra) = constraints.per_capability.get(&request.capability) {
-            limits.extend(extra.iter());
+            limits.extend(extra.iter().cloned());
         }
+        limits
+    }
+
+    /// Whether `limits` may be enforced at all (gh#241 S12): `Ok(None)`
+    /// when nothing applies; `InvalidConfig` when limits apply but no
+    /// store is attached (the gh#198 fail-open), or when a DOLLAR limit
+    /// meets a store that does not hold reservations — the soft check
+    /// would let concurrent calls jointly overshoot it. No path reaches
+    /// `reserve` past this gate.
+    fn preflight_limits(
+        &self,
+        config: &GatewayConfig,
+        request: &InferenceRequest,
+    ) -> Result<Option<Vec<QuotaLimit>>, GatewayError> {
+        let limits = Self::effective_limits(config, request);
         if limits.is_empty() {
             return Ok(None);
         }
-
         // Limits configured, nothing to enforce them against: fail closed.
         // (Before gh#198 this returned `Ok` — a hard limit that silently
         // never engaged, the #198 fail-open.)
@@ -1079,19 +1115,16 @@ impl Gateway {
                     .to_string(),
             ));
         };
-
-        // One pre-call delta per effective limit; the store's `reserve`
-        // checks the whole set atomically (a hold for impls that override
-        // it, the soft read-then-check for those that don't).
-        let deltas: Vec<(MeterUnit, Window, u64)> = limits
-            .iter()
-            .map(|l| (l.unit, l.window, call_estimate(l.unit, input_tokens)))
-            .collect();
-        let owned_limits: Vec<QuotaLimit> = limits.into_iter().cloned().collect();
-        let reservation = store
-            .reserve(auth.subject_id, &deltas, &owned_limits)
-            .await?;
-        Ok(Some(reservation))
+        if !store.enforces_hard_caps() && limits.iter().any(|l| l.unit == MeterUnit::CostUsdMillis)
+        {
+            return Err(GatewayError::InvalidConfig(
+                "a dollar (CostUsdMillis) quota limit requires a store that holds \
+                 reservations atomically — this GatewayStore does not; attach a holding \
+                 store or remove the dollar limits"
+                    .to_string(),
+            ));
+        }
+        Ok(Some(limits))
     }
 
     /// Like [`Gateway::new`], but with a store: validate `config` first and
@@ -1112,7 +1145,7 @@ impl Gateway {
         store: Option<Arc<dyn GatewayStore>>,
     ) -> Result<Self, GatewayError> {
         crate::config::validate_config(&config)?;
-        crate::config::validate_quota_store_pair(&config.constraints, store.is_some())?;
+        crate::config::validate_quota_store_pair(&config.constraints, store.as_deref())?;
         let gateway = Self::new(config, adapters, circuit_breaker);
         Ok(match store {
             Some(store) => gateway.with_store(store),
