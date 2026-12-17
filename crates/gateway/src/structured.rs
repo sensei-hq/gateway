@@ -91,6 +91,20 @@ pub(crate) struct OutputContract {
     kind: ContractKind,
 }
 
+impl std::fmt::Debug for OutputContract {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputContract")
+            .field(
+                "kind",
+                &match self.kind {
+                    ContractKind::JsonObject => "json_object",
+                    ContractKind::JsonSchema => "json_schema",
+                },
+            )
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 enum ContractKind {
     JsonObject,
@@ -279,6 +293,284 @@ mod tests {
                 total: 1,
             }
         );
+    }
+
+    fn schema_payload(schema: serde_json::Value) -> Payload {
+        chat_payload(Some(ResponseFormat::JsonSchema {
+            name: "test".to_string(),
+            schema,
+            strict: false,
+        }))
+    }
+
+    fn contract_for(schema: serde_json::Value) -> OutputContract {
+        OutputContract::for_payload(&schema_payload(schema))
+            .expect("contract compilation")
+            .expect("schema payload has a contract")
+    }
+
+    #[test]
+    fn a_schema_that_is_not_a_schema_is_an_invalid_request() {
+        let err = OutputContract::for_payload(&schema_payload(serde_json::json!({"type": 7})))
+            .expect_err("a non-schema must be refused");
+        assert!(
+            matches!(err, GatewayError::InvalidRequest { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn an_invalid_schema_message_does_not_echo_schema_values() {
+        let schema = serde_json::json!({"properties": {"a": {"type": "SENTINEL-schema-value"}}});
+        let err = OutputContract::for_payload(&schema_payload(schema))
+            .expect_err("invalid schema refused");
+        let message = err.to_string();
+        assert!(
+            !message.contains("SENTINEL"),
+            "message echoed schema: {message}"
+        );
+        assert!(
+            message.len() <= 512,
+            "message too long ({}): {message}",
+            message.len()
+        );
+    }
+
+    /// A listener that counts connections and serves a valid schema, so
+    /// a retriever that fetches would both connect and succeed — the
+    /// refusal must be the gateway's, with zero connections.
+    fn counting_listener() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            let body = r#"{"type":"object"}"#;
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, count)
+    }
+
+    #[test]
+    fn an_external_ref_is_refused_with_zero_connections() {
+        let (port, connections) = counting_listener();
+        let schema = serde_json::json!({
+            "$ref": format!("http://127.0.0.1:{port}/schema.json")
+        });
+        let err = OutputContract::for_payload(&schema_payload(schema))
+            .expect_err("external $ref must be refused");
+        assert!(
+            matches!(err, GatewayError::InvalidRequest { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the gateway retriever must refuse before any connection"
+        );
+    }
+
+    #[test]
+    fn an_external_metaschema_is_refused_with_zero_connections() {
+        let (port, connections) = counting_listener();
+        let schema = serde_json::json!({
+            "$schema": format!("http://127.0.0.1:{port}/meta.json"),
+            "type": "object"
+        });
+        let err = OutputContract::for_payload(&schema_payload(schema))
+            .expect_err("external $schema must be refused");
+        assert!(
+            matches!(err, GatewayError::InvalidRequest { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the gateway retriever must refuse before any connection"
+        );
+    }
+
+    #[test]
+    fn a_file_ref_to_a_readable_schema_is_refused() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("gh239-schema-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"type":"object"}"#).expect("write schema file");
+        let schema = serde_json::json!({"$ref": format!("file://{}", path.display())});
+        let result = OutputContract::for_payload(&schema_payload(schema));
+        let _ = std::fs::remove_file(&path);
+        let err = result.expect_err("file:// $ref must be refused");
+        assert!(
+            matches!(err, GatewayError::InvalidRequest { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn an_id_relative_ref_is_refused() {
+        let (port, connections) = counting_listener();
+        let schema = serde_json::json!({
+            "$id": format!("http://127.0.0.1:{port}/base/"),
+            "$ref": "other.json"
+        });
+        let err = OutputContract::for_payload(&schema_payload(schema))
+            .expect_err("id-relative $ref must be refused");
+        assert!(
+            matches!(err, GatewayError::InvalidRequest { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "relative resolution must not fetch"
+        );
+    }
+
+    #[test]
+    fn a_local_defs_ref_compiles() {
+        let contract = contract_for(serde_json::json!({
+            "$defs": {"s": {"type": "string"}},
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/s"}}
+        }));
+        assert!(
+            contract
+                .check(Some(r#"{"a":"ok"}"#), Some(FinishReason::Stop))
+                .is_ok()
+        );
+        let err = contract
+            .check(Some(r#"{"a":1}"#), Some(FinishReason::Stop))
+            .expect_err("number is not a string");
+        assert!(
+            matches!(err, StructuredOutputFailure::SchemaMismatch { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn a_pattern_keyword_is_validated_with_the_linear_time_engine() {
+        // Lookaround is not expressible in the linear-time regex
+        // engine, so the schema is refused at compile time.
+        let schema = serde_json::json!({"type": "string", "pattern": "a(?=b)"});
+        let err = OutputContract::for_payload(&schema_payload(schema))
+            .expect_err("lookaround pattern must be refused");
+        assert!(
+            matches!(err, GatewayError::InvalidRequest { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn a_violation_reports_the_schema_pointer() {
+        let contract = contract_for(serde_json::json!({
+            "type": "object",
+            "properties": {"verdict": {"enum": ["pass", "fail"]}}
+        }));
+        let err = contract
+            .check(Some(r#"{"verdict":"maybe"}"#), Some(FinishReason::Stop))
+            .expect_err("enum violation");
+        let StructuredOutputFailure::SchemaMismatch { violations, total } = err else {
+            panic!("expected SchemaMismatch, got {err:?}");
+        };
+        assert_eq!(total, 1);
+        assert_eq!(violations.len(), 1);
+        assert!(
+            violations[0].schema_path.contains("verdict")
+                && violations[0].schema_path.contains("enum"),
+            "schema_path should locate the enum keyword: {}",
+            violations[0].schema_path
+        );
+        assert!(!format!("{violations:?}").contains("maybe"));
+    }
+
+    #[test]
+    fn violations_are_capped_at_eight_with_the_true_total() {
+        let mut properties = serde_json::Map::new();
+        let mut reply = serde_json::Map::new();
+        for i in 0..10 {
+            properties.insert(format!("p{i}"), serde_json::json!({"type": "string"}));
+            reply.insert(format!("p{i}"), serde_json::json!(i));
+        }
+        let contract = contract_for(serde_json::json!({
+            "type": "object",
+            "properties": properties
+        }));
+        let content = serde_json::Value::Object(reply).to_string();
+        let err = contract
+            .check(Some(&content), Some(FinishReason::Stop))
+            .expect_err("ten type violations");
+        let StructuredOutputFailure::SchemaMismatch { violations, total } = err else {
+            panic!("expected SchemaMismatch, got {err:?}");
+        };
+        assert_eq!(total, 10);
+        assert_eq!(violations.len(), 8);
+    }
+
+    #[test]
+    fn a_model_chosen_property_name_never_reaches_the_failure() {
+        // additionalProperties with a schema: the violation is located
+        // in the caller's schema, never at the reply's own key.
+        let contract = contract_for(serde_json::json!({
+            "type": "object",
+            "additionalProperties": {"type": "integer"}
+        }));
+        let err = contract
+            .check(Some(r#"{"SENTINEL-key":"x"}"#), Some(FinishReason::Stop))
+            .expect_err("additional property violates its schema");
+        assert_failure_hides(&err, "SENTINEL");
+
+        // patternProperties + additionalProperties: false.
+        let contract = contract_for(serde_json::json!({
+            "type": "object",
+            "patternProperties": {"^x": {"type": "integer"}},
+            "additionalProperties": false
+        }));
+        let err = contract
+            .check(Some(r#"{"SENTINEL-key":1}"#), Some(FinishReason::Stop))
+            .expect_err("additional property refused");
+        assert_failure_hides(&err, "SENTINEL");
+    }
+
+    #[test]
+    fn a_violation_never_carries_the_instance_value() {
+        let contract = contract_for(serde_json::json!({
+            "type": "object",
+            "properties": {"a": {"enum": ["ok"]}}
+        }));
+        let err = contract
+            .check(Some(r#"{"a":"SENTINEL-value"}"#), Some(FinishReason::Stop))
+            .expect_err("enum violation");
+        assert_failure_hides(&err, "SENTINEL");
+    }
+
+    fn assert_failure_hides(err: &StructuredOutputFailure, needle: &str) {
+        let debug = format!("{err:?}");
+        let display = err.to_string();
+        let serialised = serde_json::to_string(err).expect("failure serialises");
+        for rendering in [&debug, &display, &serialised] {
+            assert!(
+                !rendering.contains(needle),
+                "failure leaked {needle}: {rendering}"
+            );
+        }
     }
 
     #[test]
