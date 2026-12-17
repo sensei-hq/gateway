@@ -48,6 +48,10 @@ pub(super) struct AnthropicRequest {
     /// Extended thinking (gh#203): Anthropic's `thinking` wire knob,
     /// mapped from [`ThinkingConfig::Budget`] — the only thinking mode
     /// this wire shape can express.
+    /// Native structured output (gh#239 S8): `output_config.format`
+    /// for a `JsonSchema` response format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) output_config: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) thinking: Option<AnthropicThinking>,
 }
@@ -66,11 +70,16 @@ pub(super) struct AnthropicThinking {
 /// no `name`/`strict` keys, which Anthropic does not take);
 /// `JsonObject` has no Anthropic equivalent and is refused with the
 /// `what` the caller surfaces as `Unsupported`.
-#[allow(dead_code)] // wired into chat/chat_stream by the S8 green commit
 pub(super) fn to_anthropic_output_config(
-    _rf: Option<&ResponseFormat>,
+    rf: Option<&ResponseFormat>,
 ) -> Result<Option<serde_json::Value>, &'static str> {
-    Ok(None)
+    match rf {
+        None => Ok(None),
+        Some(ResponseFormat::JsonObject) => Err("response_format json_object"),
+        Some(ResponseFormat::JsonSchema { schema, .. }) => Ok(Some(serde_json::json!({
+            "format": {"type": "json_schema", "schema": schema}
+        }))),
+    }
 }
 
 /// Gateway `ThinkingConfig` → Anthropic `thinking` wire value (gh#203).
@@ -767,6 +776,7 @@ mod tests {
             stream: false,
             tools: Vec::new(),
             tool_choice: None,
+            output_config: None,
             thinking: to_anthropic_thinking(&Some(ThinkingConfig::Budget {
                 budget_tokens: 4096,
             })),
@@ -856,6 +866,7 @@ mod tests {
             stream: false,
             tools: build_tools(&req.tools),
             tool_choice: req.tool_choice.as_ref().map(to_anthropic_tool_choice),
+            output_config: None,
             thinking: None,
         };
 
@@ -886,6 +897,7 @@ mod tests {
             stream: false,
             tools: Vec::new(),
             tool_choice: None,
+            output_config: None,
             thinking: None,
         };
 
@@ -926,6 +938,7 @@ mod tests {
             stream: false,
             tools: Vec::new(),
             tool_choice: None,
+            output_config: None,
             thinking: None,
         };
 

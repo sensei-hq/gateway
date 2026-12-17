@@ -19,7 +19,8 @@ mod convert;
 use convert::{
     AnthropicRequest, AnthropicResponse, AnthropicStreamState, build_messages, build_tools,
     cache_thinking_loss, extract_system, extract_text, extract_tool_calls, process_stream_bytes,
-    to_anthropic_thinking, to_anthropic_tool_choice, usage_from_anthropic,
+    to_anthropic_output_config, to_anthropic_thinking, to_anthropic_tool_choice,
+    usage_from_anthropic,
 };
 
 // ---------------------------------------------------------------------------
@@ -150,15 +151,16 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             .model
             .clone()
             .ok_or_else(|| crate::base::missing_model_error("anthropic", "chat"))?;
-        // Anthropic has no native JSON-schema response mode (gh#97) — reject
-        // explicitly so the caller falls back instead of getting a silently
-        // unstructured reply.
-        if req.response_format.is_some() {
-            return Err(GatewayError::Unsupported {
-                adapter: "anthropic".into(),
-                what: "response_format".into(),
-            });
-        }
+        // gh#239 S8: JsonSchema rides Anthropic's native
+        // `output_config.format`; JsonObject has no equivalent and is
+        // refused explicitly so the caller falls back.
+        let output_config =
+            to_anthropic_output_config(req.response_format.as_ref()).map_err(|what| {
+                GatewayError::Unsupported {
+                    adapter: "anthropic".into(),
+                    what: what.into(),
+                }
+            })?;
         let extracted_system = extract_system(&req.messages, &req.system);
 
         let body = AnthropicRequest {
@@ -172,6 +174,7 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             stream: false,
             tools: build_tools(&req.tools),
             tool_choice: req.tool_choice.as_ref().map(to_anthropic_tool_choice),
+            output_config,
             thinking: to_anthropic_thinking(&req.thinking),
         };
 
@@ -236,12 +239,13 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             .model
             .clone()
             .ok_or_else(|| crate::base::missing_model_error("anthropic", "chat"))?;
-        if req.response_format.is_some() {
-            return Err(GatewayError::Unsupported {
-                adapter: "anthropic".into(),
-                what: "response_format".into(),
-            });
-        }
+        let output_config =
+            to_anthropic_output_config(req.response_format.as_ref()).map_err(|what| {
+                GatewayError::Unsupported {
+                    adapter: "anthropic".into(),
+                    what: what.into(),
+                }
+            })?;
         let extracted_system = extract_system(&req.messages, &req.system);
 
         // Streaming tools are supported (gh#103): the SSE pipeline already
@@ -262,6 +266,7 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             stream: true,
             tools: build_tools(&req.tools),
             tool_choice: req.tool_choice.as_ref().map(to_anthropic_tool_choice),
+            output_config,
             thinking: to_anthropic_thinking(&req.thinking),
         };
 
