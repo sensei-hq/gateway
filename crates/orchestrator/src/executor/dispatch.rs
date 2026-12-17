@@ -619,7 +619,7 @@ struct Prepared<'a> {
 /// (human-action) all-gated exhaustion therefore fails where the unary path
 /// pauses — the stream event carries no action to rebuild, and the message
 /// is preserved for the operator. Known limitation (#205).
-fn stream_error_to_gateway(
+pub(super) fn stream_error_to_gateway(
     code: String,
     message: String,
     resume_after: Option<chrono::DateTime<chrono::Utc>>,
