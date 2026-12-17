@@ -11,6 +11,7 @@ use kernel::types::io::ChatRequest;
 use kernel::types::request::{Message, MessageRole, ResponseFormat, ToolChoice};
 
 use cloud_providers::anthropic::AnthropicAdapter;
+use cloud_providers::gemini::GeminiAdapter;
 use cloud_providers::openai::OpenAIAdapter;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -341,6 +342,126 @@ async fn openai_omits_strict_when_false_and_sends_it_when_true() {
                     .is_none(),
                 "strict omitted when false: {json_schema}"
             );
+        }
+    }
+}
+
+fn gemini_reply() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "candidates": [{
+            "content": {"parts": [{"text": "{}"}], "role": "model"},
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 4}
+    }))
+}
+
+async fn gemini_chat_capture(req: &ChatRequest) -> serde_json::Value {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/models/gemini-2.0-flash:generateContent"))
+        .respond_with(gemini_reply())
+        .mount(&server)
+        .await;
+    let adapter = GeminiAdapter::new().unwrap();
+    adapter
+        .chat(&router(&server.uri()), req)
+        .await
+        .expect("gemini chat");
+    let received = server
+        .received_requests()
+        .await
+        .expect("wiremock requests")
+        .pop()
+        .expect("a request was received");
+    serde_json::from_slice(&received.body).expect("json body")
+}
+
+/// gh#239 S9 pin (S0 unverified — no key at probe time, so the wire
+/// stays): JsonSchema rides `generationConfig.responseSchema` with
+/// the JSON mime type; `responseJsonSchema` is not sent.
+#[tokio::test]
+async fn gemini_sends_json_schema_as_response_schema_and_mime_type() {
+    let mut req = schema_req(
+        serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+        false,
+    );
+    req.model = Some("gemini-2.0-flash".into());
+    let body = gemini_chat_capture(&req).await;
+    let gen_cfg = &body["generationConfig"];
+    assert_eq!(gen_cfg["responseMimeType"], "application/json");
+    assert_eq!(
+        gen_cfg["responseSchema"],
+        serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}})
+    );
+    assert!(
+        gen_cfg
+            .as_object()
+            .expect("generationConfig object")
+            .get("responseJsonSchema")
+            .is_none(),
+        "responseJsonSchema not sent while S0 is unverified: {gen_cfg}"
+    );
+}
+
+/// gh#239 S9 pin: JsonObject sends only the JSON mime type — no
+/// schema field at all (mime-type-only mode; a non-object reply is a
+/// billed structured rejection at the gateway, gh#239 S3).
+#[tokio::test]
+async fn gemini_json_object_sends_only_the_mime_type() {
+    let mut req = base_req();
+    req.model = Some("gemini-2.0-flash".into());
+    req.response_format = Some(ResponseFormat::JsonObject);
+    let body = gemini_chat_capture(&req).await;
+    let gen_cfg = &body["generationConfig"];
+    assert_eq!(gen_cfg["responseMimeType"], "application/json");
+    let gen_obj = gen_cfg.as_object().expect("generationConfig object");
+    assert!(
+        !gen_obj.contains_key("responseSchema"),
+        "no responseSchema: {gen_obj:?}"
+    );
+    assert!(
+        !gen_obj.contains_key("responseJsonSchema"),
+        "no responseJsonSchema: {gen_obj:?}"
+    );
+}
+
+/// Characterisation (gh#239 S9): every ToolChoice maps to Gemini's
+/// functionCallingConfig.
+#[tokio::test]
+async fn gemini_maps_each_tool_choice_to_function_calling_config() {
+    use kernel::types::request::ToolChoice;
+    let cases: [(ToolChoice, &str, Option<&str>); 4] = [
+        (ToolChoice::Auto, "AUTO", None),
+        (ToolChoice::None, "NONE", None),
+        (ToolChoice::Required, "ANY", None),
+        (
+            ToolChoice::Specific("ping".to_string()),
+            "ANY",
+            Some("ping"),
+        ),
+    ];
+    for (choice, mode, allowed) in cases {
+        let mut req = base_req();
+        req.model = Some("gemini-2.0-flash".into());
+        req.tools = vec![kernel::types::request::ToolDefinition {
+            name: "ping".into(),
+            description: None,
+            input_schema: serde_json::json!({"type": "object"}),
+        }];
+        req.tool_choice = Some(choice);
+        let body = gemini_chat_capture(&req).await;
+        let cfg = &body["toolConfig"]["functionCallingConfig"];
+        assert_eq!(cfg["mode"], mode, "choice mapping");
+        match allowed {
+            Some(name) => assert_eq!(cfg["allowedFunctionNames"], serde_json::json!([name])),
+            None => assert!(
+                cfg.as_object()
+                    .expect("config object")
+                    .get("allowedFunctionNames")
+                    .is_none(),
+                "no allowedFunctionNames expected: {cfg}"
+            ),
         }
     }
 }

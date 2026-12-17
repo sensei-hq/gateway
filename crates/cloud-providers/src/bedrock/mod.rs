@@ -803,6 +803,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_rejects_response_format_ahead_of_the_model_check() {
+        // gh#239 S9 pin: with response_format set AND no model, the
+        // Unsupported rejection wins over the missing-model error.
+        // Bedrock ignores cfg.url, so no HTTP call is observable; the
+        // error identity is the pin.
+        use kernel::adapters::capability::ChatModel;
+        use kernel::types::request::ResponseFormat;
+        let adapter = BedrockAdapter::with_region("us-east-1").await.unwrap();
+        let mut req = none_chat();
+        req.response_format = Some(ResponseFormat::JsonObject);
+        let err = adapter.chat(&blank_cfg(), &req).await.unwrap_err();
+        assert!(
+            matches!(&err, GatewayError::Unsupported { adapter, what } if adapter == "bedrock" && what == "response_format"),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_rejects_response_format_ahead_of_the_model_check() {
+        use kernel::adapters::capability::ChatModel;
+        use kernel::types::request::ResponseFormat;
+        let adapter = BedrockAdapter::with_region("us-east-1").await.unwrap();
+        let mut req = none_chat();
+        req.response_format = Some(ResponseFormat::JsonObject);
+        let err = match adapter.chat_stream(&blank_cfg(), &req).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected Unsupported, got Ok"),
+        };
+        assert!(
+            matches!(&err, GatewayError::Unsupported { adapter, what } if adapter == "bedrock" && what == "response_format"),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn chat_without_model_is_invalid_request() {
         use kernel::adapters::capability::ChatModel;
         let adapter = BedrockAdapter::with_region("us-east-1").await.unwrap();
