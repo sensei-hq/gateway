@@ -35,8 +35,11 @@ pub(super) enum Outcome {
 /// `NotBilled` for everything else, including the no-adapter path.
 /// A fault after a stream was acquired passes `Unknown` directly.
 pub(super) fn billing_of(err: &GatewayError) -> Billing {
-    let _ = err;
-    Billing::NotBilled
+    match err {
+        GatewayError::Timeout { .. } => Billing::Unknown,
+        GatewayError::Network(e) if !e.is_connect() => Billing::Unknown,
+        _ => Billing::NotBilled,
+    }
 }
 
 /// `(cost, basis, charged micros)` for one attempt, per the §2.9
@@ -45,12 +48,52 @@ pub(super) fn billing_of(err: &GatewayError) -> Billing {
 /// caps are charged for this attempt — summed over the walk by the
 /// caller with `saturating_add`.
 pub(super) fn cost_of(
-    _pricing: Option<&ModelPricing>,
-    _usage: Option<&TokenUsage>,
-    _outcome: Outcome,
-    _presumption: Option<f64>,
+    pricing: Option<&ModelPricing>,
+    usage: Option<&TokenUsage>,
+    outcome: Outcome,
+    presumption: Option<f64>,
 ) -> (Option<Cost>, CostBasis, u64) {
-    (None, CostBasis::Unbilled, 0)
+    use kernel::types::cost::usd_to_micros_ceil;
+    // Row 1: failed before billing, nothing reported — unbilled even
+    // when the candidate is priced.
+    if outcome == Outcome::Failed(Billing::NotBilled) && usage.is_none() {
+        return (None, CostBasis::Unbilled, 0);
+    }
+    // Row 2: no pricing — unknown whatever was reported, never zero.
+    let Some(pricing) = pricing else {
+        return (None, CostBasis::Unpriced, 0);
+    };
+    match outcome {
+        // Row 3: served, or served-then-rejected holding its usage.
+        Outcome::Served | Outcome::Failed(Billing::NotBilled) => match usage {
+            Some(usage) => {
+                let cost = Cost::from_pricing(usage, pricing);
+                let charged = usd_to_micros_ceil(cost.total_cost);
+                (Some(cost), CostBasis::Priced, charged)
+            }
+            // Rows 4–5: served without usage.
+            None if pricing.is_flat() => {
+                let fee = pricing.per_request.unwrap_or(0.0);
+                let charged = usd_to_micros_ceil(fee);
+                (Some(Cost::flat(fee)), CostBasis::Priced, charged)
+            }
+            None => (
+                None,
+                CostBasis::Unmetered,
+                presumption.map_or(0, usd_to_micros_ceil),
+            ),
+        },
+        // Row 6: billing outcome unknown. Reported usage prices as a
+        // lower bound; the presumption covers what the usage misses.
+        Outcome::Failed(Billing::Unknown) => {
+            let cost = usage.map(|u| Cost::from_pricing(u, pricing));
+            let charged = presumption.map_or(0, usd_to_micros_ceil).max(
+                cost.as_ref()
+                    .map_or(0, |c| usd_to_micros_ceil(c.total_cost)),
+            );
+            (cost, CostBasis::Presumed, charged)
+        }
+    }
 }
 
 #[cfg(test)]

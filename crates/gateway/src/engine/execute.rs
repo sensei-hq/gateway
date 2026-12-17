@@ -507,24 +507,23 @@ impl super::Gateway {
                     phase: crate::gates::AttemptPhase::Complete,
                 });
 
-                // Fill cost: the pre-call estimate from selection, and the
-                // actual dollar cost from the returned token usage × the
-                // model's pricing (when both are known).
+                // Fill cost through the one costing rule (gh#241 S5):
+                // the pre-call estimate from selection, and the actual
+                // cost — `Some` for a flat-priced usage-less call, `None`
+                // when the cost is unknown (Unmetered/Unpriced).
                 response.estimated_cost = candidate.cost_estimate.clone();
-                if let (Some(pricing), Some(usage)) = (
+                let presumption = super::util::hold_usd(
+                    candidate,
+                    super::util::estimate_input_tokens_pessimistic(&request.payload),
+                    None,
+                );
+                let (cost, _basis, _charged) = super::attribution::cost_of(
                     candidate.model_config.pricing.as_ref(),
-                    response.usage.clone(),
-                ) {
-                    response.actual_cost = Some(Cost::from_usage_with_fee_and_cached(
-                        &usage,
-                        pricing.input_per_1k,
-                        pricing.output_per_1k,
-                        // gh#203: cached reads price at the cached rate;
-                        // `None` bills them at the full input rate.
-                        pricing.cached_input_per_1k,
-                        pricing.per_request.unwrap_or(0.0),
-                    ));
-                }
+                    response.usage.as_ref(),
+                    super::attribution::Outcome::Served,
+                    presumption,
+                );
+                response.actual_cost = cost;
 
                 let cost = response.actual_cost.as_ref().map(|c| c.total_cost);
                 tracing::info!(

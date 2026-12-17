@@ -691,13 +691,18 @@ pub const MAX_TOKENS_PER_ATTACHMENT: u32 = 4784;
 /// input estimate at the input rate, plus the output allowance
 /// (`max_output_tokens`, else the model's) at the output rate, plus
 /// the fee. `None` for an unpriced candidate.
-#[allow(dead_code)] // consumed by the S5 rewiring
 pub(crate) fn hold_usd(
-    _c: &crate::selection::SelectedModel,
-    _input_tokens_pessimistic: u32,
-    _max_output_tokens: Option<u32>,
+    c: &crate::selection::SelectedModel,
+    input_tokens_pessimistic: u32,
+    max_output_tokens: Option<u32>,
 ) -> Option<f64> {
-    None
+    let pricing = c.model_config.pricing.as_ref()?;
+    let output_allowance = max_output_tokens.unwrap_or(c.model_config.max_output_tokens);
+    Some(
+        (input_tokens_pessimistic as f64 / 1000.0) * pricing.input_per_1k
+            + (output_allowance as f64 / 1000.0) * pricing.output_per_1k
+            + pricing.per_request.unwrap_or(0.0),
+    )
 }
 
 pub fn estimate_input_tokens_pessimistic(payload: &Payload) -> u32 {

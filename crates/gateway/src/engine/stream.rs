@@ -469,20 +469,25 @@ impl super::Gateway {
                                     // Discarding it here would knowingly
                                     // under-count spend on tokens we know were
                                     // generated.
-                                    cost_usd: usage_acc
-                                        .as_ref()
-                                        .zip(candidate.model_config.pricing.as_ref())
-                                        .map(|(u, p)| {
-                                            Cost::from_usage_with_fee_and_cached(
-                                                u,
-                                                p.input_per_1k,
-                                                p.output_per_1k,
-                                                p.cached_input_per_1k,
-                                                p.per_request.unwrap_or(0.0),
-                                            )
-                                            .total_cost
-                                        })
-                                        .unwrap_or(0.0),
+                                    cost_usd: {
+                                        let presumption = super::util::hold_usd(
+                                            candidate,
+                                            super::util::estimate_input_tokens_pessimistic(
+                                                &request.payload,
+                                            ),
+                                            None,
+                                        );
+                                        let (cost, _basis, _charged) =
+                                            super::attribution::cost_of(
+                                                candidate.model_config.pricing.as_ref(),
+                                                usage_acc.as_ref(),
+                                                super::attribution::Outcome::Failed(
+                                                    super::attribution::Billing::Unknown,
+                                                ),
+                                                presumption,
+                                            );
+                                        cost.map_or(0.0, |c| c.total_cost)
+                                    },
                                     cost_estimated: candidate
                                         .cost_estimate
                                         .as_ref()
@@ -566,21 +571,20 @@ impl super::Gateway {
                         },
                     );
 
-                    let cost = candidate
-                        .model_config
-                        .pricing
-                        .as_ref()
-                        .map(|p| {
-                            Cost::from_usage_with_fee_and_cached(
-                                &tokens,
-                                p.input_per_1k,
-                                p.output_per_1k,
-                                p.cached_input_per_1k,
-                                p.per_request.unwrap_or(0.0),
-                            )
-                            .total_cost
-                        })
-                        .unwrap_or(0.0);
+                    let presumption = super::util::hold_usd(
+                        candidate,
+                        super::util::estimate_input_tokens_pessimistic(&request.payload),
+                        None,
+                    );
+                    let cost = {
+                        let (cost, _basis, _charged) = super::attribution::cost_of(
+                            candidate.model_config.pricing.as_ref(),
+                            Some(&tokens),
+                            super::attribution::Outcome::Served,
+                            presumption,
+                        );
+                        cost.map_or(0.0, |c| c.total_cost)
+                    };
 
                     // Built before `tokens` moves into the event below.
                     // Best-effort: a store error never surfaces.
