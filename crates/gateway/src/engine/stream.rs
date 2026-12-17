@@ -77,6 +77,9 @@ impl super::Gateway {
         // stream exists: a request must not be judged differently depending on
         // the entry point (`engine::util::preflight`).
         super::util::preflight(&config, request)?;
+        // Enforceability before selection (gh#241 S14), mirroring
+        // `execute`: unenforceable limits refuse before selection.
+        let _ = self.preflight_limits(&config, request)?;
 
         // 3. Build SelectionCriteria from request — the ONE construction site
         // (shared with `execute` and the `selected_pricing` probe). Streaming
@@ -89,7 +92,8 @@ impl super::Gateway {
 
         // 4. Select all candidates.
         let svc = self.selection_service(&config);
-        let result = svc.select_all(&criteria);
+        let mut result = svc.select_all(&criteria);
+        Self::withhold_unpriced(&mut result, &config, request);
 
         // No candidates? If every skip was a gate (health-lock / cooling /
         // breaker-open / model-lockout / over-budget / over-context-window) this is an
@@ -115,7 +119,14 @@ impl super::Gateway {
         // error returned before any stream. The reservation moves into the
         // stream below and is ended (`commit_quota` once a terminal row is
         // recorded, `release_quota` when none is), mirroring `execute`.
-        let reservation = self.reserve_quota(&config, request, input_tokens).await?;
+        let attemptable: &[crate::selection::SelectedModel] = if request.allow_fallback {
+            &result.all_candidates
+        } else {
+            &result.all_candidates[..1]
+        };
+        let reservation = self
+            .reserve_quota(&config, request, input_tokens, attemptable)
+            .await?;
 
         // Owned state moved into the stream (it must be `'static`).
         // Move the selection-skips out for the `'static` closure — consumed only

@@ -1487,7 +1487,11 @@ async fn a_loop_of_timed_out_calls_trips_a_dollar_cap() {
         let mut req = priced_authed(subject);
         req.timeout_ms = Some(50);
         match gw.execute(&req).await {
-            Err(GatewayError::Timeout { .. }) => timed_out += 1,
+            // Exhaustion wraps the attempt's Timeout; its attribution
+            // is what the charge rides on.
+            Err(GatewayError::AllAttemptsFailed { errors, .. }) if errors.contains("timeout") => {
+                timed_out += 1;
+            }
             Err(e) => {
                 refused = Some(e);
                 break;
@@ -1515,7 +1519,9 @@ async fn a_rate_limited_call_charges_nothing() {
         // Fresh gateway per call (a rate limit locks the endpoint in
         // its own gateway); the shared store accumulates the charges —
         // which must stay zero.
-        let gw = dollar_gateway(store.clone(), 1);
+        // A cap wide enough to admit the hold: the point is that the
+        // rate-limited calls themselves charge nothing against it.
+        let gw = dollar_gateway(store.clone(), 100_000);
         gw.adapters
             .register_chat(Arc::new(CountingRateLimitAdapter { hits: hits.clone() }))
             .await;

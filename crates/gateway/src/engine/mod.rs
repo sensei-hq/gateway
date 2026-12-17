@@ -1049,6 +1049,7 @@ impl Gateway {
         config: &GatewayConfig,
         request: &InferenceRequest,
         input_tokens: u32,
+        attemptable: &[crate::selection::SelectedModel],
     ) -> Result<Option<Reservation>, GatewayError> {
         let Some(auth) = &request.auth else {
             return Ok(None);
@@ -1058,12 +1059,38 @@ impl Gateway {
         };
         let store = self.store.as_ref().expect("preflight_limits checked");
 
+        // The dollar hold (gh#241 S14): when a dollar limit is in
+        // effect, this call reserves the DEAREST attemptable
+        // candidate's hold before dispatch — the walk may land on any
+        // of them. Computed only when a dollar limit applies, so
+        // non-dollar paths pay nothing. Settlement (S13) frees the
+        // unused part when the row lands at actuals.
+        let hold_micros = if limits.iter().any(|l| l.unit == MeterUnit::CostUsdMillis) {
+            let max_output = match &request.payload {
+                crate::types::request::Payload::Chat { max_tokens, .. } => *max_tokens,
+                _ => None,
+            };
+            util::hold_cost_micros(
+                attemptable,
+                util::estimate_input_tokens_pessimistic(&request.payload),
+                max_output,
+            )
+        } else {
+            0
+        };
+
         // One pre-call delta per effective limit; the store's `reserve`
         // checks the whole set atomically (a hold for impls that override
         // it, the soft read-then-check for those that don't).
         let deltas: Vec<(MeterUnit, Window, u64)> = limits
             .iter()
-            .map(|l| (l.unit, l.window, call_estimate(l.unit, input_tokens, 0)))
+            .map(|l| {
+                (
+                    l.unit,
+                    l.window,
+                    call_estimate(l.unit, input_tokens, hold_micros),
+                )
+            })
             .collect();
         let reservation = store.reserve(auth.subject_id, &deltas, &limits).await?;
         Ok(Some(reservation))
@@ -1092,6 +1119,41 @@ impl Gateway {
             limits.extend(extra.iter().cloned());
         }
         limits
+    }
+
+    /// Withhold unpriced candidates under a dollar cap (gh#241 S14):
+    /// a candidate with no pricing has no computable hold, so a
+    /// dollar-capped call must not start on it — it moves to
+    /// `skipped` with `UnpricedUnderCostCap` (gated
+    /// `Terminal(DeclarePricing)`), priced candidates stay in order,
+    /// and the selection decision is left exactly as produced. No
+    /// dollar limit in effect → no-op: unpriced chains keep serving
+    /// under requests/token caps.
+    fn withhold_unpriced(
+        result: &mut crate::selection::SelectionResult,
+        config: &GatewayConfig,
+        request: &InferenceRequest,
+    ) {
+        let limits = Self::effective_limits(config, request);
+        if !limits.iter().any(|l| l.unit == MeterUnit::CostUsdMillis) {
+            return;
+        }
+        let mut withheld: Vec<crate::selection::SelectedModel> = Vec::new();
+        result.all_candidates.retain(|c| {
+            if c.model_config.pricing.is_none() {
+                withheld.push(c.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for c in withheld {
+            result.skipped.push(crate::selection::SkippedCandidate {
+                model: c.model.clone(),
+                router: c.router.clone(),
+                reason: crate::skip_reason::SkipReason::UnpricedUnderCostCap,
+            });
+        }
     }
 
     /// Whether `limits` may be enforced at all (gh#241 S12): `Ok(None)`

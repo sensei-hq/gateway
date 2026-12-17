@@ -71,6 +71,11 @@ impl super::Gateway {
         // rather than about a walk that could not succeed (see
         // `engine::util::preflight`).
         super::util::preflight(&config, request)?;
+        // Enforceability before selection (gh#241 S14): limits that
+        // cannot be enforced (no store; dollar cap on a soft store)
+        // refuse HERE, ahead of selection work — the reserve below
+        // re-resolves and holds.
+        let _ = self.preflight_limits(&config, request)?;
 
         // 2. Build SelectionCriteria from request — the ONE construction site
         // (shared with streaming and the `selected_pricing` probe).
@@ -79,7 +84,11 @@ impl super::Gateway {
 
         // 3. Select all candidates
         let svc = self.selection_service(&config);
-        let result = svc.select_all(&criteria);
+        let mut result = svc.select_all(&criteria);
+        // Under a dollar cap, unpriced candidates are withheld before
+        // the hold is computed (gh#241 S14) — they cannot be priced
+        // into a reservation.
+        Self::withhold_unpriced(&mut result, &config, request);
 
         // 4. No candidates? Selection admitted nothing. If every skip was a gate
         // (health-lock / cooling / breaker-open / model-lockout / over-budget /
@@ -116,7 +125,14 @@ impl super::Gateway {
         // auth / matching constraints; the reservation is ended below —
         // `commit_quota` once a terminal row is recorded, `release_quota`
         // when none is.
-        let reservation = self.reserve_quota(&config, request, input_tokens).await?;
+        let attemptable: &[crate::selection::SelectedModel] = if request.allow_fallback {
+            &result.all_candidates
+        } else {
+            &result.all_candidates[..1]
+        };
+        let reservation = self
+            .reserve_quota(&config, request, input_tokens, attemptable)
+            .await?;
 
         // 5. Get fallback triggers from chain (or empty)
         let fallback_triggers = result

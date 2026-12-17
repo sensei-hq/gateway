@@ -306,24 +306,29 @@ pub(crate) fn call_estimate(unit: MeterUnit, input_tokens: u32, hold_micros: u64
         MeterUnit::Requests => 1,
         MeterUnit::InputTokens | MeterUnit::TotalTokens => input_tokens as u64,
         MeterUnit::OutputTokens => 0,
-        // Skeleton (gh#241 S14): the dollar delta is wired to the hold
-        // in the green commit.
-        MeterUnit::CostUsdMillis => {
-            let _ = hold_micros;
-            0
-        }
+        // gh#241 S14: the dollar delta IS the hold (micro-USD of the
+        // dearest attemptable candidate, computed in reserve_quota).
+        MeterUnit::CostUsdMillis => hold_micros,
     }
 }
 
-/// The pre-dispatch hold for a dollar cap (gh#241 S14 skeleton):
-/// returns 0 until the green commit wires it to `hold_usd`.
-#[allow(dead_code)] // exercised by tests until the green commit wires reserve_quota
+/// The pre-dispatch hold for a dollar cap, in micro-USD (gh#241
+/// S14): the dearest attemptable candidate's `hold_usd` — a walk may
+/// land on any of them, so the reservation must cover the worst.
+/// Unpriced candidates contribute nothing (under a dollar cap they
+/// are withheld before this runs; elsewhere no dollar limit reads
+/// the figure). No candidates, or none priced, holds nothing.
 pub(crate) fn hold_cost_micros(
-    _candidates: &[crate::selection::SelectedModel],
-    _input_tokens_pessimistic: u32,
-    _max_output_tokens: Option<u32>,
+    candidates: &[crate::selection::SelectedModel],
+    input_tokens_pessimistic: u32,
+    max_output_tokens: Option<u32>,
 ) -> u64 {
-    0
+    candidates
+        .iter()
+        .filter_map(|c| hold_usd(c, input_tokens_pessimistic, max_output_tokens))
+        .map(kernel::types::cost::usd_to_micros_ceil)
+        .max()
+        .unwrap_or(0)
 }
 
 /// Count `text` in cl100k BPE tokens (AG-8 #153: a real tokenizer, not a
