@@ -13817,3 +13817,291 @@ async fn a_streamed_rejection_message_does_not_contain_the_reply_text() {
         rows[0].error_type
     );
 }
+
+// ---------------------------------------------------------------------------
+// gh#239 S10: panel billed total, schema-once, addressed consensus refusals
+// ---------------------------------------------------------------------------
+
+fn two_chain_panel_config() -> GatewayConfig {
+    use crate::types::config::{FallbackChainConfig, PanelConfig, PanelSlot};
+    let pricing = priced_gateway_config().models["priced"].pricing.clone();
+    let mut bad = priced_model_cfg("bad", pricing.clone(), true);
+    bad.family = Some("badfam".to_string());
+    bad.provider = "bad".to_string();
+    let mut good = priced_model_cfg("good", pricing, true);
+    good.family = Some("goodfam".to_string());
+    good.provider = "good".to_string();
+    let mut config = priced_gateway_config();
+    for r in ["bad", "good"] {
+        config.routers.insert(
+            r.to_string(),
+            RouterConfig {
+                adapter: None,
+                url: "http://localhost".to_string(),
+                api_key_env: None,
+                api_key: None,
+                bearer_token: None,
+                enabled: true,
+                timeout_ms: None,
+                headers: HashMap::new(),
+            },
+        );
+    }
+    config.models.insert("bad".to_string(), bad);
+    config.models.insert("good".to_string(), good);
+    for (cid, m) in [("cb", "bad"), ("cg", "good")] {
+        config.chains.insert(
+            cid.to_string(),
+            FallbackChainConfig {
+                id: cid.to_string(),
+                capability: Capability::TextChat,
+                models: vec![chain_entry(m, m, 1)],
+                fallback_triggers: vec![],
+            },
+        );
+    }
+    config.panels.insert(
+        "p".to_string(),
+        PanelConfig {
+            id: "p".to_string(),
+            capability: Capability::TextChat,
+            distinct_by: crate::types::config::DistinctBy::Family,
+            strict: false,
+            slots: vec![
+                PanelSlot {
+                    chain: "cb".to_string(),
+                    label: None,
+                    system_prompt: None,
+                },
+                PanelSlot {
+                    chain: "cg".to_string(),
+                    label: None,
+                    system_prompt: None,
+                },
+            ],
+        },
+    );
+    config
+}
+
+#[tokio::test]
+async fn a_panel_total_cost_includes_a_slot_that_was_billed_and_rejected() {
+    use crate::store::GatewayStore;
+    let store = Arc::new(InMemoryStore::default());
+    let gw = Gateway::new(
+        two_chain_panel_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone());
+    gw.adapters
+        .register_chat(Arc::new(ScriptedChatFake::new("bad", "not json")))
+        .await;
+    gw.adapters
+        .register_chat(Arc::new(ScriptedChatFake::new(
+            "good",
+            r#"{"verdict":"pass"}"#,
+        )))
+        .await;
+
+    let session_id = Uuid::new_v4();
+    let mut req = schema_request();
+    req.session_id = Some(session_id);
+    req.model = None;
+    req.router = None;
+    let panel = gw
+        .config
+        .read()
+        .await
+        .panels
+        .get("p")
+        .cloned()
+        .expect("panel p");
+    let resp = gw.execute_panel(&req, &panel).await.expect("panel runs");
+
+    assert_eq!(resp.slots.len(), 2);
+    assert!(
+        matches!(
+            &resp.slots[0].result,
+            Err(GatewayError::StructuredOutputInvalid(_))
+        ),
+        "slot 0 rejected: {:?}",
+        resp.slots[0].result
+    );
+    assert!(resp.slots[1].result.is_ok(), "slot 1 served");
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 2);
+    let billed_total: f64 = rows.iter().map(|r| r.cost_usd).sum();
+    assert!(billed_total > 0.0);
+    assert!(
+        (resp.total_cost.total_cost - billed_total).abs() < 1e-12,
+        "panel total {} equals billed rows {}",
+        resp.total_cost.total_cost,
+        billed_total
+    );
+}
+
+#[tokio::test]
+async fn a_panel_with_an_invalid_schema_fails_once_before_any_slot_runs() {
+    let gw = Gateway::new(
+        two_chain_panel_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    );
+    let bad = Arc::new(ScriptedChatFake::new("bad", "{}"));
+    let good = Arc::new(ScriptedChatFake::new("good", "{}"));
+    gw.adapters.register_chat(bad.clone()).await;
+    gw.adapters.register_chat(good.clone()).await;
+
+    let mut req = priced_chat_request();
+    req.model = None;
+    req.router = None;
+    with_response_format(
+        &mut req,
+        crate::types::request::ResponseFormat::JsonSchema {
+            name: "bad".to_string(),
+            schema: serde_json::json!({"type": 7}),
+            strict: false,
+        },
+    );
+    let panel = gw
+        .config
+        .read()
+        .await
+        .panels
+        .get("p")
+        .cloned()
+        .expect("panel p");
+    let err = gw
+        .execute_panel(&req, &panel)
+        .await
+        .expect_err("invalid schema fails the panel once");
+    assert!(
+        matches!(err, GatewayError::InvalidRequest { .. }),
+        "got {err:?}"
+    );
+    assert_eq!(bad.calls(), 0, "zero adapter calls");
+    assert_eq!(good.calls(), 0, "zero adapter calls");
+}
+
+fn addressed_consensus_gateway() -> (Gateway, Arc<ScriptedChatFake>) {
+    use crate::types::config::{
+        ConsensusConfig, DistinctBy, FallbackChainConfig, PanelConfig, PanelSlot, RoleSpec,
+    };
+    let mut model = priced_model_cfg("m1", None, true);
+    model.provider = "noop".to_string();
+    model.family = Some("fam".to_string());
+    let mut config = priced_gateway_config();
+    config.routers.insert(
+        "noop".to_string(),
+        RouterConfig {
+            adapter: None,
+            url: "http://localhost".to_string(),
+            api_key_env: None,
+            api_key: None,
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: None,
+            headers: HashMap::new(),
+        },
+    );
+    config.models.insert("m1".to_string(), model);
+    config.chains.insert(
+        "c".to_string(),
+        FallbackChainConfig {
+            id: "c".to_string(),
+            capability: Capability::TextChat,
+            models: vec![chain_entry("m1", "noop", 1)],
+            fallback_triggers: vec![],
+        },
+    );
+    config.consensus.insert(
+        "cons".to_string(),
+        ConsensusConfig {
+            id: "cons".to_string(),
+            capability: Capability::TextChat,
+            panel: PanelConfig {
+                id: "debate".to_string(),
+                capability: Capability::TextChat,
+                distinct_by: DistinctBy::None,
+                strict: false,
+                slots: vec![
+                    PanelSlot {
+                        chain: "c".to_string(),
+                        label: None,
+                        system_prompt: None,
+                    },
+                    PanelSlot {
+                        chain: "c".to_string(),
+                        label: None,
+                        system_prompt: None,
+                    },
+                ],
+            },
+            synthesizer: RoleSpec {
+                chain: "c".to_string(),
+                system_prompt: None,
+            },
+            judge: None,
+            judge_quorum: None,
+        },
+    );
+    let fake = Arc::new(ScriptedChatFake::new("noop", "some text"));
+    let gw = Gateway::new(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    );
+    (gw, fake)
+}
+
+#[tokio::test]
+async fn addressed_consensus_refuses_a_response_format_it_cannot_honour() {
+    let (gw, fake) = addressed_consensus_gateway();
+    gw.adapters.register_chat(fake.clone()).await;
+    let mut req = chat_request();
+    req.consensus = Some("cons".to_string());
+    with_response_format(
+        &mut req,
+        crate::types::request::ResponseFormat::JsonSchema {
+            name: "verdict".to_string(),
+            schema: verdict_schema(),
+            strict: false,
+        },
+    );
+    let err = gw
+        .execute_consensus_addressed(&req)
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(err, GatewayError::InvalidRequest { .. }),
+        "got {err:?}"
+    );
+    assert_eq!(fake.calls(), 0, "zero adapter calls");
+}
+
+#[tokio::test]
+async fn addressed_consensus_refuses_a_tool_choice_it_cannot_honour() {
+    use crate::types::request::ToolChoice;
+    let (gw, fake) = addressed_consensus_gateway();
+    gw.adapters.register_chat(fake.clone()).await;
+    let mut req = chat_request();
+    req.consensus = Some("cons".to_string());
+    match &mut req.payload {
+        Payload::Chat { tool_choice, .. } => *tool_choice = Some(ToolChoice::Required),
+        _ => unreachable!(),
+    }
+    let err = gw
+        .execute_consensus_addressed(&req)
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(err, GatewayError::InvalidRequest { .. }),
+        "got {err:?}"
+    );
+    assert_eq!(fake.calls(), 0, "zero adapter calls");
+}
