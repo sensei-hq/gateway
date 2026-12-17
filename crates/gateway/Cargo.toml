@@ -49,3 +49,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 wiremock = "0.6"
+# Tests build real reqwest errors (a refused connection carrying a secret
+# in its URL) for the gh#240 sanitize Network case; the gateway itself
+# never calls reqwest directly.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }

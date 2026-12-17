@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::types::capability::Capability;
 use crate::types::config::{MeterUnit, QuotaLimit, Window};
+use crate::types::credential::CredentialSource;
 use crate::types::error::GatewayError;
 use crate::types::trace::ExecutionTrace;
 
@@ -65,6 +66,16 @@ pub struct InferenceCall {
     /// a store-less configuration byte-identical on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<Uuid>,
+    /// Whose credential the call was served on (gh#240): the serving attempt's
+    /// source, and for a failed row the last attempt's. `None` on rows written
+    /// before gh#240, and when the row's attempt was refused before its
+    /// credential was resolved. Omitted from JSON when `None`, so a row without
+    /// one is written as it was before the field existed.
+    ///
+    /// A store that persists rows column by column has to add a column for
+    /// this, or the value is dropped without an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_source: Option<CredentialSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -503,6 +514,7 @@ mod tests {
             subject_id: None,
             tier: None,
             run_id: None,
+            credential_source: None,
         }
     }
 
@@ -537,6 +549,7 @@ mod tests {
                     error: None,
                     fallback_triggered: false,
                     location: None,
+                    credential_source: None,
                 }],
                 estimated_cost: Some(CostEstimate {
                     estimated: 0.003,
@@ -577,6 +590,32 @@ mod tests {
         assert_eq!(deserialized.model, "claude-sonnet");
         assert!((deserialized.cost_usd - 0.003).abs() < f64::EPSILON);
         assert_eq!(deserialized.status, CallStatus::Success);
+    }
+
+    /// A ledger row as it was written before gh#240: no `credential_source`.
+    const ROW_BEFORE_GH240: &str = r#"{"id":"00000000-0000-0000-0000-000000000240","session_id":null,"project_id":null,"capability":"text_chat","chain_id":null,"adapter":"anthropic","model":"claude-sonnet","api_model_id":"claude-3-5-sonnet-20241022","input_tokens":100,"output_tokens":50,"cost_usd":0.25,"cost_estimated":null,"duration_ms":1200,"status":"success","error_type":null,"fallback_sequence":0,"recorded_at":"2026-01-01T00:00:00Z"}"#;
+
+    #[test]
+    fn a_ledger_row_without_a_credential_source_decodes() {
+        let row: InferenceCall = serde_json::from_str(ROW_BEFORE_GH240)
+            .expect("a row written before gh#240 still reads back");
+        assert_eq!(row.credential_source, None);
+        assert_eq!(
+            serde_json::to_string(&row).unwrap(),
+            ROW_BEFORE_GH240,
+            "a row with no source is written byte for byte as it was before the field existed"
+        );
+    }
+
+    #[test]
+    fn a_ledger_row_carries_its_credential_source_on_the_wire() {
+        let mut row = make_call(None, "claude-sonnet", 0.25, Utc::now());
+        row.credential_source = Some(CredentialSource::Caller);
+
+        let json = serde_json::to_string(&row).unwrap();
+        assert!(json.contains(r#""credential_source":"caller""#), "{json}");
+        let back: InferenceCall = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.credential_source, Some(CredentialSource::Caller));
     }
 
     // 2. StoredTrace serde roundtrip

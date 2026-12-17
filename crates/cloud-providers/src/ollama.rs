@@ -65,6 +65,10 @@ impl OllamaAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for OllamaAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "ollama"
     }
@@ -469,5 +473,15 @@ mod tests {
         };
         let err = adapter.decide(&keyless_cfg(), &req).await.unwrap_err();
         assert_missing_model(&err);
+    }
+
+    #[test]
+    fn ollama_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = OllamaAdapter::new().expect("an ollama adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
     }
 }

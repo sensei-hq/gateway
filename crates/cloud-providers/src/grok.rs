@@ -78,6 +78,10 @@ impl GrokAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for GrokAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "grok"
     }
@@ -431,5 +435,15 @@ mod tests {
         };
         let err = adapter.speak(&keyed_config(), &req).await.unwrap_err();
         assert_missing_model(&err);
+    }
+
+    #[test]
+    fn grok_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = GrokAdapter::new().expect("a grok adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
     }
 }

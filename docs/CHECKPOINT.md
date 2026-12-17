@@ -1,21 +1,21 @@
 # Checkpoint — #240 stack merge + #239/#241 completion
 
 ## Done
-- #242 foundation merged to main (CI green incl. macOS).
-- #240 stack: PR #243 merged, PR #244 merged. PR #245 CI green except macOS pending; PR #246 stacked CI all-pass.
-- PR-5 (#241 cold: S3a Gemini thinking, S3b Anthropic stream input, S3c cache writes billed, S3d cache_write_per_1k, S21 llama.cpp usage) — PR #247 open off main. Test-first red+green per slice; workspace green at S3d, llama-cpp clippy/tests green at S21.
+- #242 foundation merged. #240 stack fully merged: #243, #244, #245, #246 all on main (CI green incl. macOS after rerun; CodeQL pass).
+- PR-5 (#241 cold S3a-S3d+S21): PR #247 open off main.
+- PR-7 (#239 cold S0/S3/S4/S8/S9): PR #248 open, stacked on PR-5 branch. Workspace 2513/0 at head. S0 rows unverified (no keys); Gemini stays responseSchema.
+- PR-6 (#241 hot S3e,S5,S6a,S6b,S7,S8,S9) in progress on feat/241-attribution-hot.
+- Relay: controller lemon-pisces sent lane-init step; needs user account secret + muse key deposit.
 
 ## Remaining
-- Merge #245 when macOS lands, then update #246 onto main, watch CI, merge.
-- PR-7 #239 cold (S0,S3,S4,S8,S9); PR-6 #241 hot; PR-8 #239 hot; PR-9 caps; PR-10 workflows/store; PR-11 docs + 0.17.0.
-- Relay: controller lemon-pisces sent lane-init step; needs user account secret + muse key deposit before `relay lane init/register` for gateway-worker.
+- Review + merge #247, then #248 (retarget to main after #247 merges).
+- PR-6 hot slices; PR-8 #239 hot; PR-9 caps; PR-10 workflows/store; PR-11 docs (incl. #240 S9) + 0.17.0.
 
 ## Next command
-gh pr checks 245 — merge when macOS green; then start PR-7 branch feat/239-structured-cold off origin/main in gateway-239-241 worktree.
+Finish PR-6 S3e on feat/241-attribution-hot.
 
 ## Open questions
-- 9be58dd throttled-poll behaviour (kept; owner revisit candidate).
-- Q13/Q14 spec defaults taken without sign-off (from #240 spec).
+- 9be58dd throttled-poll behaviour (merged with #243; owner revisit candidate).
 
 ## Known-broken
-- Nothing known broken. macOS CI queue on #245 historically slow/cancels.
+- Nothing known broken. macOS CI capacity cancellations recur; rerun --failed recovers.

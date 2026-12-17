@@ -15,7 +15,7 @@ use crate::dispatch::{
     to_stt_request, to_tts_request, to_video_request,
 };
 use crate::pruning::{Availability, ChainWarning};
-use crate::selection::{ModelSelectionService, SelectionCriteria};
+use crate::selection::{CallerCredentialScope, ModelSelectionService, SelectionCriteria};
 use crate::store::{
     CallStatus, GatewayStore, InferenceCall, Reservation, StoredTrace, UsageTotals,
 };
@@ -27,6 +27,7 @@ use crate::types::request::{InferenceRequest, InferenceResponse, StreamEvent};
 use crate::types::trace::AttemptStatus;
 
 mod consensus;
+mod credential;
 mod dispatch;
 mod execute;
 pub(crate) mod exhaustion;
@@ -274,6 +275,10 @@ impl Gateway {
             // reached the `RoutingPolicyGate` and no `sort` selected anything.
             // Pinned by `tests::a_requests_routing_preferences_reach_selection`.
             preferences: request.routing.clone(),
+            caller_credentials: CallerCredentialScope {
+                routers: request.credentials.keys().cloned().collect(),
+                policy: request.credential_policy,
+            },
         }
     }
 
@@ -1405,6 +1410,18 @@ pub(super) fn dispatch_outcome(
 mod tests;
 
 #[cfg(test)]
+mod caller_policy_tests;
+
+#[cfg(test)]
+mod credential_source_tests;
+
+#[cfg(test)]
+mod credential_tests;
+
+#[cfg(all(test, feature = "cloud"))]
+mod credential_wire_tests;
+
+#[cfg(test)]
 mod decision_tests;
 
 #[cfg(test)]
@@ -1639,6 +1656,7 @@ mod min_window_tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,

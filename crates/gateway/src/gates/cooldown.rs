@@ -317,6 +317,7 @@ mod tests {
         let gateway_config = GatewayConfig::default();
         let endpoint_health = FakeEndpointHealth;
         let lockout = crate::gates::lockout::ModelLockoutStore::new();
+        let caller_credentials = crate::selection::CallerCredentialScope::default();
         let ctx = SelectionCtx {
             capability: Capability::TextChat,
             budget: None,
@@ -334,6 +335,7 @@ mod tests {
             router_health: &store,
             model_lockout: &lockout,
             preferences: None,
+            caller_credentials: &caller_credentials,
         };
 
         // Not cooling yet → Admit.

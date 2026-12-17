@@ -17,7 +17,9 @@ use crate::types::request::{InferenceRequest, MediaAttachment, Payload, RoutingP
 /// 1. the decision payload is well formed ([`validate_decision_payload`]);
 /// 2. the payload is the kind the capability takes ([`validate_payload_kind`]);
 /// 3. routing carries one ordering ([`validate_routing`]);
-/// 4. a chain request names no model of its own ([`validate_model_pin`]).
+/// 4. a chain request names no model of its own ([`validate_model_pin`]);
+/// 5. every per-request credential value naming a configured router is a
+///    usable header value ([`validate_credentials`], gh#240).
 ///
 /// `execute` and `execute_stream` each call this once, and it is the only way
 /// to run these checks: they are private to this module, so a check added here
@@ -35,18 +37,53 @@ use crate::types::request::{InferenceRequest, MediaAttachment, Payload, RoutingP
 ///
 /// Where a new check goes is settled for the 0.17.0 work (gh#239, gh#240,
 /// gh#241): caller identity ahead of everything, so that an anonymous caller's
-/// payload is never compiled or priced; then the four checks above; then
-/// credentials, the output contract and limits. `config` is the snapshot the
-/// call runs on, for the checks that depend on what is configured; none of the
-/// four above reads it.
+/// payload is never compiled or priced; then the checks above; then the
+/// output contract and limits. `config` is the snapshot the call runs on,
+/// for the checks that depend on what is configured; of the five above only
+/// `validate_credentials` reads it.
 pub(super) fn preflight(
-    _config: &GatewayConfig,
+    config: &GatewayConfig,
     request: &InferenceRequest,
 ) -> Result<(), GatewayError> {
     validate_decision_payload(&request.payload)?;
     validate_payload_kind(request)?;
     validate_routing(request.routing.as_ref())?;
     validate_model_pin(request)?;
+    validate_credentials(request, config)?;
+    Ok(())
+}
+
+/// Refuse a per-request credential value the wire cannot carry (gh#240).
+///
+/// For every entry naming a configured router, the value — after stripping a
+/// leading `oauth:` — must be non-empty, carry no leading or trailing
+/// whitespace, and consist only of printable ASCII bytes (`0x20..=0x7E`).
+/// That is a strict subset of what an HTTP header value may hold, so a
+/// caller value can never surface as a reqwest builder error mid-walk
+/// (which reads as a `Network` fault and cools the router for everyone).
+/// Values are rejected, never trimmed: silently altering a secret hides a
+/// consumer bug. Entries naming no configured router are ignored — a
+/// consumer passes a tenant's whole map.
+pub(super) fn validate_credentials(
+    request: &InferenceRequest,
+    config: &GatewayConfig,
+) -> Result<(), GatewayError> {
+    for (router, value) in &request.credentials {
+        if !config.routers.contains_key(router) {
+            continue;
+        }
+        let value = value
+            .strip_prefix(crate::types::credential::OAUTH_PREFIX)
+            .unwrap_or(value);
+        let unusable = value.is_empty()
+            || value.trim() != value
+            || !value.bytes().all(|b| (0x20..=0x7E).contains(&b));
+        if unusable {
+            return Err(GatewayError::InvalidRequest {
+                message: format!("credentials['{router}'] is not a usable credential value"),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1226,6 +1263,68 @@ mod tests {
         }
     }
 
+    fn config_with_router_r() -> GatewayConfig {
+        GatewayConfig {
+            routers: std::collections::HashMap::from([("r".to_string(), router())]),
+            ..Default::default()
+        }
+    }
+
+    fn request_with_credential(router: &str, value: &str) -> InferenceRequest {
+        let mut request = crate::engine::tests::chat_request();
+        request
+            .credentials
+            .insert(router.to_string(), value.to_string());
+        request
+    }
+
+    #[test]
+    fn validate_credentials_rejects_unusable_values() {
+        let config = config_with_router_r();
+        for value in [
+            "",
+            "   ",
+            " key",
+            "key ",
+            "key\n",
+            "ke\ry",
+            "ke\0y",
+            "key\u{7f}",
+            "kéy",
+            "oauth:",
+            "oauth:  ",
+            "oauth:key\n",
+            "oauth:kéy",
+        ] {
+            let request = request_with_credential("r", value);
+            match validate_credentials(&request, &config) {
+                Err(GatewayError::InvalidRequest { message }) => assert_eq!(
+                    message, "credentials['r'] is not a usable credential value",
+                    "value {value:?} is refused naming the router only"
+                ),
+                other => panic!("value {value:?} must be refused, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn validate_credentials_ignores_entries_for_unconfigured_routers() {
+        let config = config_with_router_r();
+        let request = request_with_credential("someone-elses-router", "not\nusable");
+        assert!(
+            validate_credentials(&request, &config).is_ok(),
+            "an entry naming no configured router is ignored and not validated"
+        );
+
+        for value in ["sk-abc", "oauth:tok", "a b"] {
+            let request = request_with_credential("r", value);
+            assert!(
+                validate_credentials(&request, &config).is_ok(),
+                "value {value:?} is usable"
+            );
+        }
+    }
+
     fn router() -> crate::types::config::RouterConfig {
         crate::types::config::RouterConfig {
             adapter: None,
@@ -1246,6 +1345,7 @@ mod tests {
         let rc = router();
         let cfg = crate::types::config::GatewayConfig::default();
         let health = NeverOpen;
+        let caller_credentials = crate::selection::CallerCredentialScope::default();
         crate::gates::context_window::ContextWindowGate.evaluate(
             &crate::gates::CandidateView {
                 model: "some-model",
@@ -1272,6 +1372,7 @@ mod tests {
                 router_health: &NeverCooling,
                 model_lockout: &NeverLocked,
                 preferences: None,
+                caller_credentials: &caller_credentials,
             },
         )
     }

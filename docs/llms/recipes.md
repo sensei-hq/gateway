@@ -304,7 +304,8 @@ let req = InferenceRequest {
         keep_alive: None,    // Ollama only
     },
     budget: None, auth: None, panel: None, consensus: None,
-    allow_fallback: true, credentials: Default::default(), routing: None,
+    allow_fallback: true, credentials: Default::default(),
+    credential_policy: Default::default(), routing: None,
 };
 
 let resp = gateway.execute(&req).await?;

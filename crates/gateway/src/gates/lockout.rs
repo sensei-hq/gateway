@@ -456,6 +456,20 @@ impl AdmissionGate for ModelLockoutGate {
         "model_lockout"
     }
     fn evaluate(&self, c: &CandidateView<'_>, x: &SelectionCtx<'_>) -> GateVerdict {
+        // Caller-credential bypass (gh#240 S7): a candidate admitted via a
+        // caller credential does not read the lock — locks are keyed by
+        // endpoint, not by credential, so a lock a caller key wrote would
+        // otherwise gate the NEXT caller keyed attempt (a different
+        // tenant's key) indefinitely. Admission via a caller credential
+        // means `CallerOnly` with this router in the caller's set; every
+        // other candidate reads the lock as before. The WRITE side is
+        // unchanged: a caller-key 401 still writes the lock an operator
+        // attempt then reads, and still records to the circuit breaker.
+        if x.caller_credentials.policy == crate::types::credential::CredentialPolicy::CallerOnly
+            && x.caller_credentials.routers.contains(c.router)
+        {
+            return GateVerdict::Admit;
+        }
         match x.model_lockout.locked(&c.endpoint) {
             Some(v) => match v.until {
                 None => GateVerdict::Skip(SkipReason::LockedOut {
@@ -631,6 +645,139 @@ mod tests {
         }
     }
 
+    /// A `SelectionCtx` over `store` with the given caller-credential scope,
+    /// for the lockout-bypass tests below (gh#240 S7).
+    fn lockout_ctx<'a>(
+        store: &'a ModelLockoutStore,
+        scope: &'a crate::selection::CallerCredentialScope,
+        gateway_config: &'a GatewayConfig,
+        endpoint_health: &'a FakeEndpointHealth,
+        router_health: &'a ConnectionCooldownStore,
+    ) -> SelectionCtx<'a> {
+        SelectionCtx {
+            capability: Capability::TextChat,
+            budget: None,
+            input_tokens: None,
+            input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
+            health: endpoint_health,
+            now: Instant::now(),
+            config: gateway_config,
+            router_health,
+            model_lockout: store,
+            preferences: None,
+            caller_credentials: scope,
+        }
+    }
+
+    #[test]
+    fn a_caller_credentialed_candidate_bypasses_the_model_lockout() {
+        use crate::types::credential::CredentialPolicy;
+        let store = ModelLockoutStore::new();
+        store.set("r:m", LockReason::Auth, None, 0);
+        let model_config = test_model_config();
+        let router_config = test_router_config();
+        let cand = CandidateView {
+            model: "m",
+            router: "r",
+            endpoint: "r:m".to_string(),
+            model_config: &model_config,
+            router_config: &router_config,
+        };
+        let gateway_config = GatewayConfig::default();
+        let endpoint_health = FakeEndpointHealth;
+        let router_health = ConnectionCooldownStore::new();
+        let scope = crate::selection::CallerCredentialScope {
+            routers: std::collections::HashSet::from(["r".to_string()]),
+            policy: CredentialPolicy::CallerOnly,
+        };
+        let ctx = lockout_ctx(
+            &store,
+            &scope,
+            &gateway_config,
+            &endpoint_health,
+            &router_health,
+        );
+        assert!(
+            matches!(ModelLockoutGate.evaluate(&cand, &ctx), GateVerdict::Admit),
+            "admission via a caller credential does not read the lock a              caller key wrote — the next caller keyed attempt is served"
+        );
+    }
+
+    #[test]
+    fn an_operator_candidate_still_reads_the_lockout() {
+        let store = ModelLockoutStore::new();
+        store.set("r:m", LockReason::Auth, None, 0);
+        let model_config = test_model_config();
+        let router_config = test_router_config();
+        let cand = CandidateView {
+            model: "m",
+            router: "r",
+            endpoint: "r:m".to_string(),
+            model_config: &model_config,
+            router_config: &router_config,
+        };
+        let gateway_config = GatewayConfig::default();
+        let endpoint_health = FakeEndpointHealth;
+        let router_health = ConnectionCooldownStore::new();
+        let scope = crate::selection::CallerCredentialScope::default();
+        let ctx = lockout_ctx(
+            &store,
+            &scope,
+            &gateway_config,
+            &endpoint_health,
+            &router_health,
+        );
+        assert!(
+            matches!(
+                ModelLockoutGate.evaluate(&cand, &ctx),
+                GateVerdict::Skip(SkipReason::LockedOut { until: None, .. })
+            ),
+            "an operator attempt still reads the lock a caller key wrote"
+        );
+    }
+
+    #[test]
+    fn a_calleronly_candidate_without_a_credential_still_reads_the_lockout() {
+        use crate::types::credential::CredentialPolicy;
+        let store = ModelLockoutStore::new();
+        store.set("r:m", LockReason::Auth, None, 0);
+        let model_config = test_model_config();
+        let router_config = test_router_config();
+        let cand = CandidateView {
+            model: "m",
+            router: "r",
+            endpoint: "r:m".to_string(),
+            model_config: &model_config,
+            router_config: &router_config,
+        };
+        let gateway_config = GatewayConfig::default();
+        let endpoint_health = FakeEndpointHealth;
+        let router_health = ConnectionCooldownStore::new();
+        let scope = crate::selection::CallerCredentialScope {
+            routers: std::collections::HashSet::new(),
+            policy: CredentialPolicy::CallerOnly,
+        };
+        let ctx = lockout_ctx(
+            &store,
+            &scope,
+            &gateway_config,
+            &endpoint_health,
+            &router_health,
+        );
+        assert!(
+            matches!(
+                ModelLockoutGate.evaluate(&cand, &ctx),
+                GateVerdict::Skip(SkipReason::LockedOut { until: None, .. })
+            ),
+            "the bypass needs admission VIA a caller credential; CallerOnly \
+             without one for this router still reads the lock"
+        );
+    }
+
     /// Unknown endpoint → `Admit`; terminal lock (`until = None`) →
     /// `Skip(LockedOut { until: None })`; timed lock in the future →
     /// `Skip(LockedOut { until: Some(_) })`; expired timed lock → `Admit`.
@@ -653,6 +800,7 @@ mod tests {
         let gateway_config = GatewayConfig::default();
         let endpoint_health = FakeEndpointHealth;
         let router_health = ConnectionCooldownStore::new();
+        let caller_credentials = crate::selection::CallerCredentialScope::default();
         let ctx = SelectionCtx {
             capability: Capability::TextChat,
             budget: None,
@@ -670,6 +818,7 @@ mod tests {
             router_health: &router_health,
             model_lockout: &store,
             preferences: None,
+            caller_credentials: &caller_credentials,
         };
 
         // Unknown endpoint → Admit.

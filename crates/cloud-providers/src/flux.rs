@@ -98,6 +98,10 @@ impl FluxAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for FluxAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "flux"
     }
@@ -284,5 +288,15 @@ mod tests {
             }
             other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn flux_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = FluxAdapter::new().expect("a flux adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
     }
 }
