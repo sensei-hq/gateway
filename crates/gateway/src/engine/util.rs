@@ -699,7 +699,13 @@ pub(crate) fn hold_usd(
     let pricing = c.model_config.pricing.as_ref()?;
     let output_allowance = max_output_tokens.unwrap_or(c.model_config.max_output_tokens);
     Some(
-        (input_tokens_pessimistic as f64 / 1000.0) * pricing.input_per_1k
+        // The input allowance prices at the DEARER of the input and
+        // cache-write rates (§2.9): every input token might be a
+        // cache write. `cache_write_per_1k` absent bills at input.
+        (input_tokens_pessimistic as f64 / 1000.0)
+            * pricing
+                .input_per_1k
+                .max(pricing.cache_write_per_1k.unwrap_or(pricing.input_per_1k))
             + (output_allowance as f64 / 1000.0) * pricing.output_per_1k
             + pricing.per_request.unwrap_or(0.0),
     )

@@ -147,6 +147,7 @@ pub(super) fn priced_gateway_config() -> GatewayConfig {
                 output_per_1k: 0.004,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }),
             catalog: None,
             supports_structured_output: true,
@@ -1275,6 +1276,60 @@ async fn an_addressed_consensus_reads_only_the_prompt_of_its_request() {
     );
 }
 
+/// Chat adapter reporting only cache writes: 10_000 written, nothing else.
+pub(super) struct CacheWritingAdapter;
+impl crate::adapters::capability::Model for CacheWritingAdapter {
+    fn id(&self) -> &str {
+        "priced"
+    }
+}
+#[async_trait::async_trait]
+impl crate::adapters::capability::ChatModel for CacheWritingAdapter {
+    async fn chat(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+        Ok(crate::types::io::ChatResponse {
+            content: Some("ok".to_string()),
+            tool_calls: Vec::new(),
+            usage: Some(TokenUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                total_tokens: 0,
+                cached_read_tokens: 0,
+                cache_write_tokens: 10_000,
+                reasoning_tokens: 0,
+            }),
+            model: Some("priced".to_string()),
+            finish_reason: None,
+            degraded: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_cacheable_prompt_is_charged_for_what_it_wrote() {
+    // #241 S3c: cache writes are billed at the input rate, so a prompt
+    // the provider wrote into its cache is charged for the writing.
+    let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
+    let gw = Gateway::new(priced_gateway_config(), AdapterRegistry::new(), cb);
+    gw.adapters
+        .register_chat(Arc::new(CacheWritingAdapter))
+        .await;
+
+    let response = gw.execute(&priced_chat_request()).await.unwrap();
+    let cost = response
+        .actual_cost
+        .expect("actual_cost from usage x pricing");
+    // priced_gateway_config prices input at 0.0008/1k: 10_000 writes = 0.008.
+    assert!(
+        (cost.input_cost - 0.008).abs() < 1e-12,
+        "cache writes charged at the input rate: got {}",
+        cost.input_cost
+    );
+}
+
 #[tokio::test]
 async fn execute_fills_actual_cost_from_usage_and_pricing() {
     let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
@@ -1340,6 +1395,7 @@ async fn execute_prices_cached_reads_at_the_cached_rate() {
         output_per_1k: 0.004,
         per_request: None,
         cached_input_per_1k: Some(0.0001),
+        cache_write_per_1k: None,
     });
     let gw = Gateway::new(config, AdapterRegistry::new(), cb);
     gw.adapters
@@ -4942,6 +4998,7 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
                 output_per_1k: 0.004,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }),
             catalog: None,
             supports_structured_output: true,
@@ -7548,6 +7605,7 @@ async fn all_over_budget_returns_allgated_raise_budget() {
             output_per_1k: 0.004,
             per_request: None,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         }),
     );
     let gw = ab_gateway(config);
@@ -8410,6 +8468,7 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
                 output_per_1k: 0.004,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }),
             catalog: None,
             supports_structured_output: true,
@@ -9702,6 +9761,7 @@ pub(super) fn priced_failing_and_noop() -> GatewayConfig {
             output_per_1k: price,
             per_request: None,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         });
     }
     config
@@ -11111,6 +11171,7 @@ fn priced_noop_gateway(pricing: Option<ModelPricing>) -> Gateway {
 #[tokio::test]
 async fn a_zero_priced_model_that_reports_no_usage_costs_zero_not_none() {
     let gw = priced_noop_gateway(Some(ModelPricing {
+        cache_write_per_1k: None,
         input_per_1k: 0.0,
         output_per_1k: 0.0,
         per_request: None,
@@ -11125,6 +11186,7 @@ async fn a_zero_priced_model_that_reports_no_usage_costs_zero_not_none() {
 #[tokio::test]
 async fn a_per_request_priced_call_reports_its_fee_without_usage() {
     let gw = priced_noop_gateway(Some(ModelPricing {
+        cache_write_per_1k: None,
         input_per_1k: 0.0,
         output_per_1k: 0.0,
         per_request: Some(0.04),
@@ -11156,6 +11218,7 @@ async fn a_per_request_priced_call_reports_its_fee_without_usage() {
 #[tokio::test]
 async fn a_token_priced_call_without_usage_reports_no_actual_cost() {
     let gw = priced_noop_gateway(Some(ModelPricing {
+        cache_write_per_1k: None,
         input_per_1k: 0.010,
         output_per_1k: 0.030,
         per_request: None,
@@ -11501,6 +11564,7 @@ async fn a_rejected_attempt_before_a_fallback_reports_its_tokens_and_cost() {
         context_window: 4096,
         max_output_tokens: 1024,
         pricing: Some(ModelPricing {
+            cache_write_per_1k: None,
             input_per_1k: 0.0008,
             output_per_1k: 0.004,
             per_request: None,
@@ -11597,6 +11661,7 @@ async fn a_credential_never_reaches_the_attribution_the_error_or_the_row() {
         .get_mut("cap-model")
         .expect("cap model")
         .pricing = Some(ModelPricing {
+        cache_write_per_1k: None,
         input_per_1k: 0.001,
         output_per_1k: 0.002,
         per_request: None,
@@ -11866,6 +11931,7 @@ async fn a_call_that_times_out_is_presumed_and_charged() {
         .get_mut("fail-model")
         .expect("fail model")
         .pricing = Some(ModelPricing {
+        cache_write_per_1k: None,
         input_per_1k: 0.001,
         output_per_1k: 0.002,
         per_request: None,

@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use kernel::types::cost::TokenUsage;
 use kernel::types::io::ChatRequest;
 use kernel::types::request::{
-    MediaAttachment, MediaSource, MessageContent, StreamingToolCall, ThinkingConfig, ToolCall,
-    ToolChoice, ToolDefinition,
+    MediaAttachment, MediaSource, MessageContent, ResponseFormat, StreamingToolCall,
+    ThinkingConfig, ToolCall, ToolChoice, ToolDefinition,
 };
 
 // ---------------------------------------------------------------------------
@@ -48,6 +48,10 @@ pub(super) struct AnthropicRequest {
     /// Extended thinking (gh#203): Anthropic's `thinking` wire knob,
     /// mapped from [`ThinkingConfig::Budget`] — the only thinking mode
     /// this wire shape can express.
+    /// Native structured output (gh#239 S8): `output_config.format`
+    /// for a `JsonSchema` response format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) output_config: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) thinking: Option<AnthropicThinking>,
 }
@@ -58,6 +62,24 @@ pub(super) struct AnthropicThinking {
     #[serde(rename = "type")]
     thinking_type: &'static str, // always "enabled" for now
     budget_tokens: u32,
+}
+
+/// Gateway `response_format` → Anthropic `output_config` wire value
+/// (gh#239 S8). `JsonSchema` maps to Anthropic's native
+/// `output_config.format` (`{"type": "json_schema", "schema": …}` —
+/// no `name`/`strict` keys, which Anthropic does not take);
+/// `JsonObject` has no Anthropic equivalent and is refused with the
+/// `what` the caller surfaces as `Unsupported`.
+pub(super) fn to_anthropic_output_config(
+    rf: Option<&ResponseFormat>,
+) -> Result<Option<serde_json::Value>, &'static str> {
+    match rf {
+        None => Ok(None),
+        Some(ResponseFormat::JsonObject) => Err("response_format json_object"),
+        Some(ResponseFormat::JsonSchema { schema, .. }) => Ok(Some(serde_json::json!({
+            "format": {"type": "json_schema", "schema": schema}
+        }))),
+    }
 }
 
 /// Gateway `ThinkingConfig` → Anthropic `thinking` wire value (gh#203).
@@ -188,7 +210,7 @@ pub(super) struct ContentBlock {
     input: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct AnthropicUsage {
     #[serde(default)]
     input_tokens: u32,
@@ -205,7 +227,7 @@ pub(super) struct AnthropicUsage {
     output_tokens_details: Option<OutputTokensDetails>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct OutputTokensDetails {
     #[serde(default)]
     thinking_tokens: Option<u32>,
@@ -229,6 +251,16 @@ struct StreamEvent {
     content_block: Option<StreamContentBlockStart>,
     #[serde(default)]
     delta: Option<StreamDelta>,
+    #[serde(default)]
+    usage: Option<AnthropicUsage>,
+    /// `message_start` payload (#241 S3b): carries the input-side usage
+    /// (input + cache counts) the `message_delta` usage omits.
+    #[serde(default)]
+    message: Option<StreamMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamMessage {
     #[serde(default)]
     usage: Option<AnthropicUsage>,
 }
@@ -475,6 +507,48 @@ pub(super) fn usage_from_anthropic(usage: &AnthropicUsage) -> TokenUsage {
     }
 }
 
+/// Merge the `message_start` usage (input side) with the `message_delta`
+/// usage (output side) into the terminal chunk's usage (#241 S3b). A field
+/// the delta leaves at zero falls back to the start value — Anthropic's
+/// `message_delta` usage carries only `output_tokens` on the wire shape
+/// this adapter streams.
+fn merge_stream_usage(
+    start: Option<&AnthropicUsage>,
+    delta: Option<&AnthropicUsage>,
+) -> Option<TokenUsage> {
+    match (start, delta) {
+        (Some(s), Some(d)) => Some(usage_from_anthropic(&AnthropicUsage {
+            input_tokens: if d.input_tokens > 0 {
+                d.input_tokens
+            } else {
+                s.input_tokens
+            },
+            output_tokens: if d.output_tokens > 0 {
+                d.output_tokens
+            } else {
+                s.output_tokens
+            },
+            cache_creation_input_tokens: if d.cache_creation_input_tokens > 0 {
+                d.cache_creation_input_tokens
+            } else {
+                s.cache_creation_input_tokens
+            },
+            cache_read_input_tokens: if d.cache_read_input_tokens > 0 {
+                d.cache_read_input_tokens
+            } else {
+                s.cache_read_input_tokens
+            },
+            output_tokens_details: d
+                .output_tokens_details
+                .clone()
+                .or_else(|| s.output_tokens_details.clone()),
+        })),
+        (Some(s), None) => Some(usage_from_anthropic(s)),
+        (None, Some(d)) => Some(usage_from_anthropic(d)),
+        (None, None) => None,
+    }
+}
+
 /// Extract text from content blocks, joining all text blocks.
 pub(super) fn extract_text(content: &[ContentBlock]) -> String {
     content
@@ -502,6 +576,9 @@ pub(super) struct AnthropicStreamState {
         Pin<Box<dyn Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>>,
     pub(super) line_buf: String,
     pub(super) tool_calls: BTreeMap<u32, StreamingToolCall>,
+    /// Input-side usage remembered from `message_start` (#241 S3b), merged
+    /// into the terminal chunk at `message_delta`.
+    pub(super) usage: Option<AnthropicUsage>,
     pub(super) pending: VecDeque<Result<StreamChunk, GatewayError>>,
     pub(super) eof: bool,
 }
@@ -587,7 +664,7 @@ fn process_sse_line(state: &mut AnthropicStreamState, line: &str) {
                 .as_ref()
                 .and_then(|d| d.stop_reason.clone())
                 .or_else(|| Some("end_turn".to_string()));
-            let usage = event.usage.as_ref().map(usage_from_anthropic);
+            let usage = merge_stream_usage(state.usage.as_ref(), event.usage.as_ref());
             let tool_calls: Vec<ToolCall> = std::mem::take(&mut state.tool_calls)
                 .into_values()
                 .filter_map(StreamingToolCall::finalize)
@@ -619,7 +696,14 @@ fn process_sse_line(state: &mut AnthropicStreamState, line: &str) {
                 }));
             }
         }
-        // ping / message_start / others — framing only.
+        // message_start carries the input-side usage; remember it for the
+        // terminal chunk (#241 S3b).
+        "message_start" => {
+            if let Some(u) = event.message.as_ref().and_then(|m| m.usage.clone()) {
+                state.usage = Some(u);
+            }
+        }
+        // ping / others — framing only.
         _ => {}
     }
 }
@@ -692,6 +776,7 @@ mod tests {
             stream: false,
             tools: Vec::new(),
             tool_choice: None,
+            output_config: None,
             thinking: to_anthropic_thinking(&Some(ThinkingConfig::Budget {
                 budget_tokens: 4096,
             })),
@@ -781,6 +866,7 @@ mod tests {
             stream: false,
             tools: build_tools(&req.tools),
             tool_choice: req.tool_choice.as_ref().map(to_anthropic_tool_choice),
+            output_config: None,
             thinking: None,
         };
 
@@ -811,6 +897,7 @@ mod tests {
             stream: false,
             tools: Vec::new(),
             tool_choice: None,
+            output_config: None,
             thinking: None,
         };
 
@@ -851,6 +938,7 @@ mod tests {
             stream: false,
             tools: Vec::new(),
             tool_choice: None,
+            output_config: None,
             thinking: None,
         };
 
@@ -962,6 +1050,45 @@ mod tests {
     }
 
     #[test]
+    fn a_streamed_message_reports_input_and_cache_tokens_from_message_start() {
+        // #241 S3b: message_start carries the input-side usage;
+        // message_delta carries only output. The terminal chunk must
+        // report both, normalised like usage_from_anthropic.
+        let mut state = empty_anthropic_stream_state();
+        process_stream_bytes(
+            &mut state,
+            b"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude\",\"content\":[],\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":20,\"output_tokens\":1}}}\n",
+        );
+        process_stream_bytes(
+            &mut state,
+            b"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n",
+        );
+        process_stream_bytes(
+            &mut state,
+            b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":15}}\n",
+        );
+
+        let terminal = state
+            .pending
+            .back()
+            .expect("message_delta emits the terminal chunk")
+            .as_ref()
+            .expect("terminal chunk is Ok");
+        let usage = terminal
+            .usage
+            .clone()
+            .expect("terminal chunk carries usage");
+        assert_eq!(
+            usage.input_tokens, 120,
+            "input 100 + cache reads 20, normalised"
+        );
+        assert_eq!(usage.cached_read_tokens, 20);
+        assert_eq!(usage.cache_write_tokens, 10);
+        assert_eq!(usage.output_tokens, 15);
+        assert_eq!(usage.total_tokens, 135);
+    }
+
+    #[test]
     fn parse_stream_message_delta() {
         let json = r#"{"type":"message_delta","usage":{"output_tokens":15}}"#;
 
@@ -980,6 +1107,7 @@ mod tests {
             byte_stream: Box::pin(futures::stream::empty()),
             line_buf: String::new(),
             tool_calls: BTreeMap::new(),
+            usage: None,
             pending: VecDeque::new(),
             eof: false,
         }
@@ -1320,5 +1448,34 @@ mod tests {
         let calls = extract_tool_calls(&resp.content);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "get_weather");
+    }
+
+    #[test]
+    fn json_schema_becomes_output_config_format() {
+        let schema = serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}});
+        let rf = ResponseFormat::JsonSchema {
+            name: "test".to_string(),
+            schema: schema.clone(),
+            strict: true,
+        };
+        let out = to_anthropic_output_config(Some(&rf)).expect("JsonSchema maps");
+        assert_eq!(
+            out,
+            Some(serde_json::json!({
+                "format": {"type": "json_schema", "schema": schema}
+            }))
+        );
+    }
+
+    #[test]
+    fn json_object_has_no_anthropic_equivalent() {
+        let err = to_anthropic_output_config(Some(&ResponseFormat::JsonObject))
+            .expect_err("JsonObject refused");
+        assert_eq!(err, "response_format json_object");
+    }
+
+    #[test]
+    fn no_response_format_serializes_no_output_config() {
+        assert_eq!(to_anthropic_output_config(None).expect("None maps"), None);
     }
 }
