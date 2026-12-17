@@ -4028,6 +4028,7 @@ dependencies = [
  "jsonschema",
  "metrics",
  "pin-project-lite",
+ "reqwest",
  "sensei-cloud-providers",
  "sensei-kernel",
  "sensei-local-engine",

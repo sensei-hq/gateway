@@ -44,6 +44,10 @@ impl CloudflareAdapter {
 }
 
 impl kernel::adapters::capability::Model for CloudflareAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -89,5 +93,19 @@ impl kernel::adapters::capability::DecisionModel for CloudflareAdapter {
 impl kernel::adapters::RegisterInto for CloudflareAdapter {
     async fn register_into(self: std::sync::Arc<Self>, reg: &kernel::adapters::AdapterRegistry) {
         reg.register_decision(self).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kernel::adapters::capability::Model as _;
+
+    #[test]
+    fn cloudflare_presents_router_credentials() {
+        let adapter = super::CloudflareAdapter::new().expect("a cloudflare adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
     }
 }

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use super::capability::Capability;
 use super::cost::{Cost, CostEstimate, TokenUsage};
+use super::credential::CredentialSource;
 use super::request::RankingSource;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -48,6 +49,12 @@ pub struct Attempt {
     /// no plane to record) — `#[serde(default)]` keeps old rows readable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<ExecutionLocation>,
+    /// Whose credential this attempt was configured to present (gh#240).
+    /// `None` on traces written before gh#240, and on an attempt refused
+    /// before its credential was resolved. Omitted from JSON when `None`, so a
+    /// trace without one is written as it was before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_source: Option<CredentialSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +239,7 @@ mod tests {
             error: None,
             fallback_triggered: false,
             location: None,
+            credential_source: None,
         };
 
         let json = serde_json::to_string(&attempt).unwrap();
@@ -271,6 +279,31 @@ mod tests {
         let json = r#"{"sequence":1,"adapter":"a","model":"m","api_model_id":"m","status":"success","duration_ms":1,"fallback_triggered":false}"#;
         let attempt: Attempt = serde_json::from_str(json).unwrap();
         assert_eq!(attempt.location, None);
+    }
+
+    /// An attempt as it was written before gh#240: no `credential_source`.
+    const ATTEMPT_BEFORE_GH240: &str = r#"{"sequence":1,"adapter":"a","model":"m","api_model_id":"m","status":"success","duration_ms":1,"fallback_triggered":false}"#;
+
+    #[test]
+    fn an_attempt_without_a_credential_source_decodes_and_omits_the_field() {
+        let attempt: Attempt = serde_json::from_str(ATTEMPT_BEFORE_GH240).unwrap();
+        assert_eq!(attempt.credential_source, None);
+        assert_eq!(
+            serde_json::to_string(&attempt).unwrap(),
+            ATTEMPT_BEFORE_GH240,
+            "an attempt with no source is written byte for byte as it was before the field existed"
+        );
+    }
+
+    #[test]
+    fn an_attempt_carries_its_credential_source_on_the_wire() {
+        let mut attempt: Attempt = serde_json::from_str(ATTEMPT_BEFORE_GH240).unwrap();
+        attempt.credential_source = Some(CredentialSource::Caller);
+
+        let json = serde_json::to_string(&attempt).unwrap();
+        assert!(json.contains(r#""credential_source":"caller""#), "{json}");
+        let back: Attempt = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.credential_source, Some(CredentialSource::Caller));
     }
 
     #[test]

@@ -53,6 +53,10 @@ fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
 }
 
 impl kernel::adapters::capability::Model for HuggingFaceAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "huggingface"
     }
@@ -242,5 +246,15 @@ mod tests {
         };
         let err = a.embed(&keyed_cfg(), &req).await.unwrap_err();
         assert_missing_model(&err);
+    }
+
+    #[test]
+    fn huggingface_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = HuggingFaceAdapter::new().expect("a huggingface adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
     }
 }

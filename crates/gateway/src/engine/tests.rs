@@ -104,6 +104,7 @@ pub(super) fn chat_request() -> InferenceRequest {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -191,6 +192,7 @@ pub(super) fn priced_chat_request() -> InferenceRequest {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -330,6 +332,7 @@ async fn execute_dispatches_rerank_through_the_registered_adapter() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -388,6 +391,7 @@ async fn rerank_without_adapter_is_a_miss_not_unsupported() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -551,6 +555,7 @@ async fn chain_selection_injects_resolved_api_model_id() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -1922,6 +1927,7 @@ async fn in_memory_holds_count_against_the_limit_until_released_or_committed() {
             subject_id: Some(subject),
             tier: None,
             run_id: None,
+            credential_source: None,
         })
         .await
         .unwrap();
@@ -2015,6 +2021,7 @@ async fn reserved_capability_returns_unsupported_not_no_adapter() {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
@@ -2094,6 +2101,7 @@ async fn execute_no_candidates_errors() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -2225,6 +2233,7 @@ async fn execute_with_direct_model() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -3853,6 +3862,10 @@ async fn per_call_credential_reaches_the_adapter() {
         seen: Arc<Mutex<Option<String>>>,
     }
     impl crate::adapters::capability::Model for Capturing {
+        fn uses_router_credential(&self) -> bool {
+            true
+        }
+
         fn id(&self) -> &str {
             "cap"
         }
@@ -3904,6 +3917,10 @@ async fn per_call_credential_reaches_the_stream_adapter() {
         seen: Arc<Mutex<Option<String>>>,
     }
     impl crate::adapters::capability::Model for CapturingStreamer {
+        fn uses_router_credential(&self) -> bool {
+            true
+        }
+
         fn id(&self) -> &str {
             "cap"
         }
@@ -4413,6 +4430,10 @@ pub(super) struct FakeStreamer {
 }
 
 impl crate::adapters::capability::Model for FakeStreamer {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -4482,6 +4503,10 @@ pub(super) struct FakeStreamFailer {
 }
 
 impl crate::adapters::capability::Model for FakeStreamFailer {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -4526,6 +4551,10 @@ pub(super) struct FakeStreamMidFailer {
 }
 
 impl crate::adapters::capability::Model for FakeStreamMidFailer {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -4735,6 +4764,10 @@ pub(super) struct FakeStreamMidFailerWith {
 }
 
 impl crate::adapters::capability::Model for FakeStreamMidFailerWith {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -4801,6 +4834,10 @@ pub(super) struct FakeStreamMidFailerWithUsage {
 }
 
 impl crate::adapters::capability::Model for FakeStreamMidFailerWithUsage {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -5008,6 +5045,7 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -5204,6 +5242,7 @@ async fn execute_stream_non_chat_capability_errors_up_front() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -5240,6 +5279,10 @@ pub(super) struct FakeStreamErrAdapter {
 }
 
 impl crate::adapters::capability::Model for FakeStreamErrAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -7623,6 +7666,7 @@ pub(super) fn seed_request_call(subject: Uuid) -> crate::store::InferenceCall {
         subject_id: Some(subject),
         tier: Some("free".to_string()),
         run_id: None,
+        credential_source: None,
     }
 }
 
@@ -8352,6 +8396,7 @@ async fn a_mid_stream_failure_is_recorded_as_a_failure() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -8467,6 +8512,7 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -9029,6 +9075,7 @@ pub(super) fn mid_chat_request() -> InferenceRequest {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
@@ -9532,6 +9579,7 @@ pub(super) fn latency_route(gw: &Gateway, config: &GatewayConfig) -> Vec<String>
                 sort: Some(crate::types::request::SortKey::Latency),
                 ..Default::default()
             }),
+            caller_credentials: Default::default(),
         })
         .all_candidates
         .iter()
@@ -9629,6 +9677,7 @@ fn production_selection_reads_the_gateways_live_performance_store() {
             sort: Some(crate::types::request::SortKey::Latency),
             ..Default::default()
         }),
+        caller_credentials: Default::default(),
     };
     let route = || -> Vec<String> {
         gw.selection_service(&config)
@@ -9726,6 +9775,7 @@ pub(super) fn priced_chain_criteria() -> SelectionCriteria {
         // No `sort` ⇒ the weighted default, the one strategy that produces
         // weights at all.
         preferences: None,
+        caller_credentials: Default::default(),
     }
 }
 
@@ -10916,7 +10966,7 @@ mod metrics_observability_tests {
 /// gh#204: spans around `execute` and each candidate attempt carry the
 /// caller's `correlation_id`, so a trace exporter can join span trees back
 /// to the `ExecutionTrace::request_id` the same value lands on.
-mod span_observability_tests {
+pub(crate) mod span_observability_tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -10932,9 +10982,10 @@ mod span_observability_tests {
     }
 
     #[derive(Clone, Default)]
-    struct SpanCapture {
+    pub(crate) struct SpanCapture {
         spans: Arc<std::sync::Mutex<HashMap<u64, CapturedSpan>>>,
         next_id: Arc<AtomicU64>,
+        events: Arc<std::sync::Mutex<Vec<HashMap<String, String>>>>,
     }
 
     /// Install a fresh capture as this thread's default subscriber, and return it
@@ -10948,7 +10999,7 @@ mod span_observability_tests {
     /// One always-alive `Dispatch` disarms the fast path for the whole install
     /// window (two live registrations force the registry path, which rebuilds
     /// interest against all live dispatchers on each `Dispatch::new`).
-    fn install_capture() -> (SpanCapture, tracing::subscriber::DefaultGuard) {
+    pub(crate) fn install_capture() -> (SpanCapture, tracing::subscriber::DefaultGuard) {
         static KEEPALIVE: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
         KEEPALIVE.get_or_init(|| tracing::Dispatch::new(SpanCapture::default()));
         let capture = SpanCapture::default();
@@ -10964,6 +11015,25 @@ mod span_observability_tests {
                 .values()
                 .find(|span| span.name == name)
                 .and_then(|span| span.fields.get(field).cloned())
+        }
+
+        /// Every span-field and event-field value captured, concatenated —
+        /// the text a leak would show up in (gh#240 S5).
+        pub(crate) fn all_fields_text(&self) -> String {
+            let mut text = String::new();
+            for span in self.spans.lock().unwrap().values() {
+                for value in span.fields.values() {
+                    text.push_str(value);
+                    text.push('\n');
+                }
+            }
+            for event in self.events.lock().unwrap().iter() {
+                for value in event.values() {
+                    text.push_str(value);
+                    text.push('\n');
+                }
+            }
+            text
         }
 
         fn names(&self) -> Vec<String> {
@@ -11029,7 +11099,11 @@ mod span_observability_tests {
 
         fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
 
-        fn event(&self, _event: &tracing::Event<'_>) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Fields(HashMap::new());
+            event.record(&mut fields);
+            self.events.lock().unwrap().push(fields.0);
+        }
 
         fn enter(&self, _span: &Id) {}
 

@@ -322,6 +322,8 @@ impl super::Gateway {
             subject_id: request.auth.as_ref().map(|a| a.subject_id),
             tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
             run_id: None,
+            // The last attempt's, as every other column of this row is.
+            credential_source: last.credential_source,
         });
         if let Some(call) = &failed_call {
             self.record_call(call).await;
@@ -418,54 +420,43 @@ impl super::Gateway {
         // before the walk (`engine::util::validate_model_pin`).
         let model = Some(candidate.api_model_id.clone());
         let endpoint = candidate.endpoint_key();
-        // Per-call credential override: a tenant-aware consumer resolves the
-        // caller's key and injects it here, so the engine stays tenant-agnostic.
-        // Preferred over the router's configured credentials for this dispatch.
-        // On a bearer-marked router the injected token is a fresh bearer, so it
-        // lands in the bearer slot (gh#36); elsewhere the BYOK slot.
-        let cfg_override;
-        let cfg = match request.credentials.get(&candidate.router) {
-            Some(key) => {
-                let mut c = candidate.router_config.clone();
-                if c.bearer_token.is_some() {
-                    c.bearer_token = Some(key.clone());
-                } else {
-                    c.api_key = Some(key.clone());
+        // What this attempt presents: the router's own credential, or the
+        // caller's when the request carries one for this router (gh#240). A
+        // tenant-aware consumer resolves the caller's key and sends it with the
+        // request, so the engine stays tenant-agnostic. An attempt that cannot
+        // be given a credential fails like any other and is recorded below.
+        let auth = super::credential::AttemptAuth::resolve(request, candidate);
+        // Whose credential that is, for the attempt and the ledger row. `None`
+        // only when the attempt was refused before it had one.
+        let credential_source = auth.as_ref().ok().map(|auth| auth.source());
+        let outcome = match auth {
+            Err(e) => Some(Err(e)),
+            // Dispatch by capability to the matching registry map + typed
+            // method. `None` means no adapter is registered for this
+            // router+capability — handled the same as the legacy
+            // no-adapter-registered path below. A 401 on a bearer-marked router
+            // comes back as `TokenExpired` (gh#36), so nothing below records or
+            // classifies it as a bad key. A per-request deadline (gh#96) bounds
+            // the attempt: an overrun ends as GatewayError::Timeout and walks
+            // the chain like any timeout.
+            Ok(auth) => match request.timeout_ms {
+                Some(ms) => {
+                    let fut = self.dispatch_capability(request, &candidate.router, model, &auth);
+                    match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
+                        Ok(o) => o,
+                        Err(_) => Some(Err(GatewayError::Timeout {
+                            adapter: candidate.router.clone(),
+                            model: candidate.model.clone(),
+                            duration_ms: ms,
+                        })),
+                    }
                 }
-                cfg_override = c;
-                &cfg_override
-            }
-            None => &candidate.router_config,
-        };
-
-        // Dispatch by capability to the matching registry map + typed method.
-        // `None` means no adapter is registered for this router+capability —
-        // handled the same as the legacy no-adapter-registered path below.
-        // A per-request deadline (gh#96) bounds the attempt: an overrun ends
-        // as GatewayError::Timeout and walks the chain like any timeout.
-        let outcome = match request.timeout_ms {
-            Some(ms) => {
-                let fut = self.dispatch_capability(request, &candidate.router, model, cfg);
-                match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
-                    Ok(o) => o,
-                    Err(_) => Some(Err(GatewayError::Timeout {
-                        adapter: candidate.router.clone(),
-                        model: candidate.model.clone(),
-                        duration_ms: ms,
-                    })),
+                None => {
+                    self.dispatch_capability(request, &candidate.router, model, &auth)
+                        .await
                 }
-            }
-            None => {
-                self.dispatch_capability(request, &candidate.router, model, cfg)
-                    .await
-            }
+            },
         };
-
-        // A 401 on a bearer-marked router is a refresh signal, not a bad key
-        // (gh#36): downgrade it before anything records or classifies it, so
-        // it never falls back and never locks out — the consumer refreshes its
-        // bearer and calls again.
-        let outcome = outcome.map(|r| r.map_err(|e| downgrade_for_bearer(e, cfg)));
 
         let outcome = match outcome {
             Some(o) => o,
@@ -492,6 +483,7 @@ impl super::Gateway {
                     )),
                     fallback_triggered: false,
                     location: Some(candidate_location(candidate)),
+                    credential_source,
                 });
                 // A missing adapter is a hard/structural failure, not a gate — so
                 // it vetoes all-gated (`[A(no adapter), B(locked)]` ⇒
@@ -557,6 +549,7 @@ impl super::Gateway {
                     error: None,
                     fallback_triggered: false,
                     location: Some(candidate_location(candidate)),
+                    credential_source,
                 });
 
                 response.attempts = std::mem::take(attempts);
@@ -589,6 +582,7 @@ impl super::Gateway {
                     subject_id: request.auth.as_ref().map(|a| a.subject_id),
                     tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
                     run_id: None,
+                    credential_source,
                 };
                 self.record_call(&call).await;
 
@@ -656,6 +650,7 @@ impl super::Gateway {
                     error: Some(err.to_string()),
                     fallback_triggered: will_fall_back,
                     location: Some(candidate_location(candidate)),
+                    credential_source,
                 });
                 contributions.push(super::exhaustion::contribution_for(&err, written_until));
 
@@ -702,6 +697,16 @@ struct TraceOutcome<'a> {
     routing: Option<RoutingDecision>,
 }
 
+/// Where a candidate's attempt ran (gh#37): the chain entry's plane. Region is
+/// `None` — no config surface carries one yet; the field exists so a future
+/// region-aware routing can fill it without another trace migration.
+fn candidate_location(candidate: &SelectedModel) -> ExecutionLocation {
+    ExecutionLocation {
+        plane: candidate.plane,
+        region: None,
+    }
+}
+
 /// Snapshot one recorded call as an [`ExecutionTrace`], linked to the ledger row
 /// `call` names.
 ///
@@ -722,32 +727,6 @@ struct TraceOutcome<'a> {
 /// `request_id` is the call's own id, matching the API's
 /// `routes::chat::build_trace`: this describes deliberately the same call the
 /// sibling ledger row records, not a second event. The two are linked explicitly
-/// A 401 (`Authentication`) on a bearer-marked router (gh#36) is a refreshable
-/// stale token, not a bad key: translate it to `TokenExpired` so the recorders
-/// (no lockout) and the fallback classifier (no fallback) treat it as the
-/// consumer's refresh signal. Every other error passes through unchanged.
-fn downgrade_for_bearer(
-    err: GatewayError,
-    cfg: &kernel::types::config::RouterConfig,
-) -> GatewayError {
-    match err {
-        GatewayError::Authentication { adapter, message } if cfg.bearer_token.is_some() => {
-            GatewayError::TokenExpired { adapter, message }
-        }
-        other => other,
-    }
-}
-
-/// Where a candidate's attempt ran (gh#37): the chain entry's plane. Region is
-/// `None` — no config surface carries one yet; the field exists so a future
-/// region-aware routing can fill it without another trace migration.
-fn candidate_location(candidate: &SelectedModel) -> ExecutionLocation {
-    ExecutionLocation {
-        plane: candidate.plane,
-        region: None,
-    }
-}
-
 /// by `inference_call_id` for the readers that walk from a call to its trace.
 fn build_trace(
     call: &InferenceCall,

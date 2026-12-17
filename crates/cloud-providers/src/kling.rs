@@ -98,6 +98,10 @@ impl KlingAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for KlingAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "kling"
     }
@@ -323,5 +327,15 @@ mod tests {
             }
             other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn kling_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = KlingAdapter::new().expect("a kling adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
     }
 }
