@@ -12252,7 +12252,7 @@ async fn a_stream_that_dies_mid_stream_reports_its_attribution_and_presumed_char
     assert_eq!(a.usage.as_ref().map(|u| u.input_tokens), Some(100));
     let lower = a.cost.as_ref().expect("reported usage lower bound");
     assert!(
-        (lower.total_cost - 0.002).abs() < 1e-12,
+        (lower.total_cost - 0.00012).abs() < 1e-12,
         "{}",
         lower.total_cost
     );
