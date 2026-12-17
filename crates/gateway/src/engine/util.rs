@@ -233,6 +233,7 @@ pub(super) fn stream_error_code(err: &GatewayError) -> String {
             .map(|s| s.to_string())
             .unwrap_or_else(|| "provider_error".to_string()),
         GatewayError::InputRejected { .. } => "input_rejected".to_string(),
+        GatewayError::StructuredOutputInvalid(_) => "structured_output_skeleton".to_string(),
         GatewayError::ModelUnavailable { .. } => "model_unavailable".to_string(),
         GatewayError::Unsupported { .. } => "unsupported".to_string(),
         GatewayError::NoCandidates { .. } => "no_candidates".to_string(),
@@ -971,6 +972,33 @@ mod tests {
                 assert!(result.is_ok(), "{capability:?}: {result:?}");
             }
         }
+    }
+
+    #[test]
+    fn structured_output_invalid_has_a_stable_stream_code() {
+        let err = GatewayError::StructuredOutputInvalid(Box::new(
+            kernel::types::error::StructuredOutputRejection::new(
+                "anthropic".into(),
+                "claude".into(),
+                "claude".into(),
+                kernel::types::error::StructuredOutputFailure::Empty,
+                None,
+                Box::new(kernel::types::cost::Attribution {
+                    call_id: uuid::Uuid::new_v4(),
+                    router: "anthropic".into(),
+                    model: "claude".into(),
+                    api_model_id: "claude".into(),
+                    usage: None,
+                    cost: None,
+                    cost_basis: kernel::types::cost::CostBasis::Unpriced,
+                    cost_estimated: None,
+                    charged_usd_micros: 0,
+                    credential_source: None,
+                }),
+                Vec::new(),
+            ),
+        ));
+        assert_eq!(stream_error_code(&err), "structured_output_invalid");
     }
 
     #[test]

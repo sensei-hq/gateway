@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 use super::capability::Capability;
 use super::config::{FallbackTrigger, MeterUnit, Window};
 use super::cost::{Attribution, TokenUsage};
@@ -122,6 +124,15 @@ pub enum GatewayError {
         /// before any response.
         usage: Option<TokenUsage>,
     },
+
+    /// The provider answered and billed, but the reply does not
+    /// satisfy the request's `response_format` (gh#239). Raised by
+    /// the engine, never by an adapter. Never falls back and is
+    /// never retryable: every further attempt is another paid call,
+    /// and that decision belongs to the caller. A caller that
+    /// meters its own budget MUST charge what `billed()` returns.
+    #[error("structured output from adapter '{}' model '{}' is invalid: {}", .0.adapter, .0.model, .0.failure)]
+    StructuredOutputInvalid(Box<StructuredOutputRejection>),
 
     #[error("model '{model}' unavailable on adapter '{adapter}'")]
     ModelUnavailable { adapter: String, model: String },
@@ -300,6 +311,115 @@ impl From<reqwest::Error> for GatewayError {
     }
 }
 
+/// One schema violation, located in the CALLER'S schema. Never
+/// carries reply text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SchemaViolation {
+    /// JSON Pointer to the schema keyword that failed
+    /// (`/properties/verdict/enum`), at most 256 chars, cut on a char
+    /// boundary.
+    pub schema_path: String,
+}
+
+impl SchemaViolation {
+    pub fn new(schema_path: impl Into<String>) -> Self {
+        let path = schema_path.into();
+        let cut = path
+            .char_indices()
+            .nth(256)
+            .map(|(i, _)| i)
+            .unwrap_or(path.len());
+        Self {
+            schema_path: path[..cut].to_string(),
+        }
+    }
+}
+
+/// Why a reply did not satisfy the request's `response_format`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StructuredOutputFailure {
+    /// No text content.
+    Empty,
+    /// The reply stopped at the token cap (`FinishReason::Length`)
+    /// and is not a complete JSON document.
+    Truncated,
+    /// The content is not a JSON document. Position only, never the
+    /// text.
+    NotJson { line: usize, column: usize },
+    /// The content parsed as JSON but violates the schema. At most 8
+    /// entries; `total` is the full count.
+    SchemaMismatch {
+        violations: Vec<SchemaViolation>,
+        total: usize,
+    },
+}
+
+impl std::fmt::Display for StructuredOutputFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "empty reply"),
+            Self::Truncated => write!(f, "truncated at the token cap"),
+            Self::NotJson { line, column } => {
+                write!(f, "not valid JSON (line {line} column {column})")
+            }
+            Self::SchemaMismatch { total, .. } => {
+                write!(f, "schema mismatch ({total} violations)")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StructuredOutputFailure {}
+
+/// A reply the provider produced, and billed, that the gateway
+/// refused (gh#239). Raised by the engine, never by an adapter.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct StructuredOutputRejection {
+    /// Router that served the reply.
+    pub adapter: String,
+    /// Registry model id: the id a success puts on
+    /// `InferenceResponse.model`.
+    pub model: String,
+    /// The model id that was sent on the wire.
+    pub api_model_id: String,
+    pub failure: StructuredOutputFailure,
+    /// Normalised finish reason (lets a caller tell
+    /// `content_filter` from `stop`).
+    pub finish_reason: Option<crate::types::io::FinishReason>,
+    /// The refused call's attribution (gh#241): usage, priced cost
+    /// and basis, and the charge — the bill `billed()` hands back.
+    pub attribution: Box<crate::types::cost::Attribution>,
+    /// Every step of the walk, ending with the rejected attempt.
+    pub attempts_detail: Vec<crate::types::trace::Attempt>,
+}
+
+impl StructuredOutputRejection {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        adapter: String,
+        model: String,
+        api_model_id: String,
+        failure: StructuredOutputFailure,
+        finish_reason: Option<crate::types::io::FinishReason>,
+        attribution: Box<crate::types::cost::Attribution>,
+        attempts_detail: Vec<crate::types::trace::Attempt>,
+    ) -> Self {
+        Self {
+            adapter,
+            model,
+            api_model_id,
+            failure,
+            finish_reason,
+            attribution,
+            attempts_detail,
+        }
+    }
+}
+
 impl GatewayError {
     /// Could trying again later plausibly succeed?
     ///
@@ -354,6 +474,7 @@ impl GatewayError {
         }
 
         match self {
+            GatewayError::StructuredOutputInvalid(_) => true,
             GatewayError::RateLimit { .. } => triggers.contains(&FallbackTrigger::RateLimit),
             GatewayError::Timeout { .. } => triggers.contains(&FallbackTrigger::Timeout),
             GatewayError::ProviderError { .. } => {
@@ -576,6 +697,101 @@ mod tests {
             err.to_string(),
             "invalid configuration: no routers configured"
         );
+    }
+
+    fn rejection(failure: StructuredOutputFailure) -> GatewayError {
+        GatewayError::StructuredOutputInvalid(Box::new(StructuredOutputRejection::new(
+            "anthropic".into(),
+            "claude".into(),
+            "claude".into(),
+            failure,
+            None,
+            Box::new(crate::types::cost::Attribution {
+                call_id: uuid::Uuid::new_v4(),
+                router: "anthropic".into(),
+                model: "claude".into(),
+                api_model_id: "claude".into(),
+                usage: None,
+                cost: None,
+                cost_basis: crate::types::cost::CostBasis::Unpriced,
+                cost_estimated: None,
+                charged_usd_micros: 0,
+                credential_source: None,
+            }),
+            Vec::new(),
+        )))
+    }
+
+    #[test]
+    fn structured_output_invalid_never_falls_back_whatever_the_triggers() {
+        let err = rejection(StructuredOutputFailure::Empty);
+        assert!(!err.should_trigger_fallback(&[]));
+        assert!(!err.should_trigger_fallback(&[FallbackTrigger::ProviderError]));
+        assert!(!err.should_trigger_fallback(&[FallbackTrigger::RateLimit]));
+        assert!(!err.should_trigger_fallback(&[FallbackTrigger::Timeout]));
+    }
+
+    #[test]
+    fn structured_output_invalid_is_not_retryable() {
+        assert!(!rejection(StructuredOutputFailure::Truncated).is_retryable());
+    }
+
+    #[test]
+    fn structured_output_failure_display_is_kind_and_count_only() {
+        assert_eq!(StructuredOutputFailure::Empty.to_string(), "empty reply");
+        assert_eq!(
+            StructuredOutputFailure::Truncated.to_string(),
+            "truncated at the token cap"
+        );
+        assert_eq!(
+            StructuredOutputFailure::NotJson { line: 1, column: 5 }.to_string(),
+            "not valid JSON (line 1 column 5)"
+        );
+        let mismatch = StructuredOutputFailure::SchemaMismatch {
+            violations: vec![SchemaViolation::new("/properties/verdict/enum")],
+            total: 3,
+        }
+        .to_string();
+        assert_eq!(mismatch, "schema mismatch (3 violations)");
+        assert!(
+            !mismatch.contains('/'),
+            "no schema path in Display: {mismatch}"
+        );
+    }
+
+    #[test]
+    fn structured_output_failure_round_trips_as_tagged_json() {
+        let not_json = StructuredOutputFailure::NotJson { line: 1, column: 5 };
+        let value = serde_json::to_value(&not_json).expect("serialises");
+        assert_eq!(
+            value,
+            serde_json::json!({"kind": "not_json", "line": 1, "column": 5})
+        );
+        let back: StructuredOutputFailure = serde_json::from_value(value).expect("deserialises");
+        assert_eq!(back, not_json);
+
+        let mismatch = StructuredOutputFailure::SchemaMismatch {
+            violations: vec![SchemaViolation::new("/type")],
+            total: 1,
+        };
+        let value = serde_json::to_value(&mismatch).expect("serialises");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "kind": "schema_mismatch",
+                "violations": [{"schema_path": "/type"}],
+                "total": 1
+            })
+        );
+        let back: StructuredOutputFailure = serde_json::from_value(value).expect("deserialises");
+        assert_eq!(back, mismatch);
+    }
+
+    #[test]
+    fn gateway_error_stays_below_the_large_err_threshold() {
+        let size = std::mem::size_of::<GatewayError>();
+        eprintln!("GatewayError size: {size}");
+        assert!(size < 128, "GatewayError is {size} bytes");
     }
 
     #[test]
