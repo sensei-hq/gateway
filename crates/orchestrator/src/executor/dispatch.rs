@@ -611,20 +611,6 @@ struct Prepared<'a> {
     _serialised: Option<tokio::sync::MutexGuard<'a, ()>>,
 }
 
-/// Whether a usage is the gateway's "never reported" default (all-zero) rather
-/// than a reported figure. A streamed `Done` from chunks that carried no usage
-/// holds the default; treating it as unreported keeps the charge rules
-/// identical to the unary path, where `usage: None` marks the same thing.
-#[allow(dead_code)] // removed by the S8 green assembly rewrite
-fn usage_is_default(u: &kernel::types::cost::TokenUsage) -> bool {
-    u.input_tokens == 0
-        && u.output_tokens == 0
-        && u.total_tokens == 0
-        && u.cached_read_tokens == 0
-        && u.cache_write_tokens == 0
-        && u.reasoning_tokens == 0
-}
-
 /// A streamed turn's terminal `Error` event back to a [`GatewayError`] for
 /// the caller's gateway-error classification. A timed all-gated exhaustion
 /// (`resume_after: Some`) still pauses with its deadline; anything else
@@ -1471,8 +1457,7 @@ impl Executor {
         let mut content = String::new();
         let mut tool_calls = Vec::new();
         let mut done_model: Option<String> = None;
-        let mut done_usage: Option<kernel::types::cost::TokenUsage> = None;
-        let mut done_cost = 0.0f64;
+        let mut done_attribution: Option<Box<kernel::types::cost::Attribution>> = None;
         let mut done_routing = None;
         let mut finish_token: Option<String> = None;
         let mut sequence: u8 = 0;
@@ -1537,8 +1522,7 @@ impl Executor {
                 } => {
                     finished = true;
                     done_model = Some(model);
-                    done_usage = attribution.usage.clone();
-                    done_cost = attribution.cost.as_ref().map_or(0.0, |c| c.total_cost);
+                    done_attribution = Some(attribution);
                     done_routing = routing;
                 }
                 kernel::types::request::StreamEvent::Error {
@@ -1587,21 +1571,17 @@ impl Executor {
             finish_token.as_deref(),
             !tool_calls.is_empty(),
         );
-        let actual_cost = done_usage.as_ref().map(|u| {
-            kernel::types::cost::Cost {
-                input_tokens: u.input_tokens,
-                output_tokens: u.output_tokens,
-                total_tokens: u.total_tokens,
-                // The stream `Done` carries only the TOTAL cost; nothing
-                // downstream reads the split (the ledger reads the total).
-                input_cost: 0.0,
-                output_cost: 0.0,
-                total_cost: done_cost,
-                currency: "USD".into(),
-            }
-        });
+        // The response is assembled from the attribution alone
+        // (gh#241 S8): usage and the itemized cost are the gateway's,
+        // never re-derived here. A `None` cost (Unpriced/Unmetered)
+        // stays `None`, so the money charge path refuses it exactly
+        // as it refuses a unary one.
+        let (usage, actual_cost) = match &done_attribution {
+            Some(a) => (a.usage.clone(), a.cost.clone()),
+            None => (None, None),
+        };
         Ok(InferenceResponse {
-            attribution: None,
+            attribution: done_attribution,
             success: true,
             content: Some(content),
             embeddings: None,
@@ -1612,7 +1592,7 @@ impl Executor {
             decisions: None,
             reranked: None,
             model: Some(model),
-            usage: done_usage,
+            usage,
             tool_calls,
             estimated_cost: None,
             actual_cost,

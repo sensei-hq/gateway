@@ -191,6 +191,13 @@ impl super::Gateway {
             let mut last_fail_code = String::new();
             let mut last_fail_message = String::new();
 
+            // One attribution identity per call (gh#241 S8), whether
+            // or not a store is attached; setup failures charge their
+            // presumption into the running total the terminal
+            // attribution (or its failed row) carries.
+            let call_id = Uuid::new_v4();
+            let mut prior_charged_micros: u64 = 0;
+
             for (idx, candidate) in candidates.iter().enumerate() {
                 let has_more = idx + 1 < total;
                 if let Some(action) = dead_routers.get(&candidate.router) {
@@ -578,50 +585,37 @@ impl super::Gateway {
                         super::util::estimate_input_tokens_pessimistic(&request.payload),
                         None,
                     );
-                    let cost = {
-                        let (cost, _basis, _charged) = super::attribution::cost_of(
-                            candidate.model_config.pricing.as_ref(),
-                            Some(&tokens),
-                            super::attribution::Outcome::Served,
-                            presumption,
-                        );
-                        cost.map_or(0.0, |c| c.total_cost)
-                    };
+                    let mut attribution = Box::new(super::attribution::attribute(
+                        call_id,
+                        candidate,
+                        &candidate.api_model_id,
+                        usage_acc.as_ref(),
+                        super::attribution::Outcome::Served,
+                        presumption,
+                        prior_charged_micros,
+                    ));
+                    attribution.credential_source = credential_source;
 
-                    // Built before `tokens` moves into the event below.
-                    // Best-effort: a store error never surfaces.
-                    let call = store.as_ref().map(|_| InferenceCall {
-                        cost_basis: None,
-                        charged_usd_micros: None,
-                        id: Uuid::new_v4(),
-                        session_id: request.session_id,
-                        project_id: request.project_id,
-                        capability: request.capability.clone(),
-                        chain_id: request.chain.clone(),
-                        adapter: candidate.router.clone(),
-                        model: candidate.model.clone(),
-                        api_model_id: Some(candidate.api_model_id.clone()),
-                        input_tokens: Some(tokens.input_tokens),
-                        output_tokens: Some(tokens.output_tokens),
-                        cost_usd: cost,
-                        // The selection-time estimate (§D LN-4, gh#208).
-                        cost_estimated: candidate.cost_estimate.as_ref().map(|e| e.estimated),
-                        // `attempt_start`, NOT `stream_start` — the same parity
-                        // the completion dispatch above already restored, on the
-                        // PERSISTED column. `execute` writes this very column
-                        // with the whole attempt's wall time, so reporting
-                        // generation time alone here left `inference_calls`
-                        // mixing two quantities under one name, with nothing to
-                        // tell an analytics query which one a row carries.
-                        duration_ms: attempt_start.elapsed().as_millis() as u64,
-                        status: CallStatus::Success,
-                        error_type: None,
-                        fallback_sequence: idx as u8,
-                        recorded_at: Utc::now(),
-                        subject_id: request.auth.as_ref().map(|a| a.subject_id),
-                        tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
-                        run_id: None,
-                        credential_source,
+                    // Built before `attribution` moves into the event below.
+                    // Best-effort: a store error never surfaces. The row is
+                    // a projection of the attribution (gh#241 S8), the
+                    // only place the engine builds one — input tokens
+                    // stay `None` until usage is actually reported.
+                    let call = store.as_ref().map(|_| {
+                        super::attribution::ledger_row(
+                            &attribution,
+                            super::attribution::RowFacts {
+                                request: &request,
+                                status: CallStatus::Success,
+                                error_type: None,
+                                // `attempt_start`, NOT `stream_start` — the same
+                                // parity the completion dispatch above restored,
+                                // on the PERSISTED column (see `execute`).
+                                duration_ms: attempt_start.elapsed().as_millis() as u64,
+                                fallback_sequence: idx as u8,
+                                credential_source,
+                            },
+                        )
                     });
                     // Before the `yield`, for the reason spelled out above the
                     // completion dispatch: a consumer that stops polling at the
@@ -654,19 +648,9 @@ impl super::Gateway {
                         Some(call) => super::commit_quota(&store, &reservation, call).await,
                         None => super::release_quota(&store, &reservation).await,
                     }
-                    let mut done_attribution = Box::new(super::attribution::attribute(
-                        Uuid::new_v4(),
-                        candidate,
-                        &candidate.api_model_id,
-                        usage_acc.as_ref(),
-                        super::attribution::Outcome::Served,
-                        presumption,
-                        0,
-                    ));
-                    done_attribution.credential_source = credential_source;
                     yield StreamEvent::Done {
                         model: candidate.model.clone(),
-                        attribution: done_attribution,
+                        attribution,
                         routing: decision,
                     };
                     return;
@@ -727,6 +711,34 @@ impl super::Gateway {
                     will_fall_back = has_more && will_fall_back,
                     "streaming candidate failed before first byte"
                 );
+
+                // Charge the costing rule for the failed attempt
+                // (gh#241 S8): the terminal attribution's charged
+                // total includes every attempt the walk made.
+                {
+                    let presumption = super::util::hold_usd(
+                        candidate,
+                        super::util::estimate_input_tokens_pessimistic(&request.payload),
+                        None,
+                    );
+                    let fail_usage = match &fail_error {
+                        Some(GatewayError::InputRejected { usage, .. }) => usage.clone(),
+                        _ => None,
+                    };
+                    let (_cost, _basis, charged) = super::attribution::cost_of(
+                        candidate.model_config.pricing.as_ref(),
+                        fail_usage.as_ref(),
+                        super::attribution::Outcome::Failed(
+                            fail_error
+                                .as_ref()
+                                .map_or(super::attribution::Billing::NotBilled, |e| {
+                                    super::attribution::billing_of(e)
+                                }),
+                        ),
+                        presumption,
+                    );
+                    prior_charged_micros = prior_charged_micros.saturating_add(charged);
+                }
 
                 // The next candidate this walk will actually try: the first
                 // one after this exit whose router is not dead. A terminal
