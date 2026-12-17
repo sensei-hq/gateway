@@ -2813,41 +2813,7 @@ impl orchestrator_core::ModelDispatch for SelectorDispatch<'_> {
         // Built here rather than via `build_request`, which hardcodes `system: None`;
         // the selector's instruction ("answer with ONLY the exact agent name") is a
         // system prompt and dropping it would change what the model returns.
-        let request = InferenceRequest {
-            capability: kernel::types::capability::Capability::TextChat,
-            model: None,
-            router: None,
-            chain: Some(chain.to_string()),
-            payload: kernel::types::request::Payload::Chat {
-                messages: vec![kernel::types::request::Message::text(
-                    kernel::types::request::MessageRole::User,
-                    user,
-                )],
-                system: Some(system.to_string()),
-                max_tokens: None,
-                temperature: None,
-                tools: Vec::new(),
-                response_format: None,
-                tool_choice: None,
-                top_p: None,
-                stop: Vec::new(),
-                seed: None,
-                cacheable: false,
-                thinking: None,
-            },
-            budget: None,
-            auth: None,
-            panel: None,
-            consensus: None,
-            allow_fallback: true,
-            credentials: Default::default(),
-            credential_policy: Default::default(),
-            routing: None,
-            correlation_id: None,
-            timeout_ms: None,
-            session_id: None,
-            project_id: None,
-        };
+        let request = super::support::build_selector_request(chain, system, user);
 
         let response = match self
             .exec

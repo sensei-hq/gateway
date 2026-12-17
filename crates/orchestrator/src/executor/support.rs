@@ -786,6 +786,47 @@ pub(crate) fn build_chat_request_with_correlation(
     }
 }
 
+/// The selector's one-shot request (gh#239 S11 extraction): system +
+/// single user turn over `chain`, fallback enabled, addressing and
+/// identity defaulted exactly as the inline literal in
+/// `SelectorDispatch::complete` built it. Extracted so all three
+/// request builders are callable from one test
+/// (`orchestrator_request_builders_send_no_response_format`).
+pub(crate) fn build_selector_request(chain: &str, system: &str, user: &str) -> InferenceRequest {
+    InferenceRequest {
+        capability: Capability::TextChat,
+        model: None,
+        router: None,
+        chain: Some(chain.to_string()),
+        payload: Payload::Chat {
+            messages: vec![Message::text(MessageRole::User, user)],
+            system: Some(system.to_string()),
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        },
+        budget: None,
+        auth: None,
+        panel: None,
+        consensus: None,
+        allow_fallback: true,
+        credentials: Default::default(),
+        credential_policy: Default::default(),
+        routing: None,
+        correlation_id: None,
+        timeout_ms: None,
+        session_id: None,
+        project_id: None,
+    }
+}
+
 /// Determinism key for a ReAct turn: `sha256_hex(chain | system | messages | tools)`.
 pub(crate) fn agent_input_hash(
     chain: &str,
