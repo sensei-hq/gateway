@@ -2260,6 +2260,7 @@ mod tests {
             GatewayDisposition::Fail(_)
         ));
         let bare = GatewayError::InputRejected {
+            usage: None,
             adapter: "laya".into(),
             message: "image input".into(),
         };

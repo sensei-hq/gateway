@@ -77,6 +77,7 @@ impl crate::adapters::DecisionModel for Decider {
         };
         if call <= self.reject_first {
             return Err(GatewayError::InputRejected {
+                usage: None,
                 adapter: self.id.clone(),
                 message: "this host ignores images".into(),
             });

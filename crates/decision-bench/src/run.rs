@@ -781,6 +781,7 @@ mod tests {
 
     fn input_rejected_text() -> String {
         GatewayError::InputRejected {
+            usage: None,
             adapter: "laya".into(),
             message: "state truncated".into(),
         }
@@ -900,6 +901,7 @@ mod tests {
     #[test]
     fn the_input_rejected_marker_matches_the_kernel() {
         let text = GatewayError::InputRejected {
+            usage: None,
             adapter: "laya".into(),
             message: "m".into(),
         }
@@ -1169,6 +1171,7 @@ mod tests {
     #[test]
     fn a_failed_call_row_carries_the_class_and_a_clipped_reason() {
         let long = GatewayError::InputRejected {
+            usage: None,
             adapter: "laya".into(),
             message: "é".repeat(1000),
         }

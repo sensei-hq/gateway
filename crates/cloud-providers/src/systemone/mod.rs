@@ -324,6 +324,7 @@ pub(crate) async fn decide(
     // falls back whatever the triggers, not retried, no breaker signal.
     let images =
         encode_images(&req.images, host.images).map_err(|message| GatewayError::InputRejected {
+            usage: None,
             adapter: adapter.into(),
             message,
         })?;
@@ -445,6 +446,7 @@ pub(crate) async fn decide(
             cut.push(format!("questions cut: {qs:?}"));
         }
         return Err(GatewayError::InputRejected {
+            usage: None,
             adapter: adapter.into(),
             message: format!(
                 "the host truncated the input to fit its window ({}); its answers do not cover \
@@ -483,6 +485,7 @@ pub(crate) async fn decide(
         .collect();
     if !collapsed.is_empty() {
         return Err(GatewayError::InputRejected {
+            usage: None,
             adapter: adapter.into(),
             message: format!(
                 "the host collapsed {} to fit its budget — its answers cannot tell those \

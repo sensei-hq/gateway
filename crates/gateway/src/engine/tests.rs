@@ -5423,6 +5423,7 @@ async fn execute_stream_input_rejected_at_setup_falls_back_and_stays_health_neut
     });
     let gw = Gateway::new(ab_chain_config(vec![]), AdapterRegistry::new(), cb.clone());
     register_stream_err(&gw, "A", || GatewayError::InputRejected {
+        usage: None,
         adapter: "A".into(),
         message: "this host ignores images".into(),
     })
@@ -5457,6 +5458,7 @@ async fn execute_stream_exhaustion_of_input_rejections_is_terminal_not_gated() {
     for id in ["A", "B"] {
         let adapter = id.to_string();
         register_stream_err(&gw, id, move || GatewayError::InputRejected {
+            usage: None,
             adapter: adapter.clone(),
             message: "this host ignores images".into(),
         })
@@ -5485,6 +5487,7 @@ async fn execute_stream_exhaustion_of_input_rejections_is_terminal_not_gated() {
 async fn execute_stream_input_rejection_beside_a_setup_rate_limit_is_all_gated() {
     let gw = ab_gateway(ab_chain_config(vec![]));
     register_stream_err(&gw, "A", || GatewayError::InputRejected {
+        usage: None,
         adapter: "A".into(),
         message: "this host ignores images".into(),
     })

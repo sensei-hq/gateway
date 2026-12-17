@@ -1,5 +1,6 @@
 use super::capability::Capability;
 use super::config::{FallbackTrigger, MeterUnit, Window};
+use super::cost::TokenUsage;
 
 /// A caller-actionable remedy attached to a terminal `AllGated` when no candidate
 /// has a timed retry (every candidate is health-locked terminally, over budget, or
@@ -113,7 +114,14 @@ pub enum GatewayError {
     /// an image to a host that ignores images, an over-window state or question, … Falls back
     /// whatever the trigger set, is never retryable, and is never recorded as an endpoint failure.
     #[error("adapter '{adapter}' cannot serve this input: {message}")]
-    InputRejected { adapter: String, message: String },
+    InputRejected {
+        adapter: String,
+        message: String,
+        /// Usage the host reported for a response the adapter then
+        /// rejected (gh#241 S3e). `None` when the rejection happened
+        /// before any response.
+        usage: Option<TokenUsage>,
+    },
 
     #[error("model '{model}' unavailable on adapter '{adapter}'")]
     ModelUnavailable { adapter: String, model: String },
@@ -662,8 +670,22 @@ mod tests {
     }
 
     #[test]
+    fn an_input_rejection_without_a_response_has_no_usage() {
+        let err = GatewayError::InputRejected {
+            adapter: "laya".into(),
+            message: "image input".into(),
+            usage: None,
+        };
+        let GatewayError::InputRejected { usage, .. } = &err else {
+            panic!("expected InputRejected, got {err:?}");
+        };
+        assert!(usage.is_none());
+    }
+
+    #[test]
     fn input_rejected_falls_back_whatever_the_trigger_set() {
         let err = GatewayError::InputRejected {
+            usage: None,
             adapter: "laya".into(),
             message: "image input".into(),
         };
@@ -675,6 +697,7 @@ mod tests {
     fn input_rejected_is_never_retryable() {
         assert!(
             !GatewayError::InputRejected {
+                usage: None,
                 adapter: "laya".into(),
                 message: "image input".into(),
             }
@@ -685,6 +708,7 @@ mod tests {
     #[test]
     fn input_rejected_display_names_adapter_and_message() {
         let text = GatewayError::InputRejected {
+            usage: None,
             adapter: "laya".into(),
             message: "image input".into(),
         }

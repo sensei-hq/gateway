@@ -952,6 +952,7 @@ mod tests {
     #[test]
     fn stream_error_code_names_input_rejected() {
         let err = GatewayError::InputRejected {
+            usage: None,
             adapter: "a".into(),
             message: "m".into(),
         };

@@ -807,7 +807,7 @@ mod cloud_tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, GatewayError::InputRejected { adapter, message }
+            matches!(&err, GatewayError::InputRejected { adapter, message, .. }
                 if adapter == "laya" && message.contains("does not read images")),
             "{err:?}"
         );
