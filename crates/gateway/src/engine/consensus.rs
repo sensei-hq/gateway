@@ -22,6 +22,25 @@ impl super::Gateway {
         spec: &crate::types::config::ConsensusConfig,
         input: &str,
     ) -> Result<crate::consensus::ConsensusResult, GatewayError> {
+        self.execute_consensus_inner(spec, input, None).await
+    }
+
+    /// The consensus body, optionally addressed by a caller request
+    /// (`caller`, gh#240 S8): when present, every leg's request inherits the
+    /// caller's credentials and policy via
+    /// [`InferenceRequest::inherit_caller_credentials`]. `None` (the
+    /// unaddressed entry point) leaves every leg exactly as before.
+    async fn execute_consensus_inner(
+        &self,
+        spec: &crate::types::config::ConsensusConfig,
+        input: &str,
+        caller: Option<&InferenceRequest>,
+    ) -> Result<crate::consensus::ConsensusResult, GatewayError> {
+        fn inherit(req: &mut InferenceRequest, caller: Option<&InferenceRequest>) {
+            if let Some(caller) = caller {
+                req.inherit_caller_credentials(caller);
+            }
+        }
         let cfg = self.config.read().await.clone();
 
         // Judge independence: the judge's family must differ from every debater's.
@@ -62,7 +81,9 @@ impl super::Gateway {
         }
 
         // 1. Debate — fan out the panel (this also forms + enforces distinctness).
-        let debate_req = crate::consensus::build_chat_request(spec.capability.clone(), input, None);
+        let mut debate_req =
+            crate::consensus::build_chat_request(spec.capability.clone(), input, None);
+        inherit(&mut debate_req, caller);
         let panel = self.execute_panel(&debate_req, &spec.panel).await?;
         if panel.slots.iter().all(|s| s.result.is_err()) {
             return Err(GatewayError::ProviderError {
@@ -79,6 +100,7 @@ impl super::Gateway {
             &debate_block,
             spec.synthesizer.system_prompt.clone(),
         );
+        inherit(&mut synth_req, caller);
         synth_req.chain = Some(spec.synthesizer.chain.clone());
         let synthesis = self.execute(&synth_req).await?;
         let synthesis_output = crate::consensus::text_of(&synthesis);
@@ -92,6 +114,7 @@ impl super::Gateway {
                 &judge_input,
                 judge.system_prompt.clone(),
             );
+            inherit(&mut judge_req, caller);
             judge_req.chain = Some(judge.chain.clone());
             let j = self.execute(&judge_req).await?;
             let jo = crate::consensus::text_of(&j);
@@ -100,8 +123,9 @@ impl super::Gateway {
             // Fan the synthesis out to the judge quorum; each member's persona
             // (system prompt) comes from its own slot (gh#18), and formation
             // enforces the quorum's own family-distinctness.
-            let quorum_req =
+            let mut quorum_req =
                 crate::consensus::build_chat_request(spec.capability.clone(), &judge_input, None);
+            inherit(&mut quorum_req, caller);
             let panel = self.execute_panel(&quorum_req, quorum).await?;
             (None, None, Some(panel))
         } else {
@@ -166,6 +190,7 @@ impl super::Gateway {
         let input = request_input_text(&request.payload).ok_or_else(|| {
             GatewayError::InvalidConfig("consensus request payload has no text input".to_string())
         })?;
-        self.execute_consensus(&spec, &input).await
+        self.execute_consensus_inner(&spec, &input, Some(request))
+            .await
     }
 }

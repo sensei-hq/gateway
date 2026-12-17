@@ -10906,7 +10906,7 @@ mod metrics_observability_tests {
 /// gh#204: spans around `execute` and each candidate attempt carry the
 /// caller's `correlation_id`, so a trace exporter can join span trees back
 /// to the `ExecutionTrace::request_id` the same value lands on.
-mod span_observability_tests {
+pub(crate) mod span_observability_tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -10922,9 +10922,10 @@ mod span_observability_tests {
     }
 
     #[derive(Clone, Default)]
-    struct SpanCapture {
+    pub(crate) struct SpanCapture {
         spans: Arc<std::sync::Mutex<HashMap<u64, CapturedSpan>>>,
         next_id: Arc<AtomicU64>,
+        events: Arc<std::sync::Mutex<Vec<HashMap<String, String>>>>,
     }
 
     /// Install a fresh capture as this thread's default subscriber, and return it
@@ -10938,7 +10939,7 @@ mod span_observability_tests {
     /// One always-alive `Dispatch` disarms the fast path for the whole install
     /// window (two live registrations force the registry path, which rebuilds
     /// interest against all live dispatchers on each `Dispatch::new`).
-    fn install_capture() -> (SpanCapture, tracing::subscriber::DefaultGuard) {
+    pub(crate) fn install_capture() -> (SpanCapture, tracing::subscriber::DefaultGuard) {
         static KEEPALIVE: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
         KEEPALIVE.get_or_init(|| tracing::Dispatch::new(SpanCapture::default()));
         let capture = SpanCapture::default();
@@ -10954,6 +10955,25 @@ mod span_observability_tests {
                 .values()
                 .find(|span| span.name == name)
                 .and_then(|span| span.fields.get(field).cloned())
+        }
+
+        /// Every span-field and event-field value captured, concatenated —
+        /// the text a leak would show up in (gh#240 S5).
+        pub(crate) fn all_fields_text(&self) -> String {
+            let mut text = String::new();
+            for span in self.spans.lock().unwrap().values() {
+                for value in span.fields.values() {
+                    text.push_str(value);
+                    text.push('\n');
+                }
+            }
+            for event in self.events.lock().unwrap().iter() {
+                for value in event.values() {
+                    text.push_str(value);
+                    text.push('\n');
+                }
+            }
+            text
         }
 
         fn names(&self) -> Vec<String> {
@@ -11019,7 +11039,11 @@ mod span_observability_tests {
 
         fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
 
-        fn event(&self, _event: &tracing::Event<'_>) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Fields(HashMap::new());
+            event.record(&mut fields);
+            self.events.lock().unwrap().push(fields.0);
+        }
 
         fn enter(&self, _span: &Id) {}
 

@@ -128,4 +128,31 @@ mod tests {
         assert_eq!(wire.code, "timeout");
         assert!(wire.message.contains("gpt-4o"));
     }
+
+    #[test]
+    fn serializing_a_wire_request_with_credentials_is_refused() {
+        let mut request = serde_json::from_value::<InferenceRequest>(serde_json::json!({
+            "capability": "text_chat",
+            "payload": {
+                "type": "chat",
+                "messages": [{"role": "user", "content": {"type": "text", "text": "hi"}}]
+            },
+            "credentials": {"openai": "sk-live-secret-value"}
+        }))
+        .expect("deserializing with credentials is fine; only serializing refuses");
+        request
+            .credentials
+            .insert("only".to_string(), "sk-live-secret-value".to_string());
+        let wire = WireRequest {
+            protocol_version: 1,
+            request,
+        };
+        let err =
+            serde_json::to_string(&wire).expect_err("a wire request with credentials refuses");
+        assert!(
+            err.to_string()
+                .contains("`credentials` is not serializable: InferenceRequest carries per-request credentials"),
+            "the refusal propagates through WireRequest: {err}"
+        );
+    }
 }

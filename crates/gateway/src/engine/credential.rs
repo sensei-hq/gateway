@@ -28,6 +28,9 @@ pub(super) struct AttemptAuth<'a> {
     /// The candidate's own config. Its `bearer_token` is what marks the router
     /// bearer-kind, whoever's credential the attempt presents.
     operator: &'a RouterConfig,
+    /// The caller's value for this router, when the source is `Caller`
+    /// (gh#240 S5): one of the secrets `sanitize` scrubs from adapter errors.
+    caller: Option<&'a str>,
 }
 
 impl<'a> AttemptAuth<'a> {
@@ -54,7 +57,7 @@ impl<'a> AttemptAuth<'a> {
         candidate: &'a SelectedModel,
     ) -> Result<Self, GatewayError> {
         let operator = &candidate.router_config;
-        let (cfg, source) = match request.credentials.get(&candidate.router) {
+        let (cfg, source, caller) = match request.credentials.get(&candidate.router) {
             Some(credential) => {
                 let mut cfg = operator.clone();
                 if cfg.bearer_token.is_some() {
@@ -64,7 +67,11 @@ impl<'a> AttemptAuth<'a> {
                     cfg.api_key = Some(credential.clone());
                 }
                 cfg.api_key_env = None;
-                (Cow::Owned(cfg), CredentialSource::Caller)
+                (
+                    Cow::Owned(cfg),
+                    CredentialSource::Caller,
+                    Some(credential.as_str()),
+                )
             }
             None if request.credential_policy
                 == crate::types::credential::CredentialPolicy::CallerOnly =>
@@ -81,12 +88,13 @@ impl<'a> AttemptAuth<'a> {
                     ),
                 });
             }
-            None => (Cow::Borrowed(operator), CredentialSource::Operator),
+            None => (Cow::Borrowed(operator), CredentialSource::Operator, None),
         };
         Ok(Self {
             cfg,
             source,
             operator,
+            caller,
         })
     }
 
@@ -122,22 +130,224 @@ impl<'a> AttemptAuth<'a> {
     }
 
     /// Applied to every error this attempt's dispatch returns, before anything
-    /// records, classifies or returns it.
+    /// records, classifies or returns it (gh#240 S5). Four steps, in order:
     ///
-    /// A 401 (`Authentication`) on a bearer-marked router (gh#36) is a stale
-    /// token, not a bad key: it becomes `TokenExpired`, so the recorders write
-    /// no lockout and the walk does not fall over. The consumer refreshes its
-    /// bearer and calls again. Every other error passes through unchanged.
+    /// 1. **Bearer downgrade:** a 401 (`Authentication`) on a bearer-marked
+    ///    router (gh#36) is a stale token, not a bad key: it becomes
+    ///    `TokenExpired`, so the recorders write no lockout and the walk does
+    ///    not fall over. The consumer refreshes its bearer and calls again.
+    /// 2. **Caller refusals:** on a caller attempt the provider's refusal
+    ///    body is replaced with a fixed message (401/402/403) — refusal
+    ///    bodies are where masked key fragments appear. Variant, status and
+    ///    403 classification are preserved.
+    /// 3. **Exact-value scrub:** every string field has the attempt's secrets
+    ///    (caller value and its bare `oauth:` token, plus the operator
+    ///    config's `bearer_token`, `api_key` and `api_key_env` value) replaced
+    ///    with `[REDACTED]`; a message containing a secret shorter than 8
+    ///    bytes is withheld whole, since replacing a short substring would
+    ///    mangle unrelated text.
+    /// 4. **Transport URLs:** a `Network` error whose URL contains a secret
+    ///    loses its URL (`without_url`), keeping the variant.
+    ///
+    /// Residual: a masked key fragment in a body that is not a 401, 402 or
+    /// 403 survives, because only exact values are scrubbed.
     pub(super) fn sanitize(&self, err: GatewayError) -> GatewayError {
-        match err {
+        // 1. Bearer downgrade.
+        let err = match err {
             GatewayError::Authentication { adapter, message }
                 if self.operator.bearer_token.is_some() =>
             {
                 GatewayError::TokenExpired { adapter, message }
             }
             other => other,
+        };
+        // 2. Caller refusal bodies become fixed messages.
+        let err = if self.source == CredentialSource::Caller {
+            self.fixed_caller_refusal(err)
+        } else {
+            err
+        };
+        // 3 + 4. Exact-value scrub and transport-URL stripping.
+        let secrets = self.secrets();
+        if secrets.is_empty() {
+            return err;
+        }
+        match err {
+            GatewayError::Authentication { adapter, message } => GatewayError::Authentication {
+                adapter: scrub_field(&adapter, &secrets, false),
+                message: scrub_field(&message, &secrets, true),
+            },
+            GatewayError::TokenExpired { adapter, message } => GatewayError::TokenExpired {
+                adapter: scrub_field(&adapter, &secrets, false),
+                message: scrub_field(&message, &secrets, true),
+            },
+            GatewayError::RateLimit {
+                adapter,
+                retry_after_ms,
+            } => GatewayError::RateLimit {
+                adapter: scrub_field(&adapter, &secrets, false),
+                retry_after_ms,
+            },
+            GatewayError::ProviderError {
+                adapter,
+                message,
+                status,
+            } => GatewayError::ProviderError {
+                adapter: scrub_field(&adapter, &secrets, false),
+                message: scrub_field(&message, &secrets, true),
+                status,
+            },
+            GatewayError::InputRejected { adapter, message } => GatewayError::InputRejected {
+                adapter: scrub_field(&adapter, &secrets, false),
+                message: scrub_field(&message, &secrets, true),
+            },
+            GatewayError::Unsupported { adapter, what } => GatewayError::Unsupported {
+                adapter: scrub_field(&adapter, &secrets, false),
+                what: scrub_field(&what, &secrets, true),
+            },
+            GatewayError::ModelUnavailable { adapter, model } => GatewayError::ModelUnavailable {
+                adapter: scrub_field(&adapter, &secrets, false),
+                model: scrub_field(&model, &secrets, false),
+            },
+            GatewayError::Timeout {
+                adapter,
+                model,
+                duration_ms,
+            } => GatewayError::Timeout {
+                adapter: scrub_field(&adapter, &secrets, false),
+                model: scrub_field(&model, &secrets, false),
+                duration_ms,
+            },
+            GatewayError::InvalidRequest { message } => GatewayError::InvalidRequest {
+                message: scrub_field(&message, &secrets, true),
+            },
+            GatewayError::InvalidConfig(message) => {
+                GatewayError::InvalidConfig(scrub_field(&message, &secrets, true))
+            }
+            GatewayError::Network(e) => {
+                let carries_secret = e
+                    .url()
+                    .is_some_and(|u| secrets.iter().any(|s| u.as_str().contains(s.as_str())));
+                if carries_secret {
+                    GatewayError::Network(e.without_url())
+                } else {
+                    GatewayError::Network(e)
+                }
+            }
+            other => other,
         }
     }
+
+    /// Step 2 of [`sanitize`](Self::sanitize): replace a caller attempt's
+    /// refusal body with the fixed message for its kind. The 403 wording
+    /// classifies identically to the original body under
+    /// `classify_403_body`, so classification is preserved.
+    fn fixed_caller_refusal(&self, err: GatewayError) -> GatewayError {
+        use crate::gates::lockout::LockReason;
+        const REJECTED: &str = "provider rejected the caller credential";
+        const CREDITS: &str = "provider refused the caller credential: credits exhausted";
+        match err {
+            GatewayError::Authentication { adapter, .. } => GatewayError::Authentication {
+                adapter,
+                message: REJECTED.to_string(),
+            },
+            GatewayError::TokenExpired { adapter, .. } => GatewayError::TokenExpired {
+                adapter,
+                message: REJECTED.to_string(),
+            },
+            GatewayError::ProviderError {
+                adapter,
+                status: Some(401),
+                ..
+            } => GatewayError::ProviderError {
+                adapter,
+                message: REJECTED.to_string(),
+                status: Some(401),
+            },
+            GatewayError::ProviderError {
+                adapter,
+                status: Some(402),
+                ..
+            } => GatewayError::ProviderError {
+                adapter,
+                message: CREDITS.to_string(),
+                status: Some(402),
+            },
+            GatewayError::ProviderError {
+                adapter,
+                message,
+                status: Some(403),
+            } => {
+                let fixed = match crate::gates::lockout::classify(&GatewayError::ProviderError {
+                    adapter: adapter.clone(),
+                    message: message.clone(),
+                    status: Some(403),
+                }) {
+                    Some(LockReason::CreditsExhausted) => CREDITS,
+                    Some(LockReason::QuotaExhausted) => {
+                        "provider refused the caller credential: quota exhausted"
+                    }
+                    _ => "provider refused the caller credential: forbidden",
+                };
+                GatewayError::ProviderError {
+                    adapter,
+                    message: fixed.to_string(),
+                    status: Some(403),
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// The exact secret values an error from this attempt must never carry:
+    /// the caller value (and its bare token when `oauth:`-marked) plus the
+    /// operator config's key slots — read from the original candidate
+    /// config, whose slots the caller attempt's clone had cleared.
+    /// Longest first, so a marked value is replaced before its bare token.
+    fn secrets(&self) -> Vec<String> {
+        let mut secrets: Vec<String> = Vec::new();
+        if let Some(caller) = self.caller {
+            secrets.push(caller.to_string());
+            if let Some(bare) = caller.strip_prefix(crate::types::credential::OAUTH_PREFIX) {
+                secrets.push(bare.to_string());
+            }
+        }
+        if let Some(v) = &self.operator.bearer_token {
+            secrets.push(v.clone());
+        }
+        if let Some(v) = &self.operator.api_key {
+            secrets.push(v.clone());
+        }
+        if let Some(var) = &self.operator.api_key_env
+            && let Ok(v) = std::env::var(var)
+        {
+            secrets.push(v);
+        }
+        secrets.retain(|s| !s.is_empty());
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        secrets.dedup();
+        secrets
+    }
+}
+
+/// Scrub one string field of an error (step 3 of
+/// [`AttemptAuth::sanitize`]). With `withhold_short` (message fields), a
+/// field containing a secret shorter than 8 bytes is withheld whole rather
+/// than substring-replaced.
+fn scrub_field(text: &str, secrets: &[String], withhold_short: bool) -> String {
+    if withhold_short
+        && secrets
+            .iter()
+            .filter(|s| s.len() < 8)
+            .any(|s| text.contains(s.as_str()))
+    {
+        return "[provider message withheld: it contained a credential]".to_string();
+    }
+    let mut out = text.to_string();
+    for secret in secrets.iter().filter(|s| s.len() >= 8) {
+        out = out.replace(secret.as_str(), "[REDACTED]");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -473,6 +683,347 @@ mod tests {
         assert!(
             matches!(refused, GatewayError::TokenExpired { .. }),
             "a 401 on the caller's bearer is still the refresh signal, got {refused}"
+        );
+    }
+
+    #[test]
+    fn sanitize_removes_the_exact_credential_from_every_message_field() {
+        let candidate = candidate(api_key_router());
+        let request = request_with_a_key_for(ROUTER);
+        let auth = resolved(&request, &candidate);
+        let key = caller_key();
+        let shown = format!("echo {key} end");
+
+        let cases: Vec<GatewayError> = vec![
+            GatewayError::Authentication {
+                adapter: ROUTER.into(),
+                message: shown.clone(),
+            },
+            GatewayError::TokenExpired {
+                adapter: ROUTER.into(),
+                message: shown.clone(),
+            },
+            GatewayError::ProviderError {
+                adapter: ROUTER.into(),
+                message: shown.clone(),
+                status: Some(500),
+            },
+            GatewayError::InputRejected {
+                adapter: ROUTER.into(),
+                message: shown.clone(),
+            },
+            GatewayError::Unsupported {
+                adapter: ROUTER.into(),
+                what: shown.clone(),
+            },
+            GatewayError::InvalidRequest {
+                message: shown.clone(),
+            },
+            GatewayError::InvalidConfig(shown.clone()),
+            GatewayError::ModelUnavailable {
+                adapter: ROUTER.into(),
+                model: shown.clone(),
+            },
+            GatewayError::Timeout {
+                adapter: ROUTER.into(),
+                model: shown.clone(),
+                duration_ms: 10,
+            },
+        ];
+        for err in cases {
+            let cleaned = auth.sanitize(err);
+            let rendered = format!("{cleaned:?} {cleaned}");
+            assert!(
+                !rendered.contains(&key),
+                "the exact credential is scrubbed from every message field: {rendered}"
+            );
+            assert!(
+                rendered.contains("[REDACTED]")
+                    || rendered.contains("provider rejected the caller credential"),
+                "a non-refusal message shows the scrub marker (refusals get the fixed message): {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_preserves_variant_and_status() {
+        let candidate = candidate(api_key_router());
+        let request = request_with_a_key_for(ROUTER);
+        let auth = resolved(&request, &candidate);
+
+        let cleaned = auth.sanitize(GatewayError::ProviderError {
+            adapter: ROUTER.into(),
+            message: "provider body".into(),
+            status: Some(503),
+        });
+        assert!(
+            matches!(
+                cleaned,
+                GatewayError::ProviderError {
+                    status: Some(503),
+                    ..
+                }
+            ),
+            "variant and status survive sanitizing: {cleaned}"
+        );
+
+        let cleaned = auth.sanitize(GatewayError::RateLimit {
+            adapter: ROUTER.into(),
+            retry_after_ms: Some(7000),
+        });
+        assert!(
+            matches!(
+                cleaned,
+                GatewayError::RateLimit {
+                    retry_after_ms: Some(7000),
+                    ..
+                }
+            ),
+            "a rate limit's deadline hint survives: {cleaned}"
+        );
+    }
+
+    #[test]
+    fn sanitize_replaces_a_caller_refusal_body_with_a_fixed_message() {
+        let candidate = candidate(api_key_router());
+        let request = request_with_a_key_for(ROUTER);
+        let auth = resolved(&request, &candidate);
+        let body = format!("provider body naming {}", caller_key());
+
+        for err in [
+            GatewayError::Authentication {
+                adapter: ROUTER.into(),
+                message: body.clone(),
+            },
+            GatewayError::TokenExpired {
+                adapter: ROUTER.into(),
+                message: body.clone(),
+            },
+            GatewayError::ProviderError {
+                adapter: ROUTER.into(),
+                message: body.clone(),
+                status: Some(401),
+            },
+        ] {
+            let cleaned = auth.sanitize(err);
+            let message = match &cleaned {
+                GatewayError::Authentication { message, .. }
+                | GatewayError::TokenExpired { message, .. }
+                | GatewayError::ProviderError { message, .. } => message.clone(),
+                other => panic!("expected a refusal variant, got {other}"),
+            };
+            assert_eq!(message, "provider rejected the caller credential");
+        }
+
+        let cleaned = auth.sanitize(GatewayError::ProviderError {
+            adapter: ROUTER.into(),
+            message: body.clone(),
+            status: Some(402),
+        });
+        assert!(
+            matches!(&cleaned, GatewayError::ProviderError { message, status: Some(402), .. } if message == "provider refused the caller credential: credits exhausted"),
+            "402 fixed message, status kept: {cleaned}"
+        );
+
+        for (provider_body, fixed) in [
+            (
+                "insufficient credits on this account",
+                "provider refused the caller credential: credits exhausted",
+            ),
+            (
+                "quota exceeded for this month",
+                "provider refused the caller credential: quota exhausted",
+            ),
+            (
+                "forbidden",
+                "provider refused the caller credential: forbidden",
+            ),
+        ] {
+            let cleaned = auth.sanitize(GatewayError::ProviderError {
+                adapter: ROUTER.into(),
+                message: provider_body.into(),
+                status: Some(403),
+            });
+            assert!(
+                matches!(&cleaned, GatewayError::ProviderError { message, status: Some(403), .. } if message == fixed),
+                "403 '{provider_body}' fixed message '{fixed}': {cleaned}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_preserves_the_classification_of_a_caller_403() {
+        let candidate = candidate(api_key_router());
+        let request = request_with_a_key_for(ROUTER);
+        let auth = resolved(&request, &candidate);
+
+        for provider_body in [
+            "insufficient credits on this account",
+            "quota exceeded for this month",
+            "forbidden",
+        ] {
+            let original = GatewayError::ProviderError {
+                adapter: ROUTER.into(),
+                message: provider_body.into(),
+                status: Some(403),
+            };
+            let before = crate::gates::lockout::classify(&original);
+            let cleaned = auth.sanitize(original);
+            assert_eq!(
+                crate::gates::lockout::classify(&cleaned),
+                before,
+                "classification preserved for body '{provider_body}'"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_keeps_a_caller_400_body_but_scrubs_the_key() {
+        let candidate = candidate(api_key_router());
+        let request = request_with_a_key_for(ROUTER);
+        let auth = resolved(&request, &candidate);
+
+        let cleaned = auth.sanitize(GatewayError::ProviderError {
+            adapter: ROUTER.into(),
+            message: format!("bad request near {} end", caller_key()),
+            status: Some(400),
+        });
+        assert!(
+            matches!(&cleaned, GatewayError::ProviderError { message, status: Some(400), .. } if message == "bad request near [REDACTED] end"),
+            "a 400 keeps its body with the exact key scrubbed: {cleaned}"
+        );
+    }
+
+    #[test]
+    fn sanitize_keeps_an_operator_401_body_but_scrubs_the_key() {
+        let candidate = candidate(api_key_router());
+        let request = chat_request();
+        let auth = resolved(&request, &candidate);
+
+        let cleaned = auth.sanitize(GatewayError::Authentication {
+            adapter: ROUTER.into(),
+            message: format!("denied for {}", operator_key()),
+        });
+        assert!(
+            matches!(&cleaned, GatewayError::Authentication { message, .. } if message == "denied for [REDACTED]"),
+            "an operator-key refusal keeps its body, exact key scrubbed: {cleaned}"
+        );
+    }
+
+    #[test]
+    fn sanitize_scrubs_the_bare_token_of_an_oauth_credential() {
+        let candidate = candidate(api_key_router());
+        let mut request = chat_request();
+        let bare = format!("sk-bare-{}", "0123456789abcdef");
+        request
+            .credentials
+            .insert(ROUTER.to_string(), format!("oauth:{bare}"));
+        let auth = resolved(&request, &candidate);
+
+        let cleaned = auth.sanitize(GatewayError::ProviderError {
+            adapter: ROUTER.into(),
+            message: format!("token {bare} and oauth:{bare} refused"),
+            status: Some(400),
+        });
+        let rendered = format!("{cleaned:?} {cleaned}");
+        assert!(
+            !rendered.contains(&bare),
+            "neither the bare token nor the oauth:-marked value survives: {rendered}"
+        );
+    }
+
+    #[test]
+    fn sanitize_scrubs_the_operators_key_on_a_caller_attempt() {
+        let candidate = candidate(api_key_router());
+        let request = request_with_a_key_for(ROUTER);
+        let auth = resolved(&request, &candidate);
+
+        let cleaned = auth.sanitize(GatewayError::ProviderError {
+            adapter: ROUTER.into(),
+            message: format!("saw operator key {} in an echo", operator_key()),
+            status: Some(400),
+        });
+        assert!(
+            matches!(&cleaned, GatewayError::ProviderError { message, .. } if message == "saw operator key [REDACTED] in an echo"),
+            "secrets come from the original candidate config, not the cleared clone: {cleaned}"
+        );
+    }
+
+    #[test]
+    fn sanitize_scrubs_a_key_resolved_from_api_key_env() {
+        const VAR: &str = OPERATOR_KEY_ENV;
+        let env_secret = format!("sk-env-{}", "0123456789abcdef");
+        // SAFETY: test-only; restored by removing the variable below. No
+        // other test reads VAR.
+        unsafe { std::env::set_var(VAR, &env_secret) };
+
+        let candidate = candidate(with_an_env_key(router(None, None)));
+        let request = request_with_a_key_for(ROUTER);
+        let auth = resolved(&request, &candidate);
+
+        let cleaned = auth.sanitize(GatewayError::ProviderError {
+            adapter: ROUTER.into(),
+            message: format!("env key {env_secret} refused"),
+            status: Some(400),
+        });
+        // SAFETY: test-only cleanup paired with the set above.
+        unsafe { std::env::remove_var(VAR) };
+
+        assert!(
+            matches!(&cleaned, GatewayError::ProviderError { message, .. } if message == "env key [REDACTED] refused"),
+            "the value api_key_env resolves to is a scrub secret: {cleaned}"
+        );
+    }
+
+    #[test]
+    fn sanitize_withholds_a_message_containing_a_short_secret() {
+        let candidate = candidate(router(Some("op1".to_string()), None));
+        let request = request_with_a_key_for(ROUTER);
+        let auth = resolved(&request, &candidate);
+
+        let cleaned = auth.sanitize(GatewayError::ProviderError {
+            adapter: ROUTER.into(),
+            message: "op1 failed upstream".into(),
+            status: Some(500),
+        });
+        assert!(
+            matches!(&cleaned, GatewayError::ProviderError { message, status: Some(500), .. } if message == "[provider message withheld: it contained a credential]"),
+            "a message containing a short secret is withheld whole: {cleaned}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sanitize_strips_the_url_from_a_network_error_that_carries_the_key_and_keeps_the_variant()
+     {
+        let candidate = candidate(api_key_router());
+        let request = request_with_a_key_for(ROUTER);
+        let auth = resolved(&request, &candidate);
+
+        let url = format!("http://127.0.0.1:1/chat?key={}", caller_key());
+        let raw = reqwest::Client::new()
+            .get(&url)
+            .send()
+            .await
+            .expect_err("a closed local port refuses");
+        let original = GatewayError::Network(raw);
+        let cleaned = auth.sanitize(original);
+
+        assert!(
+            matches!(cleaned, GatewayError::Network(_)),
+            "the variant is preserved: {cleaned}"
+        );
+        assert!(
+            !cleaned.to_string().contains(&caller_key()),
+            "the secret in the URL is gone: {cleaned}"
+        );
+        assert!(
+            !cleaned.should_trigger_fallback(&[]),
+            "fallback semantics are unchanged (Network never falls back)"
+        );
+        assert_eq!(
+            crate::engine::util::stream_error_code(&cleaned),
+            "network",
+            "the stream error code is unchanged"
         );
     }
 }

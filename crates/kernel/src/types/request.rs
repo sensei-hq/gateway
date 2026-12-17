@@ -712,7 +712,7 @@ pub struct CandidateRef {
     pub model: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct InferenceRequest {
     pub capability: Capability,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -798,6 +798,102 @@ pub struct InferenceRequest {
     /// `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<Uuid>,
+}
+
+impl InferenceRequest {
+    /// Inherit `request`'s per-caller credentials and credential policy
+    /// (gh#240 S8), and nothing else: compound paths (addressed consensus
+    /// legs) present the caller's credential, while `auth`, `budget`,
+    /// `session_id`, `project_id`, `correlation_id`, `timeout_ms` and
+    /// `routing` stay this request's own.
+    pub fn inherit_caller_credentials(&mut self, request: &InferenceRequest) {
+        self.credentials = request.credentials.clone();
+        self.credential_policy = request.credential_policy;
+    }
+}
+
+/// Manual `Serialize` (gh#240 S6): mirrors the derive's output exactly —
+/// same field order, same `skip_serializing_if` conditions — with one
+/// refusal: a request carrying per-request credentials cannot be serialized
+/// at all. Credentials are bearer secrets; serializing one would put the
+/// secret on a wire, a disk journal, or a metrics payload, and the refusal
+/// is structural (a custom serde error at the `credentials` arm), not a
+/// convention consumers must remember. Deserialization is unchanged, so a
+/// credential-free wire request still loads (`credentials` defaults empty).
+/// `WireRequest` wraps this type, so it refuses identically.
+impl Serialize for InferenceRequest {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::{Error as _, SerializeStruct as _};
+
+        let len = 3
+            + usize::from(self.model.is_some())
+            + usize::from(self.router.is_some())
+            + usize::from(self.chain.is_some())
+            + usize::from(self.budget.is_some())
+            + usize::from(self.auth.is_some())
+            + usize::from(self.panel.is_some())
+            + usize::from(self.consensus.is_some())
+            + usize::from(!self.credentials.is_empty())
+            + usize::from(!self.credential_policy.is_operator_fallback())
+            + usize::from(self.routing.is_some())
+            + usize::from(self.correlation_id.is_some())
+            + usize::from(self.timeout_ms.is_some())
+            + usize::from(self.session_id.is_some())
+            + usize::from(self.project_id.is_some());
+
+        let mut state = serializer.serialize_struct("InferenceRequest", len)?;
+        state.serialize_field("capability", &self.capability)?;
+        if self.model.is_some() {
+            state.serialize_field("model", &self.model)?;
+        }
+        if self.router.is_some() {
+            state.serialize_field("router", &self.router)?;
+        }
+        if self.chain.is_some() {
+            state.serialize_field("chain", &self.chain)?;
+        }
+        state.serialize_field("payload", &self.payload)?;
+        if self.budget.is_some() {
+            state.serialize_field("budget", &self.budget)?;
+        }
+        if self.auth.is_some() {
+            state.serialize_field("auth", &self.auth)?;
+        }
+        if self.panel.is_some() {
+            state.serialize_field("panel", &self.panel)?;
+        }
+        if self.consensus.is_some() {
+            state.serialize_field("consensus", &self.consensus)?;
+        }
+        state.serialize_field("allow_fallback", &self.allow_fallback)?;
+        if !self.credentials.is_empty() {
+            return Err(S::Error::custom(
+                "`credentials` is not serializable: InferenceRequest carries per-request credentials",
+            ));
+        }
+        if !self.credential_policy.is_operator_fallback() {
+            state.serialize_field("credential_policy", &self.credential_policy)?;
+        }
+        if self.routing.is_some() {
+            state.serialize_field("routing", &self.routing)?;
+        }
+        if self.correlation_id.is_some() {
+            state.serialize_field("correlation_id", &self.correlation_id)?;
+        }
+        if self.timeout_ms.is_some() {
+            state.serialize_field("timeout_ms", &self.timeout_ms)?;
+        }
+        if self.session_id.is_some() {
+            state.serialize_field("session_id", &self.session_id)?;
+        }
+        if self.project_id.is_some() {
+            state.serialize_field("project_id", &self.project_id)?;
+        }
+        state.end()
+    }
 }
 
 /// Custom `Debug` that never prints credential secret values — `credentials`
@@ -1196,6 +1292,114 @@ mod tests {
         );
         let back: InferenceRequest = serde_json::from_str(&wire).unwrap();
         assert_eq!(back.credential_policy, CredentialPolicy::OperatorFallback);
+    }
+
+    fn pin_request() -> InferenceRequest {
+        InferenceRequest {
+            capability: Capability::TextChat,
+            model: Some("claude-sonnet".to_string()),
+            router: None,
+            chain: None,
+            payload: Payload::Chat {
+                messages: vec![Message::text(MessageRole::User, "Hello")],
+                system: Some("You are helpful.".to_string()),
+                max_tokens: Some(1024),
+                temperature: Some(0.7),
+                tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
+                cacheable: false,
+                thinking: None,
+            },
+            budget: Some(1.0),
+            auth: None,
+            panel: None,
+            consensus: None,
+            allow_fallback: true,
+            credentials: Default::default(),
+            credential_policy: Default::default(),
+            routing: None,
+            correlation_id: None,
+            timeout_ms: None,
+            session_id: None,
+            project_id: None,
+        }
+    }
+
+    #[test]
+    fn serializing_a_request_with_credentials_is_refused() {
+        let mut request = pin_request();
+        request
+            .credentials
+            .insert("openai".to_string(), "sk-live-secret-value".to_string());
+        let err = serde_json::to_string(&request).expect_err("credentials refuse serialization");
+        assert!(
+            err.to_string()
+                .contains("`credentials` is not serializable: InferenceRequest carries per-request credentials"),
+            "refusal names the reason: {err}"
+        );
+        assert!(
+            !err.to_string().contains("sk-live-secret-value"),
+            "the refusal never echoes the credential: {err}"
+        );
+    }
+
+    #[test]
+    fn serializing_a_request_without_credentials_is_unchanged() {
+        let wire = serde_json::to_string(&pin_request()).unwrap();
+        assert_eq!(
+            wire,
+            r#"{"capability":"text_chat","model":"claude-sonnet","payload":{"type":"chat","messages":[{"role":"user","content":{"type":"text","text":"Hello"}}],"system":"You are helpful.","max_tokens":1024,"temperature":0.7},"budget":1.0,"allow_fallback":true}"#,
+            "the manual Serialize impl mirrors the derive output byte for byte"
+        );
+    }
+
+    #[test]
+    fn inherit_caller_credentials_copies_credentials_and_policy_and_nothing_else() {
+        let mut source = pin_request();
+        source
+            .credentials
+            .insert("openai".to_string(), "sk-live-secret-value".to_string());
+        source.credential_policy = CredentialPolicy::CallerOnly;
+        source.budget = Some(9.0);
+        source.timeout_ms = Some(1234);
+        source.correlation_id = Some("corr-source".to_string());
+        source.session_id = Some(uuid::Uuid::new_v4());
+        source.project_id = Some(uuid::Uuid::new_v4());
+
+        let mut target = pin_request();
+        target.budget = Some(1.0);
+        target.timeout_ms = None;
+        target.correlation_id = Some("corr-target".to_string());
+        let (budget, correlation) = (target.budget, target.correlation_id.clone());
+
+        target.inherit_caller_credentials(&source);
+
+        assert_eq!(target.credentials, source.credentials);
+        assert_eq!(target.credential_policy, CredentialPolicy::CallerOnly);
+        // Nothing else is inherited.
+        assert_eq!(target.budget, budget);
+        assert_eq!(target.timeout_ms, None);
+        assert_eq!(target.correlation_id, correlation);
+        assert_eq!(target.session_id, None);
+        assert_eq!(target.project_id, None);
+        assert!(target.auth.is_none(), "auth is not inherited");
+        assert_eq!(target.routing, None);
+    }
+
+    #[test]
+    fn serializing_a_caller_only_request_without_credentials_is_unimpeded() {
+        let mut request = pin_request();
+        request.credential_policy = CredentialPolicy::CallerOnly;
+        let wire =
+            serde_json::to_string(&request).expect("no credentials: policy alone serializes");
+        assert!(
+            wire.contains(r#""credential_policy":"caller_only""#),
+            "the policy travels without credentials: {wire}"
+        );
     }
 
     #[test]
