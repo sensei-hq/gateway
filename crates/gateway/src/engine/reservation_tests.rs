@@ -66,7 +66,7 @@ fn priced_actuals() -> UsageTotals {
         input_tokens: 1000,
         output_tokens: 500,
         total_tokens: 1500,
-        cost_usd_millis: 3,
+        cost_usd_micros: 3,
     }
 }
 
@@ -220,5 +220,68 @@ async fn a_failed_call_that_left_no_row_releases_its_reservation() {
     assert!(
         store.calls_for("noop").is_empty(),
         "a not-ready model records no row"
+    );
+}
+
+/// gh#241 S10: ten-thousandths of a cent per call must still trip a
+/// dollar cap — the fold sums charged micros, so $0.0004 calls against
+/// a 1-milli/day cap refuse within four calls (today each rounds to
+/// zero milli and the cap never engages).
+#[tokio::test]
+async fn a_loop_of_sub_milli_calls_trips_a_dollar_cap() {
+    let store = Arc::new(crate::store::InMemoryStore::default());
+    let mut config = priced_gateway_config();
+    // $0.0004 per call at the double's 1000-token input: input priced,
+    // output free.
+    let pricing = config
+        .models
+        .get_mut("priced")
+        .unwrap()
+        .pricing
+        .as_mut()
+        .unwrap();
+    pricing.input_per_1k = 0.0004;
+    pricing.output_per_1k = 0.0;
+    config.constraints.tiers.insert(
+        "free".to_string(),
+        TierConstraints {
+            quota: vec![QuotaLimit {
+                unit: MeterUnit::CostUsdMillis,
+                window: Window::Day,
+                limit: 1,
+            }],
+            per_capability: HashMap::new(),
+        },
+    );
+    config.constraints.default = None;
+    let gw = gw_from(config).with_store(store);
+    gw.adapters.register_chat(Arc::new(UsageAdapter)).await;
+
+    let subject = Uuid::new_v4();
+    let mut served = 0u32;
+    let mut refusal = None;
+    for _ in 0..8 {
+        let mut req = priced_chat_request();
+        req.session_id = Some(Uuid::new_v4());
+        req.auth = Some(AuthContext {
+            subject_id: subject,
+            tier: Some("free".to_string()),
+        });
+        match gw.execute(&req).await {
+            Ok(_) => served += 1,
+            Err(e) => {
+                refusal = Some(e);
+                break;
+            }
+        }
+    }
+    let err = refusal.expect("the cap must eventually refuse");
+    assert!(
+        matches!(err, GatewayError::QuotaExceeded { .. }),
+        "got {err:?}"
+    );
+    assert!(
+        served < 4,
+        "refused within four calls (served {served} first)"
     );
 }

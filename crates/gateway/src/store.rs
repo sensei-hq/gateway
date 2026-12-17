@@ -121,15 +121,16 @@ pub struct Reservation {
 }
 
 /// A subject's aggregated usage over a window, in the units the AUTH quota
-/// enforcer checks. Dollars are integer milli-USD (`cost_usd × 1000`, rounded)
-/// so quota counters stay integer while the f64 `Cost` USD path is untouched.
+/// enforcer checks. Dollars are integer micro-USD (gh#241 S10): each row
+/// contributes its charged amount, so sub-cent calls accumulate instead of
+/// rounding away per call.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageTotals {
     pub requests: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: u64,
-    pub cost_usd_millis: u64,
+    pub cost_usd_micros: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -309,7 +310,7 @@ fn fold_usage_since(
         totals.input_tokens += input;
         totals.output_tokens += output;
         totals.total_tokens += input + output;
-        totals.cost_usd_millis += (c.cost_usd.max(0.0) * 1000.0).round() as u64;
+        totals.cost_usd_micros += (c.cost_usd.max(0.0) * 1000.0).round() as u64;
     }
     totals
 }
@@ -371,7 +372,7 @@ impl GatewayStore for InMemoryStore {
             totals.input_tokens += input;
             totals.output_tokens += output;
             totals.total_tokens += input + output;
-            totals.cost_usd_millis += (c.cost_usd.max(0.0) * 1000.0).round() as u64;
+            totals.cost_usd_micros += (c.cost_usd.max(0.0) * 1000.0).round() as u64;
         }
         let mut result: Vec<(String, UsageTotals)> = map.into_iter().collect();
         result.sort_by(|a, b| a.0.cmp(&b.0)); // determinism: id order
@@ -857,7 +858,7 @@ mod tests {
         assert_eq!(usage.input_tokens, 200);
         assert_eq!(usage.output_tokens, 100);
         assert_eq!(usage.total_tokens, 300);
-        assert_eq!(usage.cost_usd_millis, 30); // round(0.01*1000)+round(0.02*1000)
+        assert_eq!(usage.cost_usd_micros, 30); // round(0.01*1000)+round(0.02*1000)
     }
 
     // 7c. Unknown subject aggregates to zero.
@@ -897,7 +898,7 @@ mod tests {
         let m1 = by_model.remove("m1").expect("m1 recorded in window");
         assert_eq!(m1.requests, 2);
         assert_eq!(m1.total_tokens, 300); // make_call: 100 in + 50 out per call
-        assert_eq!(m1.cost_usd_millis, 30);
+        assert_eq!(m1.cost_usd_micros, 30);
         let m2 = by_model.remove("m2").expect("m2 recorded in window");
         assert_eq!(m2.requests, 1);
         assert_eq!(m2.total_tokens, 150);
@@ -1004,5 +1005,73 @@ mod tests {
         let traces = store.get_traces_by_call(call_id).await.unwrap();
         assert_eq!(traces.len(), 2);
         assert!(traces.iter().all(|t| t.inference_call_id == Some(call_id)));
+    }
+
+    // gh#241 S10 — micro-dollar accounting: the fold sums each row's
+    // CHARGED micros, so sub-milli calls accumulate instead of rounding
+    // to zero per call.
+    #[tokio::test]
+    async fn sub_milli_calls_accumulate_instead_of_rounding_to_zero() {
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        let now = Utc::now();
+        for _ in 0..1000 {
+            let mut c = make_call(None, "m", 0.0000004, now);
+            c.subject_id = Some(subject);
+            store.insert_inference_call(&c).await.unwrap();
+        }
+        let usage = store
+            .get_usage_since(subject, now - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(usage.requests, 1000);
+        assert_eq!(usage.cost_usd_micros, 1000);
+    }
+
+    #[tokio::test]
+    async fn usage_sums_the_charged_amount_not_the_cost() {
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        let mut c = make_call(None, "m", 0.0, Utc::now());
+        c.subject_id = Some(subject);
+        c.charged_usd_micros = Some(5_000);
+        store.insert_inference_call(&c).await.unwrap();
+        let usage = store
+            .get_usage_since(subject, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(usage.cost_usd_micros, 5_000);
+    }
+
+    #[tokio::test]
+    async fn a_row_recorded_before_the_charged_column_is_charged_at_its_cost() {
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        let mut c = make_call(None, "m", 0.01, Utc::now());
+        c.subject_id = Some(subject);
+        // charged_usd_micros stays None (pre-column row).
+        store.insert_inference_call(&c).await.unwrap();
+        let usage = store
+            .get_usage_since(subject, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(usage.cost_usd_micros, 10_000);
+    }
+
+    #[tokio::test]
+    async fn charged_sums_saturate() {
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        for charged in [u64::MAX, 1] {
+            let mut c = make_call(None, "m", 0.0, Utc::now());
+            c.subject_id = Some(subject);
+            c.charged_usd_micros = Some(charged);
+            store.insert_inference_call(&c).await.unwrap();
+        }
+        let usage = store
+            .get_usage_since(subject, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(usage.cost_usd_micros, u64::MAX);
     }
 }

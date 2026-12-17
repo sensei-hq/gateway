@@ -273,7 +273,7 @@ pub(crate) fn usage_value(u: &UsageTotals, unit: MeterUnit) -> u64 {
         MeterUnit::InputTokens => u.input_tokens,
         MeterUnit::OutputTokens => u.output_tokens,
         MeterUnit::TotalTokens => u.total_tokens,
-        MeterUnit::CostUsdMillis => u.cost_usd_millis,
+        MeterUnit::CostUsdMillis => u.cost_usd_micros,
     }
 }
 
