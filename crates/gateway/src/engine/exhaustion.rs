@@ -50,7 +50,14 @@ pub(super) fn contribution_for(
     use crate::gates::lockout::classify;
     // SP-DEC-3 D5: decided before `classify`, which returns `None` for it and would
     // otherwise land it on `HardFailure` — a retryable fault it is not.
-    if matches!(err, GatewayError::InputRejected { .. }) {
+    // `StructuredOutputInvalid` (gh#239 S5) is defensive here: the engine
+    // raises it itself as a terminal rejection and it never arrives from
+    // an attempt, but a custom adapter returning one must not be read as
+    // a retryable hard fault either.
+    if matches!(
+        err,
+        GatewayError::InputRejected { .. } | GatewayError::StructuredOutputInvalid(_)
+    ) {
         return GateContribution::InputRejected;
     }
     match classify(err) {
