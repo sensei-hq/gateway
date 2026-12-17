@@ -1,38 +1,9 @@
 # docs/CHECKPOINT.md — current state (update per commit, overwrite, <40 lines)
 
-Slice: issue #156 AG-8 egress proxy — IMPLEMENTED, PR open, MERGE BLOCKED (handoff 2026-12-15).
-Branch `issue/156-egress-proxy`; PR #236 OPEN, MERGEABLE, no reviews.
-Done: per-sandbox CONNECT proxy (`EgressProxy`) + env steering; Linux deny-rest
-(landlock `ConnectTcp` to proxy port + TCP-only seccomp, child-hook self-test);
-macOS steering-only with NAMED direct-dial gap; fail-closed on setup failure;
-Deny/Any/ResourceCaps/fs untouched. Pushed; PR #236 created.
-CI on PR: 29 pass (incl. ubuntu build+test, fmt/clippy, CodeQL, coverage).
-Sole blocker: `build · test (macos-latest)`. Attempts 1–2 were cancelled by
-GitHub in the queue at exactly 15m0s (no runner, 0 steps) — infra queue
-timeout, not code. Attempt 3 was queued at handoff; this checkpoint push
-starts a fresh run on the new head.
-Merge block: repo ruleset refuses a plain merge while that check is
-incomplete. Repo auto-merge is disabled. `--admin` was NOT used; it needs
-the user's explicit authorization (asked 2026-12-15, unanswered at handoff).
-Local proof (this Mac, HEAD `49b2ecb`): every step of the CI macOS job in
-`.github/workflows/ci.yml` passes — build workspace, test `--features local`,
-build+test `--no-default-features`, test `--workspace` (exit codes verified
-on a clean rerun after freeing disk).
-Remaining: (1) get macos-latest green (rerun until GitHub assigns a runner)
-OR user-authorized admin merge; (2) merge PR #236; (3) verify issue #156
-CLOSED; (4) reset local to main.
-Next command: `gh pr checks 236 --watch`, then
-`gh pr merge 236 --merge --delete-branch` once green.
-Open questions: admin-merge authorization (user's call).
-Known-broken: none in code found. Infra: GitHub macOS queue cancels jobs
-waiting 15m with no runner. `/Volumes/Builds` was at 100Mi free; freed the
-16G `target/debug/incremental` cache (now ~12Gi free) — never plain
-`cargo clean` (deletes the target symlink); check `df` before big builds.
-Handoff note: the restarted `torii-gateway` daemon runs the OLD
-`~/.cargo/bin/torii-gateway` binary (2026-10-26). This repo is a library
-with no `torii-gateway` bin target, so #156 is NOT in the running daemon
-until the sensei/torii side bumps the dependency and reinstalls.
-Named enforcement limits: macOS direct-dial bypass (no Seatbelt port/host
-filter); Linux port-not-address precision (proxy port is loopback-only, so
-any other address on it is dead); CONNECT-only (plain-HTTP forward
-deferred); child-side DNS unavailable (UDP blocked, proxy resolves).
+Slice: #240 BYOK per-caller credentials (spec: docs/superpowers/specs/2026-12-15-gh240-byok-caller-credentials.md; sequencing beside it).
+Stack (4 branches, each off the previous): 1 feat/240-async-adapter-errors (S0) · 2 feat/240-credential-seam (S1,S1b,S2) · 3 feat/240-caller-policy (S3a,S3b,S3c,S3d,S4) · 4 feat/240-hardening (S5,S7,S6,S8).
+Done: S0 incl. throttled-poll waited out (9be58dd — owner decision point, spec §S0 amended endorses it) + cargo-doc repair 79b4f0d; S1 stream seam, S1b slot clearing, S2 attribution (credential_source on Attempt + InferenceCall). Branches 1–2 gated green 2026-12-16 at 412447f (fmt, clippy -D warnings, cargo doc -D warnings, workspace tests, gateway --no-default-features + --features local) and pushed; PRs stacked 1→main, 2→1.
+Remaining: branch 3 (S3a policy types, S3b selection gate, S3c guard+precedence+revocation, S3d validate_credentials, S4 uses_router_credential), then branch 4 (S5 sanitize, S7 health isolation, S6 serialize refusal, S8 consensus inheritance). Test-first, red+green per slice, hook on every commit.
+Next command: create feat/240-caller-policy off feat/240-credential-seam in this worktree; start S3a red commit.
+Open questions: S6 precondition Q4 — torii grep-verifiable locally, smith-platform not on this machine (confirm before S6, no other slice depends on it); Q13/Q14 sign-off (spec §9 defaults taken).
+Known-broken: none. Disk: never plain `cargo clean` (target is a symlink to /Volumes/Builds); check df before big builds.

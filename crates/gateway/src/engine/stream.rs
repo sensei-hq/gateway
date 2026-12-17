@@ -231,6 +231,16 @@ impl super::Gateway {
                 // never cooled/locked its router/endpoint.
                 let mut fail_error: Option<GatewayError> = None;
 
+                // What this attempt presents, resolved exactly as in `execute`
+                // (gh#240): the router's own credential, or the caller's in the
+                // slot the router's kind calls for. Resolved before anything
+                // can fail, as `execute` does, so that every row this
+                // candidate ends in names the same source a unary attempt
+                // would: `None` only when the attempt was refused before it
+                // had a credential.
+                let auth = super::credential::AttemptAuth::resolve(&request, candidate);
+                let credential_source = auth.as_ref().ok().map(|auth| auth.source());
+
                 match adapters.chat(&candidate.router).await {
                     None => {
                         fail_code = "no_adapter".to_string();
@@ -261,19 +271,17 @@ impl super::Gateway {
                             fail_error = Some(e);
                         }
                         Ok(chat_req) => {
-                            // Per-call credential override (see `execute`): tenant-aware
-                            // consumer injects the key; engine stays tenant-agnostic.
-                            let cfg_override;
-                            let cfg = match request.credentials.get(&candidate.router) {
-                                Some(key) => {
-                                    let mut c = candidate.router_config.clone();
-                                    c.api_key = Some(key.clone());
-                                    cfg_override = c;
-                                    &cfg_override
+                            // A 401 on a bearer-marked router comes back as
+                            // `TokenExpired` (gh#36), which neither locks nor
+                            // falls over.
+                            let opened = match auth {
+                                Ok(auth) => {
+                                    super::dispatch::dispatch_chat_stream(&*m, &auth, &chat_req)
+                                        .await
                                 }
-                                None => &candidate.router_config,
+                                Err(e) => Err(e),
                             };
-                            match m.chat_stream(cfg, &chat_req).await {
+                            match opened {
                                 Ok(s) => got_stream = Some(s),
                                 Err(e) => {
                                     fail_code = stream_error_code(&e);
@@ -479,6 +487,7 @@ impl super::Gateway {
                                     subject_id: request.auth.as_ref().map(|a| a.subject_id),
                                     tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
                                     run_id: None,
+                                    credential_source,
                                 });
                                 record_call_bounded(&store, failed_call.clone()).await;
                                 // The failed row was recorded (or nothing was
@@ -591,6 +600,7 @@ impl super::Gateway {
                         subject_id: request.auth.as_ref().map(|a| a.subject_id),
                         tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
                         run_id: None,
+                        credential_source,
                     });
                     // Before the `yield`, for the reason spelled out above the
                     // completion dispatch: a consumer that stops polling at the
@@ -743,6 +753,7 @@ impl super::Gateway {
                     subject_id: request.auth.as_ref().map(|a| a.subject_id),
                     tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
                     run_id: None,
+                    credential_source,
                 });
                 record_call_bounded(&store, exhausted_call.clone()).await;
                 // The exhaustion row was recorded (or nothing was — no

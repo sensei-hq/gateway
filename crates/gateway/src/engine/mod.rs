@@ -27,6 +27,7 @@ use crate::types::request::{InferenceRequest, InferenceResponse, StreamEvent};
 use crate::types::trace::AttemptStatus;
 
 mod consensus;
+mod credential;
 mod dispatch;
 mod execute;
 pub(crate) mod exhaustion;
@@ -1399,6 +1400,15 @@ pub(super) fn dispatch_outcome(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod credential_source_tests;
+
+#[cfg(test)]
+mod credential_tests;
+
+#[cfg(all(test, feature = "cloud"))]
+mod credential_wire_tests;
 
 #[cfg(test)]
 mod decision_tests;

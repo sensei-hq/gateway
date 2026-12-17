@@ -100,6 +100,37 @@ carries its own copy, so bump both together.
 
   A job that ends in a failure state, and a poll body that cannot be parsed, are not HTTP
   failures: they are still a `ProviderError` with no status.
+- **Fix, with a behaviour change: a stream presents a per-request credential the way a
+  unary call does.** `execute_stream` wrote an entry of `InferenceRequest.credentials` to
+  the attempt's `api_key` whatever the router, and never read a 401 as a stale bearer. On a
+  bearer-marked router (one with `RouterConfig.bearer_token` set, gh#36) that went wrong
+  twice, and `execute` already did both correctly:
+  - the caller's credential was not the one sent. An adapter reads `bearer_token` ahead of
+    `api_key`, so the stream went out on the operator's bearer while the caller's sat unused
+    in `api_key`. The credential is now written to `bearer_token`, so it is what is sent;
+  - a 401 before the first chunk was treated as a rejected key. It locked the endpoint until
+    `Gateway::clear_lockout`, skipped that router's other candidates, and switched the
+    stream to the next router or ended it in `Error { code: "all_gated" }`. It is now
+    `TokenExpired`: the stream ends in `Error { code: "token_expired" }`, nothing is locked
+    and no other candidate is tried. The consumer refreshes its bearer and calls again.
+
+  A router with no `bearer_token` streams as before, and nothing changes on `execute`. A
+  401 that arrives in a chunk after the stream has started is not covered: it still ends
+  the stream in `Error { code: "authentication" }` and locks the endpoint.
+- **Behaviour change for adapters of your own: an attempt on a caller's credential is
+  handed none of the operator's key slots.** When a request carries an entry in
+  `InferenceRequest.credentials` for the router, the `RouterConfig` the adapter is called
+  with for that attempt, on `execute` and `execute_stream`, holds the caller's value and no
+  operator key: `api_key_env` is `None`, and on a bearer-marked router, where the caller's
+  value is in `bearer_token`, `api_key` is `None` too. Those slots used to keep what the
+  operator configured. The shipped adapters send what they sent before: each reads the
+  slots through `cloud_providers::base::resolve_api_key`, in the order `bearer_token`,
+  `api_key`, `api_key_env`, which already stopped at the caller's value. An adapter that
+  reads `config.api_key` or `config.api_key_env` itself finds them empty on such an attempt
+  and can no longer send the operator's key with a caller's request. The router's own
+  config is not changed, and an attempt with no entry for its router is handed it as it
+  stands. `RouterConfig.headers` are passed as configured: a credential an operator keeps
+  in a router's `headers` is still sent on a caller's attempt.
 
 ### Cost attribution and caller caps (#241)
 
