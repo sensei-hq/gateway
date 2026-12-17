@@ -171,6 +171,7 @@ pub(super) fn ledger_row(a: &Attribution, facts: RowFacts<'_>) -> InferenceCall 
         fallback_sequence: facts.fallback_sequence,
         recorded_at: chrono::Utc::now(),
         subject_id: facts.request.auth.as_ref().map(|au| au.subject_id),
+        caller_id: None, // gh#241 S16 skeleton; wired in the green commit
         tier: facts.request.auth.as_ref().and_then(|au| au.tier.clone()),
         run_id: None,
         credential_source: facts.credential_source,

@@ -1467,6 +1467,8 @@ pub(super) fn authed(subject: Uuid, tier: Option<&str>) -> InferenceRequest {
     r.auth = Some(AuthContext {
         subject_id: subject,
         tier: tier.map(Into::into),
+
+        caller: None,
     });
     r
 }
@@ -1941,6 +1943,7 @@ async fn in_memory_holds_count_against_the_limit_until_released_or_committed() {
             run_id: None,
             credential_source: None,
             reservations: Vec::new(),
+            caller_id: None,
         })
         .await
         .unwrap();
@@ -7683,6 +7686,7 @@ pub(super) fn seed_request_call(subject: Uuid) -> crate::store::InferenceCall {
         run_id: None,
         credential_source: None,
         reservations: Vec::new(),
+        caller_id: None,
     }
 }
 
@@ -7767,6 +7771,7 @@ async fn subscription_quota_exhaustion_does_not_demote_or_lock() {
     req.auth = Some(AuthContext {
         subject_id: subject,
         tier: Some("free".to_string()),
+        caller: None,
     });
 
     // (a) The subscription hard stop surfaces as QuotaExceeded, NOT AllGated.
@@ -9475,6 +9480,8 @@ async fn a_consumer_that_stops_at_done_is_still_metered() {
     request.auth = Some(AuthContext {
         subject_id: subject,
         tier: None,
+
+        caller: None,
     });
 
     let mut stream = gw

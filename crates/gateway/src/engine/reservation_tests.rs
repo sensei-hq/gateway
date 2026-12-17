@@ -35,6 +35,8 @@ fn by(subject: Uuid, mut request: InferenceRequest) -> InferenceRequest {
     request.auth = Some(AuthContext {
         subject_id: subject,
         tier: None,
+
+        caller: None,
     });
     request
 }
@@ -266,6 +268,7 @@ async fn a_loop_of_sub_milli_calls_trips_a_dollar_cap() {
         req.auth = Some(AuthContext {
             subject_id: subject,
             tier: Some("free".to_string()),
+            caller: None,
         });
         match gw.execute(&req).await {
             Ok(_) => served += 1,
@@ -311,6 +314,7 @@ async fn a_quota_refusal_reports_the_key_and_what_the_call_asked_for() {
         req.auth = Some(AuthContext {
             subject_id: subject,
             tier: Some("free".to_string()),
+            caller: None,
         });
         req
     };
@@ -377,6 +381,7 @@ async fn a_dollar_limit_on_a_soft_store_is_refused() {
     req.auth = Some(AuthContext {
         subject_id: Uuid::new_v4(),
         tier: Some("free".to_string()),
+        caller: None,
     });
 
     let err = gw
@@ -432,6 +437,7 @@ async fn a_requests_limit_on_a_soft_store_still_works() {
     req.auth = Some(AuthContext {
         subject_id: Uuid::new_v4(),
         tier: Some("free".to_string()),
+        caller: None,
     });
     gw.execute(&req)
         .await
@@ -557,6 +563,7 @@ async fn a_call_whose_row_cannot_be_written_keeps_its_hold() {
         req.auth = Some(AuthContext {
             subject_id: subject,
             tier: Some("free".to_string()),
+            caller: None,
         });
         req
     };
@@ -685,6 +692,7 @@ fn authed_stream_request(subject: Uuid, session: Uuid) -> InferenceRequest {
     req.auth = Some(AuthContext {
         subject_id: subject,
         tier: Some("free".to_string()),
+        caller: None,
     });
     req
 }
@@ -833,6 +841,8 @@ async fn a_walk_ending_on_dead_router_skips_ends_its_hold_once() {
     req.auth = Some(AuthContext {
         subject_id: Uuid::new_v4(),
         tier: None,
+
+        caller: None,
     });
     let events = collect_stream(&gw, &req).await;
     assert!(
@@ -1011,6 +1021,7 @@ fn priced_authed(subject: Uuid) -> InferenceRequest {
     req.auth = Some(AuthContext {
         subject_id: subject,
         tier: Some("free".to_string()),
+        caller: None,
     });
     req
 }
@@ -1265,6 +1276,7 @@ async fn a_dollar_capped_call_skips_an_unpriced_candidate() {
         req.auth = Some(AuthContext {
             subject_id: Uuid::new_v4(),
             tier: Some("free".to_string()),
+            caller: None,
         });
         let resp = gw.execute(&req).await.expect("priced candidate serves");
         assert_eq!(resp.model.as_deref(), Some("priced"));
@@ -1321,6 +1333,7 @@ async fn a_dollar_capped_call_with_nothing_priced_is_gated_with_a_remedy() {
     req.auth = Some(AuthContext {
         subject_id: Uuid::new_v4(),
         tier: Some("free".to_string()),
+        caller: None,
     });
     match gw.execute(&req).await {
         Err(GatewayError::AllGated {
@@ -1371,6 +1384,7 @@ async fn an_unpriced_chain_is_still_served_under_a_requests_only_cap() {
     req.auth = Some(AuthContext {
         subject_id: Uuid::new_v4(),
         tier: Some("free".to_string()),
+        caller: None,
     });
     gw.execute(&req).await.expect("unpriced chain serves");
     assert_eq!(b_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1795,4 +1809,240 @@ async fn a_loop_of_dropped_streams_trips_a_dollar_cap() {
         matches!(refused, Some(GatewayError::QuotaExceeded { .. })),
         "then the cap refuses: {refused:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// gh#241 S16: per-caller caps with their own key
+// ---------------------------------------------------------------------------
+
+fn authed_with_caller(
+    subject: Uuid,
+    tier: Option<&str>,
+    caller: Option<(Uuid, Vec<QuotaLimit>)>,
+) -> InferenceRequest {
+    let mut req = priced_chat_request();
+    req.session_id = Some(Uuid::new_v4());
+    req.auth = Some(AuthContext {
+        subject_id: subject,
+        tier: tier.map(Into::into),
+        caller: caller.map(|(id, limits)| crate::types::request::CallerCaps { id, limits }),
+    });
+    req
+}
+
+#[tokio::test]
+async fn a_caller_cap_is_enforced_without_any_tier() {
+    let gw = gw_from(priced_gateway_config())
+        .with_store(Arc::new(crate::store::InMemoryStore::default()));
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: hits.clone(),
+        }))
+        .await;
+    let tenant = Uuid::new_v4();
+    let caller = Uuid::new_v4();
+    let mk = || authed_with_caller(tenant, None, Some((caller, requests_per_day(1))));
+    gw.execute(&mk())
+        .await
+        .expect("first call within caller cap");
+    let err = gw.execute(&mk()).await.expect_err("caller cap reached");
+    match err {
+        GatewayError::QuotaExceeded { subject, .. } => {
+            assert_eq!(subject, caller, "the refusal names the caller");
+        }
+        other => panic!("expected QuotaExceeded, got {other:?}"),
+    }
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn two_callers_in_one_tenant_have_independent_caps() {
+    let gw = gw_from(priced_gateway_config())
+        .with_store(Arc::new(crate::store::InMemoryStore::default()));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }))
+        .await;
+    let tenant = Uuid::new_v4();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let mk = |caller: Uuid| authed_with_caller(tenant, None, Some((caller, requests_per_day(1))));
+    gw.execute(&mk(a)).await.expect("A first");
+    gw.execute(&mk(a)).await.expect_err("A capped");
+    gw.execute(&mk(b)).await.expect("B has its own cap");
+    gw.execute(&mk(b)).await.expect_err("B capped");
+}
+
+#[tokio::test]
+async fn a_caller_cap_does_not_loosen_the_tenant_quota() {
+    let mut config = priced_gateway_config();
+    config.constraints.tiers.insert(
+        "free".to_string(),
+        TierConstraints {
+            quota: requests_per_day(5),
+            per_capability: HashMap::new(),
+        },
+    );
+    config.constraints.default = None;
+    let gw = gw_from(config).with_store(Arc::new(crate::store::InMemoryStore::default()));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }))
+        .await;
+    let tenant = Uuid::new_v4();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let mk = |caller: Uuid| {
+        authed_with_caller(tenant, Some("free"), Some((caller, requests_per_day(5))))
+    };
+    for caller in [a, b, a, b, a] {
+        gw.execute(&mk(caller)).await.expect("within tenant quota");
+    }
+    // Five tenant requests spent; the sixth caller cap (5 each) is
+    // nowhere near — the TENANT quota refuses it.
+    match gw.execute(&mk(b)).await {
+        Err(GatewayError::QuotaExceeded { subject, .. }) => {
+            assert_eq!(
+                subject, tenant,
+                "the tenant quota refused, not a caller cap"
+            );
+        }
+        other => panic!("expected tenant QuotaExceeded, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_caller_refusal_names_the_caller_and_releases_the_tenant_hold() {
+    let mut config = priced_gateway_config();
+    config.constraints.tiers.insert(
+        "free".to_string(),
+        TierConstraints {
+            quota: requests_per_day(1),
+            per_capability: HashMap::new(),
+        },
+    );
+    config.constraints.default = None;
+    let gw = gw_from(config).with_store(Arc::new(crate::store::InMemoryStore::default()));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }))
+        .await;
+    let tenant = Uuid::new_v4();
+    let capped_caller = Uuid::new_v4();
+    // A caller cap of zero requests: always refused, naming the caller.
+    let zero = vec![QuotaLimit {
+        unit: MeterUnit::Requests,
+        window: Window::Day,
+        limit: 0,
+    }];
+    match gw
+        .execute(&authed_with_caller(
+            tenant,
+            Some("free"),
+            Some((capped_caller, zero)),
+        ))
+        .await
+    {
+        Err(GatewayError::QuotaExceeded { subject, .. }) => {
+            assert_eq!(subject, capped_caller, "the refusal names the caller");
+        }
+        other => panic!("expected caller QuotaExceeded, got {other:?}"),
+    }
+    // The tenant hold taken before the caller refusal was released:
+    // a caller-free call under the tenant's 1/day quota still fits.
+    let mut req = priced_chat_request();
+    req.session_id = Some(Uuid::new_v4());
+    req.auth = Some(AuthContext {
+        subject_id: tenant,
+        tier: Some("free".to_string()),
+        caller: None,
+    });
+    gw.execute(&req)
+        .await
+        .expect("tenant hold was released on the caller refusal");
+}
+
+#[tokio::test]
+async fn a_row_records_both_the_subject_and_the_caller() {
+    use crate::store::GatewayStore as _;
+    let store = Arc::new(crate::store::InMemoryStore::default());
+    let gw = gw_from(priced_gateway_config()).with_store(store.clone());
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }))
+        .await;
+    let tenant = Uuid::new_v4();
+    let caller = Uuid::new_v4();
+    let session = Uuid::new_v4();
+    let mut req = authed_with_caller(tenant, None, Some((caller, requests_per_day(5))));
+    req.session_id = Some(session);
+    gw.execute(&req).await.expect("served");
+    let rows = store
+        .get_inference_calls_by_session(session)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].subject_id, Some(tenant));
+    assert_eq!(rows[0].caller_id, Some(caller));
+}
+
+#[tokio::test]
+async fn caller_limits_without_a_store_fail_closed() {
+    let gw = gw_from(priced_gateway_config());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: hits.clone(),
+        }))
+        .await;
+    let req = authed_with_caller(
+        Uuid::new_v4(),
+        None,
+        Some((Uuid::new_v4(), requests_per_day(5))),
+    );
+    let err = gw.execute(&req).await.expect_err("fail closed");
+    assert!(matches!(err, GatewayError::InvalidConfig(_)), "got {err:?}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn caller_limits_on_a_soft_store_are_refused() {
+    let soft: Arc<dyn crate::store::GatewayStore> = Arc::new(SoftOnlyStore(Arc::new(
+        crate::store::InMemoryStore::default(),
+    )));
+    let gw = gw_from(priced_gateway_config()).with_store(soft);
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: hits.clone(),
+        }))
+        .await;
+    let req = authed_with_caller(
+        Uuid::new_v4(),
+        None,
+        Some((Uuid::new_v4(), requests_per_day(5))),
+    );
+    let err = gw.execute(&req).await.expect_err("soft store refused");
+    assert!(
+        matches!(err, GatewayError::InvalidConfig(_)),
+        "execute: got {err:?}"
+    );
+    match gw.execute_stream(&req).await {
+        Err(e) => assert!(
+            matches!(e, GatewayError::InvalidConfig(_)),
+            "execute_stream: got {e:?}"
+        ),
+        Ok(_) => panic!("execute_stream: caller limits on a soft store must refuse"),
+    }
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

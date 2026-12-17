@@ -77,6 +77,10 @@ pub struct InferenceCall {
     /// this, or the value is dropped without an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_source: Option<CredentialSource>,
+    /// Per-caller metering key (`auth.caller.id`, gh#241 S16): the row
+    /// folds under this key as well as the subject's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_id: Option<Uuid>,
     /// How `cost_usd` was arrived at (gh#241 S6b). `None` on rows
     /// written before this field existed or built by a consumer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -645,6 +649,7 @@ mod tests {
             recorded_at,
             subject_id: None,
             tier: None,
+            caller_id: None,
             run_id: None,
             credential_source: None,
             reservations: Vec::new(),
@@ -1328,5 +1333,28 @@ mod tests {
             .reserve(subject, &deltas, &day_request_limit(1))
             .await
             .expect("past the configured TTL, inside the Day window");
+    }
+
+    #[tokio::test]
+    async fn usage_is_counted_for_the_subject_and_for_the_caller() {
+        // gh#241 S16: one row, two keys — the fold matches either id.
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        let caller = Uuid::new_v4();
+        let mut c = make_call(None, "m", 0.0, Utc::now());
+        c.subject_id = Some(subject);
+        c.caller_id = Some(caller);
+        store.insert_inference_call(&c).await.unwrap();
+
+        let as_subject = store
+            .get_usage_since(subject, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(as_subject.requests, 1);
+        let as_caller = store
+            .get_usage_since(caller, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(as_caller.requests, 1);
     }
 }
