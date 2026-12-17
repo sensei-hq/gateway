@@ -17,6 +17,7 @@ pub mod selection;
 pub mod skip_reason;
 pub mod store;
 pub mod strategy;
+pub(crate) mod structured;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub use kernel::types;
