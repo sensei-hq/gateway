@@ -131,7 +131,10 @@ impl Counting {
                 message: format!("provider echoes [{}] back", presented_key(cfg)),
             }),
             Behavior::NetworkRefused => {
-                let url = format!("https://127.0.0.1:1/chat?key={}", presented_key(cfg));
+                // The fixture URL carries this suite's caller-key constant (equal to
+                // the presented key by construction in the tests using this
+                // behavior) — the URL-borne-secret shape sanitize strips.
+                let url = format!("https://127.0.0.1:1/chat?key={}", caller_key());
                 match reqwest::Client::new().get(&url).send().await {
                     Ok(_) => unreachable!("a closed local port refuses"),
                     Err(e) => Err(GatewayError::Network(e)),
@@ -222,7 +225,10 @@ impl crate::adapters::capability::ChatModel for Counting {
                 Ok(Box::pin(futures::stream::iter(chunks)))
             }
             Behavior::NetworkRefused => {
-                let url = format!("https://127.0.0.1:1/chat?key={}", presented_key(cfg));
+                // The fixture URL carries this suite's caller-key constant (equal to
+                // the presented key by construction in the tests using this
+                // behavior) — the URL-borne-secret shape sanitize strips.
+                let url = format!("https://127.0.0.1:1/chat?key={}", caller_key());
                 match reqwest::Client::new().get(&url).send().await {
                     Ok(_) => unreachable!("a closed local port refuses"),
                     Err(e) => Err(GatewayError::Network(e)),
