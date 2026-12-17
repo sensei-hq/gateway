@@ -142,6 +142,8 @@ pub(super) struct RowFacts<'a> {
     pub duration_ms: u64,
     pub fallback_sequence: u8,
     pub credential_source: Option<CredentialSource>,
+    /// The reservation ids this row settles (gh#241 S13).
+    pub reservations: Vec<Uuid>,
 }
 
 /// The only place the engine builds an `InferenceCall` (gh#241 S6b):
@@ -172,6 +174,7 @@ pub(super) fn ledger_row(a: &Attribution, facts: RowFacts<'_>) -> InferenceCall 
         credential_source: facts.credential_source,
         cost_basis: Some(a.cost_basis),
         charged_usd_micros: Some(a.charged_usd_micros),
+        reservations: facts.reservations,
     }
 }
 

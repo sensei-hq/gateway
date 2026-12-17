@@ -87,6 +87,11 @@ pub struct InferenceCall {
     /// `cost_usd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charged_usd_micros: Option<u64>,
+    /// The reservations this row settles (gh#241 S13): inserting the
+    /// row ends each named hold, so a hold and its row can never both
+    /// count the same call. Empty on rows that settled nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reservations: Vec<Uuid>,
 }
 
 impl InferenceCall {
@@ -297,9 +302,13 @@ pub trait GatewayStore: Send + Sync {
 /// it pinned. Deliberately DELTA-shaped, not limit-shaped — a later
 /// reservation with a DIFFERENT limit set on the same window must still see
 /// this hold's capacity as taken.
+#[allow(dead_code)] // read by the S13 counting rule in the green commit
 struct HeldReservation {
     subject_id: Uuid,
     deltas: Vec<(MeterUnit, Window, u64)>,
+    /// When the hold was taken (gh#241 S13): a hold counts only until
+    /// `held_at + min(ttl, window)` for the limit being checked.
+    held_at: DateTime<Utc>,
 }
 
 #[derive(Default)]
@@ -308,9 +317,35 @@ pub struct InMemoryStore {
     traces: Mutex<Vec<StoredTrace>>,
     /// Live reservation holds, by reservation id. A hold lives between
     /// `reserve` and `commit`/`release` — normally one dispatch long.
-    /// Orphaned holds (a crash or a cancelled future between the two) stay
-    /// until the process ends; see the TTL+sweep seam on the trait.
+    /// Orphaned holds (a crash or a cancelled future between the two)
+    /// stop counting once they age out of their window (gh#241 S13).
     holds: Mutex<HashMap<Uuid, HeldReservation>>,
+    /// Optional hold TTL on top of the per-window expiry: a hold counts
+    /// until `held_at + min(ttl, window)`. `None` (default): a hold
+    /// counts until its window passes.
+    hold_ttl: Option<chrono::Duration>,
+}
+
+impl InMemoryStore {
+    /// Configure the hold TTL (gh#241 S13): past `held_at + ttl` a hold
+    /// stops counting even inside a long window.
+    pub fn with_hold_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.hold_ttl = Some(chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::MAX));
+        self
+    }
+
+    /// Test/conformance seam (gh#241 S13): age `subject`'s holds by
+    /// `by`, so expiry behaviour can be exercised without sleeping.
+    // PR-10 (S18) widens this gate to the conformance feature.
+    #[cfg(test)]
+    pub fn backdate_holds(&self, subject: Uuid, by: chrono::Duration) {
+        let mut holds = self.holds.lock().unwrap();
+        for h in holds.values_mut() {
+            if h.subject_id == subject {
+                h.held_at -= by;
+            }
+        }
+    }
 }
 
 /// One row's charged micro-USD (gh#241 S10): the charged amount the
@@ -491,6 +526,7 @@ impl GatewayStore for InMemoryStore {
             HeldReservation {
                 subject_id: subject,
                 deltas: deltas.to_vec(),
+                held_at: now,
             },
         );
         Ok(reservation)
@@ -581,6 +617,7 @@ mod tests {
             tier: None,
             run_id: None,
             credential_source: None,
+            reservations: Vec::new(),
         }
     }
 
@@ -1114,5 +1151,152 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(usage.cost_usd_micros, u64::MAX);
+    }
+
+    // gh#241 S13 — a hold is ended by the row that names it.
+    fn day_request_limit(limit: u64) -> Vec<QuotaLimit> {
+        vec![QuotaLimit {
+            unit: MeterUnit::Requests,
+            window: Window::Day,
+            limit,
+        }]
+    }
+
+    #[tokio::test]
+    async fn a_hold_that_is_never_ended_still_counts() {
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        let deltas = vec![(MeterUnit::Requests, Window::Day, 1)];
+        store
+            .reserve(subject, &deltas, &day_request_limit(1))
+            .await
+            .unwrap();
+        // Never committed, released, or named by a row: still held.
+        let err = store
+            .reserve(subject, &deltas, &day_request_limit(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, GatewayError::QuotaExceeded { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inserting_a_row_ends_the_holds_it_names() {
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        let deltas = vec![(MeterUnit::Requests, Window::Day, 1)];
+        let reservation = store
+            .reserve(subject, &deltas, &day_request_limit(2))
+            .await
+            .unwrap();
+        let mut row = make_call(None, "m", 0.0, Utc::now());
+        row.subject_id = Some(subject);
+        row.reservations = vec![reservation.id];
+        store.insert_inference_call(&row).await.unwrap();
+
+        // Usage is exactly the row, once — hold and row do not stack.
+        let usage = store
+            .get_usage_since(subject, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(usage.requests, 1);
+        // And the hold is gone: one more fits under the limit of 2
+        // (row 1 + delta 1), which a surviving hold would refuse.
+        store
+            .reserve(subject, &deltas, &day_request_limit(2))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn committing_after_the_row_landed_changes_nothing() {
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        let deltas = vec![(MeterUnit::Requests, Window::Day, 1)];
+        let reservation = store
+            .reserve(subject, &deltas, &day_request_limit(2))
+            .await
+            .unwrap();
+        let mut row = make_call(None, "m", 0.0, Utc::now());
+        row.subject_id = Some(subject);
+        row.reservations = vec![reservation.id];
+        store.insert_inference_call(&row).await.unwrap();
+        let before = store
+            .get_usage_since(subject, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+
+        // The engine's settled path ALSO calls commit after the row
+        // lands: idempotent, changes nothing.
+        store
+            .commit(&reservation, &UsageTotals::default())
+            .await
+            .unwrap();
+        let after = store
+            .get_usage_since(subject, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(before, after);
+        store
+            .reserve(subject, &deltas, &day_request_limit(2))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_hold_stops_counting_once_it_ages_out_of_its_window() {
+        let store = InMemoryStore::default();
+        let day_subject = Uuid::new_v4();
+        let month_subject = Uuid::new_v4();
+        let day_deltas = vec![(MeterUnit::Requests, Window::Day, 1)];
+        let month_deltas = vec![(MeterUnit::Requests, Window::Month, 1)];
+        let month_limit = vec![QuotaLimit {
+            unit: MeterUnit::Requests,
+            window: Window::Month,
+            limit: 1,
+        }];
+        store
+            .reserve(day_subject, &day_deltas, &day_request_limit(1))
+            .await
+            .unwrap();
+        store
+            .reserve(month_subject, &month_deltas, &month_limit)
+            .await
+            .unwrap();
+        store.backdate_holds(day_subject, Duration::hours(25));
+        store.backdate_holds(month_subject, Duration::hours(25));
+
+        // 25h is past the Day window: free again.
+        store
+            .reserve(day_subject, &day_deltas, &day_request_limit(1))
+            .await
+            .expect("day hold aged out");
+        // …but inside the Month window: still held.
+        let err = store
+            .reserve(month_subject, &month_deltas, &month_limit)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, GatewayError::QuotaExceeded { .. }),
+            "month hold still counts: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hold_past_the_configured_ttl_stops_counting() {
+        let store = InMemoryStore::default().with_hold_ttl(std::time::Duration::from_secs(3600));
+        let subject = Uuid::new_v4();
+        let deltas = vec![(MeterUnit::Requests, Window::Day, 1)];
+        store
+            .reserve(subject, &deltas, &day_request_limit(1))
+            .await
+            .unwrap();
+        store.backdate_holds(subject, Duration::hours(2));
+        store
+            .reserve(subject, &deltas, &day_request_limit(1))
+            .await
+            .expect("past the configured TTL, inside the Day window");
     }
 }

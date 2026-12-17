@@ -494,6 +494,7 @@ impl super::Gateway {
                                                 as u64,
                                             fallback_sequence: idx as u8,
                                             credential_source,
+                                            reservations: Vec::new(),
                                         },
                                     )
                                 });
@@ -596,6 +597,7 @@ impl super::Gateway {
                                 duration_ms: attempt_start.elapsed().as_millis() as u64,
                                 fallback_sequence: idx as u8,
                                 credential_source,
+                                reservations: Vec::new(),
                             },
                         )
                     });
@@ -774,6 +776,7 @@ impl super::Gateway {
                             duration_ms: attempt_start.elapsed().as_millis() as u64,
                             fallback_sequence: idx as u8,
                             credential_source,
+                            reservations: Vec::new(),
                         },
                     )
                 });

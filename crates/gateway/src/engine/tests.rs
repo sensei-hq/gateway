@@ -1940,6 +1940,7 @@ async fn in_memory_holds_count_against_the_limit_until_released_or_committed() {
             tier: None,
             run_id: None,
             credential_source: None,
+            reservations: Vec::new(),
         })
         .await
         .unwrap();
@@ -7681,6 +7682,7 @@ pub(super) fn seed_request_call(subject: Uuid) -> crate::store::InferenceCall {
         tier: Some("free".to_string()),
         run_id: None,
         credential_source: None,
+        reservations: Vec::new(),
     }
 }
 

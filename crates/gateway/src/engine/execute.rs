@@ -354,6 +354,7 @@ impl super::Gateway {
                     duration_ms: last.duration_ms,
                     fallback_sequence: last.sequence.saturating_sub(1),
                     credential_source: last.credential_source,
+                    reservations: Vec::new(),
                 },
             )),
             _ => None,
@@ -619,6 +620,7 @@ impl super::Gateway {
                         duration_ms,
                         fallback_sequence: sequence.saturating_sub(1),
                         credential_source,
+                        reservations: Vec::new(),
                     },
                 );
                 self.record_call(&call).await;

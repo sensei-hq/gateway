@@ -7,9 +7,10 @@
 //! beside `decision_tests.rs`, declared in `engine/mod.rs`.
 
 use super::tests::{
-    CountingOkAdapter, FakeProbe, FakeStreamer, QuotaCall, RecordingStore, SoftOnlyStore,
-    UsageAdapter, chat_request, collect_stream, gw_from, priced_chat_request,
-    priced_gateway_config, register_chat_err, requests_per_day, test_config_with_noop,
+    CountingOkAdapter, FakeProbe, FakeStreamFailer, FakeStreamer, QuotaCall, RecordingStore,
+    SoftOnlyStore, UsageAdapter, chat_model, chat_request, collect_stream, gw_from,
+    priced_chat_request, priced_gateway_config, register_chat_err, requests_per_day, router,
+    test_config_with_noop,
 };
 use super::*;
 use crate::types::config::{MeterUnit, TierConstraints, Window};
@@ -436,4 +437,427 @@ async fn a_requests_limit_on_a_soft_store_still_works() {
         .await
         .expect("requests cap on a soft store serves");
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------
+// gh#241 S13: settlement — a hold is ended by the row that names it
+// ---------------------------------------------------------------------------
+
+/// A store whose every row insert FAILS, delegating everything else to
+/// an inner [`crate::store::InMemoryStore`] (which holds reservations).
+struct FailingInsertStore {
+    inner: Arc<crate::store::InMemoryStore>,
+}
+
+#[async_trait::async_trait]
+impl crate::store::GatewayStore for FailingInsertStore {
+    fn enforces_hard_caps(&self) -> bool {
+        true
+    }
+    async fn insert_inference_call(
+        &self,
+        _call: &crate::store::InferenceCall,
+    ) -> Result<Uuid, GatewayError> {
+        Err(GatewayError::ProviderError {
+            adapter: "store".to_string(),
+            message: "insert failed".to_string(),
+            status: Some(500),
+        })
+    }
+    async fn get_inference_calls_by_session(
+        &self,
+        s: Uuid,
+    ) -> Result<Vec<crate::store::InferenceCall>, GatewayError> {
+        self.inner.get_inference_calls_by_session(s).await
+    }
+    async fn get_spend_since(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<f64, GatewayError> {
+        self.inner.get_spend_since(since).await
+    }
+    async fn get_spend_by_model_since(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<(String, f64)>, GatewayError> {
+        self.inner.get_spend_by_model_since(since).await
+    }
+    async fn get_usage_since(
+        &self,
+        subject: Uuid,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<crate::store::UsageTotals, GatewayError> {
+        self.inner.get_usage_since(subject, since).await
+    }
+    async fn reserve(
+        &self,
+        subject: Uuid,
+        deltas: &[(MeterUnit, Window, u64)],
+        limits: &[crate::types::config::QuotaLimit],
+    ) -> Result<crate::store::Reservation, GatewayError> {
+        self.inner.reserve(subject, deltas, limits).await
+    }
+    async fn commit(
+        &self,
+        r: &crate::store::Reservation,
+        actual: &crate::store::UsageTotals,
+    ) -> Result<(), GatewayError> {
+        self.inner.commit(r, actual).await
+    }
+    async fn release(&self, r: &crate::store::Reservation) -> Result<(), GatewayError> {
+        self.inner.release(r).await
+    }
+    async fn insert_execution_trace(
+        &self,
+        t: &crate::store::StoredTrace,
+    ) -> Result<Uuid, GatewayError> {
+        self.inner.insert_execution_trace(t).await
+    }
+    async fn get_execution_trace(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<crate::store::StoredTrace>, GatewayError> {
+        self.inner.get_execution_trace(id).await
+    }
+    async fn get_traces_by_call(
+        &self,
+        id: Uuid,
+    ) -> Result<Vec<crate::store::StoredTrace>, GatewayError> {
+        self.inner.get_traces_by_call(id).await
+    }
+}
+
+#[tokio::test]
+async fn a_call_whose_row_cannot_be_written_keeps_its_hold() {
+    let mut config = priced_gateway_config();
+    config.constraints.tiers.insert(
+        "free".to_string(),
+        TierConstraints {
+            quota: requests_per_day(1),
+            per_capability: HashMap::new(),
+        },
+    );
+    config.constraints.default = None;
+    let store: Arc<dyn crate::store::GatewayStore> = Arc::new(FailingInsertStore {
+        inner: Arc::new(crate::store::InMemoryStore::default()),
+    });
+    let gw = gw_from(config).with_store(store);
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: hits.clone(),
+        }))
+        .await;
+
+    let subject = Uuid::new_v4();
+    let mk = || {
+        let mut req = priced_chat_request();
+        req.session_id = Some(Uuid::new_v4());
+        req.auth = Some(AuthContext {
+            subject_id: subject,
+            tier: Some("free".to_string()),
+        });
+        req
+    };
+    // The call itself succeeds (metering is best-effort for the
+    // caller), but its row did not land — so its hold stays.
+    gw.execute(&mk()).await.expect("first call served");
+    let err = gw.execute(&mk()).await.expect_err("hold still counted");
+    assert!(
+        matches!(err, GatewayError::QuotaExceeded { .. }),
+        "got {err:?}"
+    );
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the refused call never reached the provider"
+    );
+}
+
+/// A store whose inserts stall far past the streaming write budget.
+/// `Hang` never lands a row; `LandLater` detaches the real insert (a
+/// buffered writer) and then stalls the CALL, so the row lands after
+/// the bounded write has already given up on it.
+struct StalledStore {
+    inner: Arc<crate::store::InMemoryStore>,
+    land_later: bool,
+}
+
+#[async_trait::async_trait]
+impl crate::store::GatewayStore for StalledStore {
+    fn enforces_hard_caps(&self) -> bool {
+        true
+    }
+    async fn insert_inference_call(
+        &self,
+        call: &crate::store::InferenceCall,
+    ) -> Result<Uuid, GatewayError> {
+        if self.land_later {
+            let inner = self.inner.clone();
+            let owned = call.clone();
+            tokio::spawn(async move {
+                let _ = inner.insert_inference_call(&owned).await;
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        self.inner.insert_inference_call(call).await
+    }
+    async fn get_inference_calls_by_session(
+        &self,
+        s: Uuid,
+    ) -> Result<Vec<crate::store::InferenceCall>, GatewayError> {
+        self.inner.get_inference_calls_by_session(s).await
+    }
+    async fn get_spend_since(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<f64, GatewayError> {
+        self.inner.get_spend_since(since).await
+    }
+    async fn get_spend_by_model_since(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<(String, f64)>, GatewayError> {
+        self.inner.get_spend_by_model_since(since).await
+    }
+    async fn get_usage_since(
+        &self,
+        subject: Uuid,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<crate::store::UsageTotals, GatewayError> {
+        self.inner.get_usage_since(subject, since).await
+    }
+    async fn reserve(
+        &self,
+        subject: Uuid,
+        deltas: &[(MeterUnit, Window, u64)],
+        limits: &[crate::types::config::QuotaLimit],
+    ) -> Result<crate::store::Reservation, GatewayError> {
+        self.inner.reserve(subject, deltas, limits).await
+    }
+    async fn commit(
+        &self,
+        r: &crate::store::Reservation,
+        actual: &crate::store::UsageTotals,
+    ) -> Result<(), GatewayError> {
+        self.inner.commit(r, actual).await
+    }
+    async fn release(&self, r: &crate::store::Reservation) -> Result<(), GatewayError> {
+        self.inner.release(r).await
+    }
+    async fn insert_execution_trace(
+        &self,
+        t: &crate::store::StoredTrace,
+    ) -> Result<Uuid, GatewayError> {
+        self.inner.insert_execution_trace(t).await
+    }
+    async fn get_execution_trace(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<crate::store::StoredTrace>, GatewayError> {
+        self.inner.get_execution_trace(id).await
+    }
+    async fn get_traces_by_call(
+        &self,
+        id: Uuid,
+    ) -> Result<Vec<crate::store::StoredTrace>, GatewayError> {
+        self.inner.get_traces_by_call(id).await
+    }
+}
+
+fn requests_capped_gateway(store: Arc<dyn crate::store::GatewayStore>) -> Gateway {
+    let mut config = priced_gateway_config();
+    config.constraints.tiers.insert(
+        "free".to_string(),
+        TierConstraints {
+            quota: requests_per_day(1),
+            per_capability: HashMap::new(),
+        },
+    );
+    config.constraints.default = None;
+    gw_from(config).with_store(store)
+}
+
+fn authed_stream_request(subject: Uuid, session: Uuid) -> InferenceRequest {
+    let mut req = priced_chat_request();
+    req.session_id = Some(session);
+    req.auth = Some(AuthContext {
+        subject_id: subject,
+        tier: Some("free".to_string()),
+    });
+    req
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_streamed_row_that_misses_its_write_budget_keeps_its_hold() {
+    let inner = Arc::new(crate::store::InMemoryStore::default());
+    let store: Arc<dyn crate::store::GatewayStore> = Arc::new(StalledStore {
+        inner: inner.clone(),
+        land_later: false,
+    });
+    let gw = requests_capped_gateway(store);
+    gw.adapters
+        .register_chat(Arc::new(FakeStreamer {
+            id: "priced".to_string(),
+        }))
+        .await;
+
+    let subject = Uuid::new_v4();
+    let req = authed_stream_request(subject, Uuid::new_v4());
+    let events = collect_stream(&gw, &req).await;
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Done { .. })),
+        "the stream still terminates: {events:?}"
+    );
+    // The bounded write gave up; the hold was left, not committed —
+    // the next call at the limit is refused by it.
+    let err = gw
+        .execute(&authed_stream_request(subject, Uuid::new_v4()))
+        .await
+        .expect_err("held reservation still counts");
+    assert!(
+        matches!(err, GatewayError::QuotaExceeded { .. }),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_that_lands_after_its_write_budget_is_counted_once() {
+    use crate::store::GatewayStore as _;
+    let inner = Arc::new(crate::store::InMemoryStore::default());
+    let store: Arc<dyn crate::store::GatewayStore> = Arc::new(StalledStore {
+        inner: inner.clone(),
+        land_later: true,
+    });
+    let gw = requests_capped_gateway(store);
+    gw.adapters
+        .register_chat(Arc::new(FakeStreamer {
+            id: "priced".to_string(),
+        }))
+        .await;
+
+    let subject = Uuid::new_v4();
+    let session = Uuid::new_v4();
+    let req = authed_stream_request(subject, session);
+    let events = collect_stream(&gw, &req).await;
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+    // Let the detached insert land.
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    let rows = inner
+        .get_inference_calls_by_session(session)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1, "the late row landed exactly once");
+    let usage = inner
+        .get_usage_since(subject, chrono::Utc::now() - chrono::Duration::hours(1))
+        .await
+        .expect("usage");
+    assert_eq!(usage.requests, 1, "charged once, not hold-plus-row");
+    // The hold is gone: a fresh reservation under a limit of 2 fits
+    // (row 1 + delta 1); a surviving hold would refuse it.
+    let deltas = vec![(MeterUnit::Requests, Window::Day, 1)];
+    let limits = requests_per_day(2);
+    inner
+        .reserve(subject, &deltas, &limits)
+        .await
+        .expect("hold ended by the landed row");
+}
+
+/// gh#241 S13: a streamed walk that ends with dead-router skips
+/// behind it still ends its hold exactly once. The spec names
+/// `a_walk_that_ends_on_a_dead_router_skip_releases_its_hold` for the
+/// post-loop terminal site (`stream.rs`, after the loop), but that
+/// site is unreachable by construction: a dead-router skip is always
+/// followed by the switch target's own attempt, and a terminal
+/// failure with no eligible successor returns through the in-loop
+/// exhaustion branch — so the loop never ends on a skip. The
+/// post-loop site still releases defensively (see `stream.rs`); this
+/// pins the reachable settlement: routed through two routers, both
+/// terminal, the same-router candidate skipped between them, the
+/// hold ends by the exhaustion row exactly once — no dangling
+/// reservation.
+#[tokio::test]
+async fn a_walk_ending_on_dead_router_skips_ends_its_hold_once() {
+    let store = Arc::new(RecordingStore::default());
+    let mut config = priced_gateway_config();
+    config.routers.insert("r1".to_string(), router(true));
+    config.routers.insert("r2".to_string(), router(true));
+    config
+        .models
+        .insert("m1".to_string(), chat_model("m1", "r1", "fam1"));
+    config
+        .models
+        .insert("m2".to_string(), chat_model("m2", "r1", "fam2"));
+    config
+        .models
+        .insert("m3".to_string(), chat_model("m3", "r2", "fam3"));
+    let entry = |model: &str, router: &str, priority: u8| crate::types::config::ChainEntry {
+        model: model.to_string(),
+        router: Some(router.to_string()),
+        api_model_id: None,
+        priority,
+        plane: Default::default(),
+    };
+    config.chains.insert(
+        "c".to_string(),
+        crate::types::config::FallbackChainConfig {
+            id: "c".to_string(),
+            capability: Capability::TextChat,
+            models: vec![
+                entry("m1", "r1", 1),
+                entry("m2", "r1", 2),
+                entry("m3", "r2", 3),
+            ],
+            fallback_triggers: vec![],
+        },
+    );
+    config.constraints.default = Some(TierConstraints {
+        quota: requests_per_day(5),
+        per_capability: HashMap::new(),
+    });
+    let gw = gw_from(config).with_store(store.clone() as Arc<dyn crate::store::GatewayStore>);
+    for r in ["r1", "r2"] {
+        gw.adapters
+            .register_chat(Arc::new(FakeStreamFailer {
+                id: r.to_string(),
+                status: 402,
+            }))
+            .await;
+    }
+
+    let mut req = chat_request();
+    req.chain = Some("c".to_string());
+    req.session_id = Some(Uuid::new_v4());
+    req.auth = Some(AuthContext {
+        subject_id: Uuid::new_v4(),
+        tier: None,
+    });
+    let events = collect_stream(&gw, &req).await;
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Error { .. })),
+        "terminal error: {events:?}"
+    );
+
+    let calls = store.quota_calls();
+    let reserves = calls
+        .iter()
+        .filter(|c| matches!(c, QuotaCall::Reserve { .. }))
+        .count();
+    let commits = calls
+        .iter()
+        .filter(|c| matches!(c, QuotaCall::Commit { .. }))
+        .count();
+    let releases = calls
+        .iter()
+        .filter(|c| matches!(c, QuotaCall::Release { .. }))
+        .count();
+    assert_eq!(reserves, 1);
+    assert_eq!(
+        commits + releases,
+        1,
+        "the hold is ended exactly once: {calls:?}"
+    );
+    assert_eq!(commits, 1, "ended by the exhaustion row: {calls:?}");
 }
