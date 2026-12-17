@@ -178,14 +178,49 @@ pub(super) fn ledger_row(a: &Attribution, facts: RowFacts<'_>) -> InferenceCall 
 /// Attach the attempted walk and its attribution to an exhaustion
 /// error (gh#241 S7): `AllAttemptsFailed` and `AllGated` carry both;
 /// any other error passes through unchanged.
-#[allow(dead_code)] // wired into execute by the S7 green commit
 pub(super) fn attach(
     err: GatewayError,
     attempts: Vec<Attempt>,
     a: Option<Box<Attribution>>,
 ) -> GatewayError {
-    let _ = (attempts, a);
-    err
+    match err {
+        GatewayError::AllAttemptsFailed {
+            attempts: count,
+            errors,
+            retryable,
+            ..
+        } => GatewayError::AllAttemptsFailed {
+            attempts: count,
+            errors,
+            attempts_detail: attempts,
+            retryable,
+            attribution: a,
+        },
+        GatewayError::AllGated {
+            resume_after,
+            skipped,
+            human_action,
+            ..
+        } => GatewayError::AllGated {
+            resume_after,
+            skipped,
+            human_action,
+            attempts_detail: attempts,
+            attribution: a,
+        },
+        other => other,
+    }
+}
+
+/// What the walk needs to attribute a failed call (gh#241 S7):
+/// captured at failure time, when the error (and its billing class)
+/// still exists — `Attempt` keeps only its rendered string.
+pub(super) struct FailureFacts {
+    pub outcome: Outcome,
+    pub usage: Option<TokenUsage>,
+    pub presumption: Option<f64>,
+    /// Charged micros from attempts before the failing one.
+    pub prior_charged_micros: u64,
 }
 
 #[cfg(test)]

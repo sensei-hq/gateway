@@ -157,6 +157,9 @@ impl super::Gateway {
         // into the terminal row's `charged_usd_micros`.
         let call_id = Uuid::new_v4();
         let mut prior_charged_micros: u64 = 0;
+        // The last failure's attribution inputs (gh#241 S7), captured
+        // where the error still exists; consumed at exhaustion.
+        let mut failure_facts: Option<super::attribution::FailureFacts> = None;
 
         for (sequence, candidate) in (1_u8..).zip(result.all_candidates.iter().take(max_attempts)) {
             if let Some(action) = dead_routers.get(&candidate.router) {
@@ -180,6 +183,7 @@ impl super::Gateway {
                     &mut contributions,
                     call_id,
                     &mut prior_charged_micros,
+                    &mut failure_facts,
                 )
                 .await
             {
@@ -300,40 +304,60 @@ impl super::Gateway {
         // withheld list is the only record of what the gates refused. Both lists
         // are the walk's own outcome, not a response's — an exhausted walk has no
         // response to read them from (see [`TraceOutcome`]).
-        let failed_call = attempts.last().map(|last| InferenceCall {
-            cost_basis: None,
-            charged_usd_micros: None,
-            id: Uuid::new_v4(),
-            session_id: request.session_id,
-            project_id: request.project_id,
-            capability: request.capability.clone(),
-            chain_id: request.chain.clone(),
-            adapter: last.adapter.clone(),
-            model: last.model.clone(),
-            api_model_id: Some(last.api_model_id.clone()),
-            input_tokens: last.tokens.as_ref().map(|u| u.input_tokens),
-            output_tokens: last.tokens.as_ref().map(|u| u.output_tokens),
-            cost_usd: last.cost.unwrap_or(0.0),
-            // The selection-time estimate of the last attempted candidate
-            // (gh#208): found by router+model; `None` when it was not a
-            // selected candidate (e.g. no adapter) or carried no estimate.
-            cost_estimated: result
+        // The failed call's attribution (gh#241 S7): the last
+        // attempted candidate, found by the existing router-and-model
+        // lookup, costed by the failure the walk captured. The row
+        // below is its projection, so `err.attribution()` exists
+        // exactly when a failed row was built.
+        let failed_attribution = attempts.last().and_then(|last| {
+            let candidate = result
                 .all_candidates
                 .iter()
-                .find(|c| c.router == last.adapter && c.model == last.model)
-                .and_then(|c| c.cost_estimate.as_ref())
-                .map(|e| e.estimated),
-            duration_ms: last.duration_ms,
-            status: CallStatus::Failed,
-            error_type: last.error.clone(),
-            fallback_sequence: last.sequence.saturating_sub(1),
-            recorded_at: Utc::now(),
-            subject_id: request.auth.as_ref().map(|a| a.subject_id),
-            tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
-            run_id: None,
-            // The last attempt's, as every other column of this row is.
-            credential_source: last.credential_source,
+                .find(|c| c.router == last.adapter && c.model == last.model)?;
+            let facts = failure_facts.as_ref();
+            let outcome = facts.map_or(
+                super::attribution::Outcome::Failed(super::attribution::Billing::NotBilled),
+                |f| f.outcome,
+            );
+            let presumption = facts.map_or_else(
+                || {
+                    super::util::hold_usd(
+                        candidate,
+                        super::util::estimate_input_tokens_pessimistic(&request.payload),
+                        None,
+                    )
+                },
+                |f| f.presumption,
+            );
+            let prior = facts.map_or(prior_charged_micros, |f| f.prior_charged_micros);
+            let mut attribution = Box::new(super::attribution::attribute(
+                call_id,
+                candidate,
+                &last.api_model_id,
+                facts
+                    .and_then(|f| f.usage.as_ref())
+                    .or(last.tokens.as_ref()),
+                outcome,
+                presumption,
+                prior,
+            ));
+            attribution.credential_source = last.credential_source;
+            Some(attribution)
         });
+        let failed_call = match (&failed_attribution, attempts.last()) {
+            (Some(attribution), Some(last)) => Some(super::attribution::ledger_row(
+                attribution,
+                super::attribution::RowFacts {
+                    request,
+                    status: CallStatus::Failed,
+                    error_type: last.error.clone(),
+                    duration_ms: last.duration_ms,
+                    fallback_sequence: last.sequence.saturating_sub(1),
+                    credential_source: last.credential_source,
+                },
+            )),
+            _ => None,
+        };
         if let Some(call) = &failed_call {
             self.record_call(call).await;
             self.record_trace(build_trace(
@@ -375,13 +399,22 @@ impl super::Gateway {
             .iter()
             .any(|c| matches!(c, super::exhaustion::GateContribution::HardFailure));
 
-        Err(gated.unwrap_or_else(|| GatewayError::AllAttemptsFailed {
-            attempts: attempts.len(),
-            errors,
-            attempts_detail: attempts,
-            retryable,
-            attribution: None,
-        }))
+        let attempt_count = attempts.len();
+        let err = match gated {
+            Some(g) => super::attribution::attach(g, attempts, failed_attribution),
+            None => super::attribution::attach(
+                GatewayError::AllAttemptsFailed {
+                    attempts: attempt_count,
+                    errors,
+                    attempts_detail: Vec::new(),
+                    retryable,
+                    attribution: None,
+                },
+                attempts,
+                failed_attribution,
+            ),
+        };
+        Err(err)
     }
 
     /// Run one per-attempt step of the fallback-chain walk against a single
@@ -397,7 +430,7 @@ impl super::Gateway {
     /// routing decision, which does not exist until the walk is over (see
     /// [`build_trace`]).
     #[tracing::instrument(
-        skip(self, request, candidate, attempts, contributions),
+        skip(self, request, candidate, attempts, contributions, call_id, prior_charged_micros, failure_facts),
         fields(
             sequence,
             router = %candidate.router,
@@ -416,6 +449,7 @@ impl super::Gateway {
         contributions: &mut Vec<super::exhaustion::GateContribution>,
         call_id: Uuid,
         prior_charged_micros: &mut u64,
+        failure_facts: &mut Option<super::attribution::FailureFacts>,
     ) -> StepOutcome {
         let start = Instant::now();
 
@@ -657,12 +691,20 @@ impl super::Gateway {
                     GatewayError::InputRejected { usage, .. } => usage.clone(),
                     _ => None,
                 };
+                let outcome =
+                    super::attribution::Outcome::Failed(super::attribution::billing_of(&err));
                 let (attempt_cost, _basis, attempt_charged) = super::attribution::cost_of(
                     candidate.model_config.pricing.as_ref(),
                     attempt_usage.as_ref(),
-                    super::attribution::Outcome::Failed(super::attribution::billing_of(&err)),
+                    outcome,
                     presumption,
                 );
+                *failure_facts = Some(super::attribution::FailureFacts {
+                    outcome,
+                    usage: attempt_usage.clone(),
+                    presumption,
+                    prior_charged_micros: *prior_charged_micros,
+                });
                 *prior_charged_micros = prior_charged_micros.saturating_add(attempt_charged);
 
                 attempts.push(Attempt {
