@@ -725,4 +725,19 @@ mod tests {
         );
         assert_eq!(response.attempts.last().unwrap().model, "llama3.1-local");
     }
+
+    #[test]
+    fn the_demo_local_model_is_free_not_unpriced() {
+        let catalog = demo_catalog();
+        let model = catalog
+            .models
+            .get("llama3.1-local")
+            .expect("the demo local model is in the catalog");
+        let pricing = model
+            .pricing
+            .as_ref()
+            .expect("llama3.1-local carries an explicit zero price, not None");
+        assert_eq!(pricing.input_per_1k, 0.0);
+        assert_eq!(pricing.output_per_1k, 0.0);
+    }
 }

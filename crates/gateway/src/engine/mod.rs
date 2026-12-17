@@ -1063,7 +1063,7 @@ impl Gateway {
         // it, the soft read-then-check for those that don't).
         let deltas: Vec<(MeterUnit, Window, u64)> = limits
             .iter()
-            .map(|l| (l.unit, l.window, call_estimate(l.unit, input_tokens)))
+            .map(|l| (l.unit, l.window, call_estimate(l.unit, input_tokens, 0)))
             .collect();
         let reservation = store.reserve(auth.subject_id, &deltas, &limits).await?;
         Ok(Some(reservation))

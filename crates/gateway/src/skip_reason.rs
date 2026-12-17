@@ -46,6 +46,12 @@ pub enum SkipReason {
     UnpricedModel {
         budget: f64,
     },
+    /// Withheld under a dollar cap (gh#241 S14): the candidate has no
+    /// pricing, so no hold can be computed for it and a dollar-capped
+    /// call must not start on it. Terminal like `UnpricedModel`, but
+    /// the remedy is narrower: declare the model's pricing (a zero
+    /// price for a genuinely free model), not a bigger budget.
+    UnpricedUnderCostCap,
     /// The candidate's context window cannot hold this request's estimated input.
     ///
     /// Carries both numbers because the remedy depends on the gap: a request slightly
@@ -101,6 +107,12 @@ impl std::fmt::Display for SkipReason {
                     "model has no pricing; cannot prove it fits budget {budget:.4}"
                 )
             }
+            SkipReason::UnpricedUnderCostCap => {
+                write!(
+                    f,
+                    "model has no pricing; cannot be held against a dollar cap"
+                )
+            }
             SkipReason::OverContextWindow { estimated, window } => {
                 write!(
                     f,
@@ -140,6 +152,7 @@ impl SkipReason {
             SkipReason::OverBudget { .. } | SkipReason::UnpricedModel { .. } => {
                 GateStatus::Terminal(HumanAction::RaiseBudget)
             }
+            SkipReason::UnpricedUnderCostCap => GateStatus::Terminal(HumanAction::DeclarePricing),
             // Terminal, not Timed: no deadline passes that makes a model's window
             // bigger. And not Structural either — the candidate is well configured, it
             // is this REQUEST that does not fit it. Structural skips contribute nothing

@@ -861,3 +861,676 @@ async fn a_walk_ending_on_dead_router_skips_ends_its_hold_once() {
     );
     assert_eq!(commits, 1, "ended by the exhaustion row: {calls:?}");
 }
+
+// ---------------------------------------------------------------------------
+// gh#241 S14: a dollar cap holds before dispatch
+// ---------------------------------------------------------------------------
+
+/// Blocks inside `chat` until released; counts entries so a test can
+/// observe how many calls are simultaneously in flight.
+struct GatedAdapter {
+    id: String,
+    entered: Arc<std::sync::atomic::AtomicUsize>,
+    released: Arc<std::sync::Mutex<bool>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl GatedAdapter {
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.notify.notify_waiters();
+    }
+}
+
+impl crate::adapters::capability::Model for GatedAdapter {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::adapters::capability::ChatModel for GatedAdapter {
+    async fn chat(
+        &self,
+        _cfg: &crate::types::config::RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+        self.entered
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        loop {
+            if *self.released.lock().unwrap() {
+                break;
+            }
+            self.notify.notified().await;
+        }
+        Ok(crate::types::io::ChatResponse {
+            content: Some("ok".to_string()),
+            tool_calls: Vec::new(),
+            usage: Some(TokenUsage {
+                input_tokens: 1000,
+                output_tokens: 500,
+                total_tokens: 1500,
+                ..TokenUsage::default()
+            }),
+            model: Some(self.id.clone()),
+            finish_reason: Some(crate::types::io::FinishReason::Stop),
+            degraded: false,
+        })
+    }
+}
+
+/// Sleeps past any request timeout used against it; reports no usage.
+struct SlowPricedAdapter;
+
+impl crate::adapters::capability::Model for SlowPricedAdapter {
+    fn id(&self) -> &str {
+        "priced"
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::adapters::capability::ChatModel for SlowPricedAdapter {
+    async fn chat(
+        &self,
+        _cfg: &crate::types::config::RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        Ok(crate::types::io::ChatResponse {
+            content: Some("slow".to_string()),
+            tool_calls: Vec::new(),
+            usage: None,
+            model: None,
+            finish_reason: None,
+            degraded: false,
+        })
+    }
+}
+
+/// Always rate-limited; counts calls.
+struct CountingRateLimitAdapter {
+    hits: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl crate::adapters::capability::Model for CountingRateLimitAdapter {
+    fn id(&self) -> &str {
+        "priced"
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::adapters::capability::ChatModel for CountingRateLimitAdapter {
+    async fn chat(
+        &self,
+        _cfg: &crate::types::config::RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+        self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(GatewayError::RateLimit {
+            adapter: "priced".to_string(),
+            retry_after_ms: None,
+        })
+    }
+}
+
+type TokenUsage = crate::types::cost::TokenUsage;
+
+/// The hold one priced call carries under `config` — computed through
+/// selection exactly as the engine computes it, so limits below are
+/// sized FROM the hold rather than guessed.
+fn priced_hold(gw: &Gateway, config: &GatewayConfig, req: &InferenceRequest) -> u64 {
+    let criteria = Gateway::selection_criteria_for(req);
+    let result = gw.selection_service(config).select_all(&criteria);
+    super::util::hold_cost_micros(
+        &result.all_candidates,
+        super::util::estimate_input_tokens_pessimistic(&req.payload),
+        None,
+    )
+}
+
+fn dollar_gateway(store: Arc<dyn crate::store::GatewayStore>, limit_millis: u64) -> Gateway {
+    let mut config = priced_gateway_config();
+    config.constraints.tiers.insert(
+        "free".to_string(),
+        TierConstraints {
+            quota: vec![QuotaLimit {
+                unit: MeterUnit::CostUsdMillis,
+                window: Window::Day,
+                limit: limit_millis,
+            }],
+            per_capability: HashMap::new(),
+        },
+    );
+    config.constraints.default = None;
+    gw_from(config).with_store(store)
+}
+
+fn priced_authed(subject: Uuid) -> InferenceRequest {
+    let mut req = priced_chat_request();
+    req.session_id = Some(Uuid::new_v4());
+    req.auth = Some(AuthContext {
+        subject_id: subject,
+        tier: Some("free".to_string()),
+    });
+    req
+}
+
+#[tokio::test]
+async fn a_dollar_cap_refuses_a_call_whose_hold_does_not_fit() {
+    let gw = dollar_gateway(Arc::new(crate::store::InMemoryStore::default()), 1);
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: hits.clone(),
+        }))
+        .await;
+    let subject = Uuid::new_v4();
+    let req = priced_authed(subject);
+    let hold = priced_hold(&gw, &gw.config.read().await.clone(), &req);
+    assert!(hold > 1000, "the hold alone busts a 1-milli cap: {hold}");
+
+    let err = gw.execute(&req).await.expect_err("hold does not fit");
+    match err {
+        GatewayError::QuotaExceeded {
+            unit, requested, ..
+        } => {
+            assert_eq!(unit, MeterUnit::CostUsdMillis);
+            assert_eq!(requested, hold, "requested IS the hold");
+        }
+        other => panic!("expected QuotaExceeded, got {other:?}"),
+    }
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "zero adapter calls"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_calls_cannot_jointly_overshoot_a_dollar_cap() {
+    let subject = Uuid::new_v4();
+    let probe = dollar_gateway(Arc::new(crate::store::InMemoryStore::default()), 1);
+    let hold = priced_hold(
+        &probe,
+        &probe.config.read().await.clone(),
+        &priced_authed(subject),
+    );
+    assert!(hold > 0);
+    // A cap that fits exactly five holds.
+    let limit_millis = (5 * hold).div_ceil(1000);
+    let gw = Arc::new(dollar_gateway(
+        Arc::new(crate::store::InMemoryStore::default()),
+        limit_millis,
+    ));
+    let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let released = Arc::new(std::sync::Mutex::new(false));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let gated = Arc::new(GatedAdapter {
+        id: "priced".to_string(),
+        entered: entered.clone(),
+        released: released.clone(),
+        notify: notify.clone(),
+    });
+    gw.adapters.register_chat(gated.clone()).await;
+
+    let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..20 {
+        let gw = gw.clone();
+        let refused = refused.clone();
+        handles.push(tokio::spawn(async move {
+            let req = priced_authed(subject);
+            if matches!(
+                gw.execute(&req).await,
+                Err(GatewayError::QuotaExceeded { .. })
+            ) {
+                refused.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+    }
+    // Wait until every task has either entered the adapter or been
+    // refused at reserve — while the five admitted are still in flight.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while entered.load(std::sync::atomic::Ordering::SeqCst)
+        + refused.load(std::sync::atomic::Ordering::SeqCst)
+        < 20
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "entered {} refused {} — tasks did not settle",
+            entered.load(std::sync::atomic::Ordering::SeqCst),
+            refused.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 5);
+    assert_eq!(refused.load(std::sync::atomic::Ordering::SeqCst), 15);
+    gated.release();
+    for h in handles {
+        h.await.expect("task joins");
+    }
+}
+
+#[tokio::test]
+async fn a_soft_store_would_overshoot_the_same_load() {
+    let mut config = priced_gateway_config();
+    config.constraints.tiers.insert(
+        "free".to_string(),
+        TierConstraints {
+            quota: requests_per_day(5),
+            per_capability: HashMap::new(),
+        },
+    );
+    config.constraints.default = None;
+    let soft: Arc<dyn crate::store::GatewayStore> = Arc::new(SoftOnlyStore(Arc::new(
+        crate::store::InMemoryStore::default(),
+    )));
+    let gw = Arc::new(gw_from(config).with_store(soft));
+    let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let released = Arc::new(std::sync::Mutex::new(false));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let gated = Arc::new(GatedAdapter {
+        id: "priced".to_string(),
+        entered: entered.clone(),
+        released: released.clone(),
+        notify: notify.clone(),
+    });
+    gw.adapters.register_chat(gated.clone()).await;
+
+    let subject = Uuid::new_v4();
+    let mut handles = Vec::new();
+    for _ in 0..20 {
+        let gw = gw.clone();
+        handles.push(tokio::spawn(async move {
+            let _ = gw.execute(&priced_authed(subject)).await;
+        }));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while entered.load(std::sync::atomic::Ordering::SeqCst) < 20 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "entered {} of 20",
+            entered.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        entered.load(std::sync::atomic::Ordering::SeqCst) > 5,
+        "the soft check admits past the limit under concurrency (negative control)"
+    );
+    gated.release();
+    for h in handles {
+        h.await.expect("task joins");
+    }
+}
+
+#[tokio::test]
+async fn a_committed_call_frees_the_unused_part_of_its_hold() {
+    let subject = Uuid::new_v4();
+    let probe = dollar_gateway(Arc::new(crate::store::InMemoryStore::default()), 1);
+    let hold = priced_hold(
+        &probe,
+        &probe.config.read().await.clone(),
+        &priced_authed(subject),
+    );
+    // UsageAdapter charges 2800 micros ($0.0028 at the priced rates);
+    // the limit admits one hold plus that actual, not two holds.
+    assert!(hold > 2800, "hold {hold} exceeds the actual charge");
+    let limit_millis = (hold + 2800).div_ceil(1000);
+    let gw = dollar_gateway(
+        Arc::new(crate::store::InMemoryStore::default()),
+        limit_millis,
+    );
+    gw.adapters.register_chat(Arc::new(UsageAdapter)).await;
+
+    gw.execute(&priced_authed(subject))
+        .await
+        .expect("first call fits its hold");
+    // If the unused part of the hold (hold − 2800) were not freed, this
+    // would refuse: used would still carry the full hold.
+    gw.execute(&priced_authed(subject))
+        .await
+        .expect("second call fits once the first hold settles at actuals");
+}
+
+fn unpriced_chain_config() -> GatewayConfig {
+    let mut config = priced_gateway_config();
+    config.routers.insert("brother".to_string(), router(true));
+    let mut bmodel = chat_model("bmodel", "brother", "bfam");
+    bmodel.pricing = None;
+    config.models.insert("bmodel".to_string(), bmodel);
+    config.chains.insert(
+        "c".to_string(),
+        crate::types::config::FallbackChainConfig {
+            id: "c".to_string(),
+            capability: Capability::TextChat,
+            models: vec![
+                crate::types::config::ChainEntry {
+                    model: "bmodel".to_string(),
+                    router: Some("brother".to_string()),
+                    api_model_id: None,
+                    priority: 1,
+                    plane: Default::default(),
+                },
+                crate::types::config::ChainEntry {
+                    model: "priced".to_string(),
+                    router: Some("priced".to_string()),
+                    api_model_id: None,
+                    priority: 2,
+                    plane: Default::default(),
+                },
+            ],
+            fallback_triggers: vec![],
+        },
+    );
+    config
+}
+
+#[tokio::test]
+async fn a_dollar_capped_call_skips_an_unpriced_candidate() {
+    use crate::store::GatewayStore as _;
+    let store = Arc::new(crate::store::InMemoryStore::default());
+    let mut config = unpriced_chain_config();
+    config.constraints.tiers.insert(
+        "free".to_string(),
+        TierConstraints {
+            quota: vec![QuotaLimit {
+                unit: MeterUnit::CostUsdMillis,
+                window: Window::Day,
+                limit: 1_000_000,
+            }],
+            per_capability: HashMap::new(),
+        },
+    );
+    config.constraints.default = None;
+    let gw = gw_from(config).with_store(store.clone());
+    let b_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "brother".to_string(),
+            hits: b_hits.clone(),
+        }))
+        .await;
+    gw.adapters.register_chat(Arc::new(UsageAdapter)).await;
+
+    // Twice: a withheld candidate stays withheld whatever its health
+    // state (cooling or not) — the outcome is the same.
+    for _ in 0..2 {
+        let mut req = priced_chat_request();
+        req.chain = Some("c".to_string());
+        req.model = None;
+        req.router = None;
+        req.session_id = Some(Uuid::new_v4());
+        req.auth = Some(AuthContext {
+            subject_id: Uuid::new_v4(),
+            tier: Some("free".to_string()),
+        });
+        let resp = gw.execute(&req).await.expect("priced candidate serves");
+        assert_eq!(resp.model.as_deref(), Some("priced"));
+        assert_eq!(
+            b_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the unpriced candidate is never attempted"
+        );
+        let call_id = resp.attribution.as_ref().expect("attribution").call_id;
+        let traces = store.get_traces_by_call(call_id).await.expect("trace");
+        assert_eq!(traces.len(), 1);
+        assert!(
+            traces[0]
+                .trace
+                .skipped
+                .iter()
+                .any(|s| s.model == "bmodel" && s.reason.contains("dollar cap")),
+            "B is in the skip list with the cost-cap reason: {:?}",
+            traces[0].trace.skipped
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_dollar_capped_call_with_nothing_priced_is_gated_with_a_remedy() {
+    let mut config = unpriced_chain_config();
+    config.chains.get_mut("c").unwrap().models.truncate(1);
+    config.constraints.tiers.insert(
+        "free".to_string(),
+        TierConstraints {
+            quota: vec![QuotaLimit {
+                unit: MeterUnit::CostUsdMillis,
+                window: Window::Day,
+                limit: 1_000_000,
+            }],
+            per_capability: HashMap::new(),
+        },
+    );
+    config.constraints.default = None;
+    let gw = gw_from(config).with_store(Arc::new(crate::store::InMemoryStore::default()));
+    let b_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "brother".to_string(),
+            hits: b_hits.clone(),
+        }))
+        .await;
+
+    let mut req = priced_chat_request();
+    req.chain = Some("c".to_string());
+    req.model = None;
+    req.router = None;
+    req.session_id = Some(Uuid::new_v4());
+    req.auth = Some(AuthContext {
+        subject_id: Uuid::new_v4(),
+        tier: Some("free".to_string()),
+    });
+    match gw.execute(&req).await {
+        Err(GatewayError::AllGated {
+            human_action,
+            skipped,
+            ..
+        }) => {
+            assert_eq!(
+                human_action,
+                Some(crate::types::error::HumanAction::DeclarePricing)
+            );
+            assert!(
+                skipped.iter().any(|s| s.contains("bmodel")),
+                "the skip text names the model: {skipped:?}"
+            );
+        }
+        other => panic!("expected AllGated with a remedy, got {other:?}"),
+    }
+    assert_eq!(b_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_unpriced_chain_is_still_served_under_a_requests_only_cap() {
+    let mut config = unpriced_chain_config();
+    config.chains.get_mut("c").unwrap().models.truncate(1);
+    config.constraints.tiers.insert(
+        "free".to_string(),
+        TierConstraints {
+            quota: requests_per_day(5),
+            per_capability: HashMap::new(),
+        },
+    );
+    config.constraints.default = None;
+    let gw = gw_from(config).with_store(Arc::new(crate::store::InMemoryStore::default()));
+    let b_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "brother".to_string(),
+            hits: b_hits.clone(),
+        }))
+        .await;
+
+    let mut req = priced_chat_request();
+    req.chain = Some("c".to_string());
+    req.model = None;
+    req.router = None;
+    req.session_id = Some(Uuid::new_v4());
+    req.auth = Some(AuthContext {
+        subject_id: Uuid::new_v4(),
+        tier: Some("free".to_string()),
+    });
+    gw.execute(&req).await.expect("unpriced chain serves");
+    assert_eq!(b_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_free_model_holds_nothing_against_a_dollar_cap() {
+    let mut config = priced_gateway_config();
+    let mut free = chat_model("free", "priced", "freefam");
+    free.pricing = Some(crate::types::config::ModelPricing {
+        input_per_1k: 0.0,
+        output_per_1k: 0.0,
+        per_request: None,
+        cached_input_per_1k: None,
+    });
+    config.models.insert("free".to_string(), free);
+    config.constraints.tiers.insert(
+        "free".to_string(),
+        TierConstraints {
+            quota: vec![QuotaLimit {
+                unit: MeterUnit::CostUsdMillis,
+                window: Window::Day,
+                limit: 1,
+            }],
+            per_capability: HashMap::new(),
+        },
+    );
+    config.constraints.default = None;
+    let gw = gw_from(config).with_store(Arc::new(crate::store::InMemoryStore::default()));
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: hits.clone(),
+        }))
+        .await;
+
+    let mut req = priced_authed(Uuid::new_v4());
+    req.model = Some("free".to_string());
+    gw.execute(&req).await.expect("a zero hold fits any cap");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_streamed_call_is_held_against_a_dollar_cap_before_its_first_chunk() {
+    let gw = dollar_gateway(Arc::new(crate::store::InMemoryStore::default()), 1);
+    gw.adapters.register_chat(Arc::new(UsageAdapter)).await;
+    let req = priced_authed(Uuid::new_v4());
+    match gw.execute_stream(&req).await {
+        Err(e) => assert!(
+            matches!(e, GatewayError::QuotaExceeded { .. }),
+            "refused at reserve, before any stream: {e:?}"
+        ),
+        Ok(_) => panic!("a hold that does not fit must refuse before the stream opens"),
+    }
+}
+
+#[tokio::test]
+async fn an_unmetered_call_is_charged_its_presumption_against_a_dollar_cap() {
+    let subject = Uuid::new_v4();
+    let probe = dollar_gateway(Arc::new(crate::store::InMemoryStore::default()), 1);
+    let hold = priced_hold(
+        &probe,
+        &probe.config.read().await.clone(),
+        &priced_authed(subject),
+    );
+    assert!(hold > 0);
+    // CountingOkAdapter reports no usage: each served call charges its
+    // presumption (the hold figure) instead of a priced actual.
+    let gw = dollar_gateway(Arc::new(crate::store::InMemoryStore::default()), 10);
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    gw.adapters
+        .register_chat(Arc::new(CountingOkAdapter {
+            id: "priced".to_string(),
+            hits: hits.clone(),
+        }))
+        .await;
+    let mut served = 0u64;
+    let mut err = None;
+    for _ in 0..6 {
+        match gw.execute(&priced_authed(subject)).await {
+            Ok(_) => served += 1,
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(served, 10_000 / hold, "each call charged its presumption");
+    assert!(
+        matches!(err, Some(GatewayError::QuotaExceeded { .. })),
+        "then the cap refuses: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_loop_of_timed_out_calls_trips_a_dollar_cap() {
+    let subject = Uuid::new_v4();
+    let probe = dollar_gateway(Arc::new(crate::store::InMemoryStore::default()), 1);
+    let hold = priced_hold(
+        &probe,
+        &probe.config.read().await.clone(),
+        &priced_authed(subject),
+    );
+    assert!(hold > 0);
+    let store = Arc::new(crate::store::InMemoryStore::default());
+    let mut timed_out = 0u64;
+    let mut refused = None;
+    for _ in 0..8 {
+        // Fresh gateway per call: a timeout may cool the endpoint, and
+        // this test is about the CHARGE, not the lockout.
+        let gw = dollar_gateway(store.clone(), 10);
+        gw.adapters.register_chat(Arc::new(SlowPricedAdapter)).await;
+        let mut req = priced_authed(subject);
+        req.timeout_ms = Some(50);
+        match gw.execute(&req).await {
+            Err(GatewayError::Timeout { .. }) => timed_out += 1,
+            Err(e) => {
+                refused = Some(e);
+                break;
+            }
+            Ok(_) => panic!("a 400ms adapter under a 50ms timeout must not answer"),
+        }
+    }
+    assert_eq!(
+        timed_out,
+        10_000 / hold,
+        "each timeout charged its presumption"
+    );
+    assert!(
+        matches!(refused, Some(GatewayError::QuotaExceeded { .. })),
+        "then the cap refuses: {refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limited_call_charges_nothing() {
+    let subject = Uuid::new_v4();
+    let store = Arc::new(crate::store::InMemoryStore::default());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for _ in 0..10 {
+        // Fresh gateway per call (a rate limit locks the endpoint in
+        // its own gateway); the shared store accumulates the charges —
+        // which must stay zero.
+        let gw = dollar_gateway(store.clone(), 1);
+        gw.adapters
+            .register_chat(Arc::new(CountingRateLimitAdapter { hits: hits.clone() }))
+            .await;
+        let err = gw
+            .execute(&priced_authed(subject))
+            .await
+            .expect_err("rate limited");
+        assert!(
+            !matches!(err, GatewayError::QuotaExceeded { .. }),
+            "a rate limit is never a quota refusal: {err:?}"
+        );
+    }
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        10,
+        "every call reached the provider: nothing was ever held against the cap"
+    );
+}

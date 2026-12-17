@@ -27,6 +27,10 @@ pub enum HumanAction {
     /// The request requires a caller credential and none was supplied for a
     /// candidate's router (gh#240).
     ProvideCredential,
+    /// Every candidate is unpriced under a dollar cap (gh#241 S14): no
+    /// waiting prices a model; the operator must declare pricing (or a
+    /// zero price, for a genuinely free model) for the serving model.
+    DeclarePricing,
 }
 
 /// The remedy as a sentence an operator can act on, because a `Debug`-rendered
@@ -46,6 +50,9 @@ impl std::fmt::Display for HumanAction {
                 "route to a model with a larger context window, or send less"
             }
             HumanAction::ProvideCredential => "supply the caller's provider credential",
+            HumanAction::DeclarePricing => {
+                "declare pricing for the serving model (a zero price for a genuinely free model)"
+            }
         })
     }
 }
