@@ -1540,3 +1540,261 @@ async fn a_rate_limited_call_charges_nothing() {
         "every call reached the provider: nothing was ever held against the cap"
     );
 }
+
+// ---------------------------------------------------------------------------
+// gh#241 S15: abandoned calls settle as rows
+// ---------------------------------------------------------------------------
+
+/// Yields one chunk, then never yields again — a stream the consumer
+/// abandons by dropping it mid-flight.
+struct GatedStreamer;
+
+impl crate::adapters::capability::Model for GatedStreamer {
+    fn id(&self) -> &str {
+        "priced"
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::adapters::capability::ChatModel for GatedStreamer {
+    async fn chat(
+        &self,
+        _cfg: &crate::types::config::RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+        Ok(crate::types::io::ChatResponse::default())
+    }
+
+    async fn chat_stream(
+        &self,
+        _cfg: &crate::types::config::RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<
+        std::pin::Pin<
+            Box<
+                dyn futures::Stream<Item = Result<crate::types::request::StreamChunk, GatewayError>>
+                    + Send,
+            >,
+        >,
+        GatewayError,
+    > {
+        use crate::types::request::StreamChunk;
+        use futures::StreamExt as _;
+        let first = Ok(StreamChunk {
+            content: "hello".to_string(),
+            finish_reason: None,
+            usage: None,
+            tool_calls: Vec::new(),
+        });
+        Ok(Box::pin(
+            futures::stream::iter(vec![first]).chain(futures::stream::pending()),
+        ))
+    }
+}
+
+async fn wait_for_abandoned_row(
+    store: &Arc<crate::store::InMemoryStore>,
+    session: Uuid,
+) -> crate::store::InferenceCall {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let rows = store
+            .get_inference_calls_by_session(session)
+            .await
+            .expect("rows");
+        if let Some(row) = rows
+            .iter()
+            .find(|r| r.error_type.as_deref() == Some("abandoned"))
+        {
+            return row.clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no abandoned row landed (rows: {rows:?})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_stream_dropped_mid_flight_is_recorded_and_charged() {
+    use futures::StreamExt as _;
+    let subject = Uuid::new_v4();
+    let probe = dollar_gateway(Arc::new(crate::store::InMemoryStore::default()), 1);
+    let hold = priced_hold(
+        &probe,
+        &probe.config.read().await.clone(),
+        &priced_authed(subject),
+    );
+    assert!(hold > 0);
+    // A cap that admits exactly one hold.
+    let store = Arc::new(crate::store::InMemoryStore::default());
+    let gw = dollar_gateway(store.clone(), hold.div_ceil(1000));
+    gw.adapters.register_chat(Arc::new(GatedStreamer)).await;
+
+    let session = Uuid::new_v4();
+    let mut req = priced_authed(subject);
+    req.session_id = Some(session);
+    let mut stream = gw.execute_stream(&req).await.expect("stream opens");
+    let first = stream.next().await.expect("first chunk");
+    assert!(matches!(first, StreamEvent::Chunk { .. }));
+    drop(stream);
+
+    let row = wait_for_abandoned_row(&store, session).await;
+    assert_eq!(row.status, crate::store::CallStatus::Failed);
+    assert_eq!(
+        row.cost_basis,
+        Some(crate::types::cost::CostBasis::Presumed),
+        "charged at the presumption, like any unmetered failure"
+    );
+    assert!(
+        row.cost_usd > 0.0,
+        "the presumption priced: {}",
+        row.cost_usd
+    );
+    assert_eq!(
+        row.charged_usd_micros,
+        Some(hold),
+        "the abandoned call is charged its hold figure"
+    );
+
+    // The hold is gone (settled by the row), and the charge counts:
+    // the next call's hold no longer fits the cap.
+    let err = gw
+        .execute(&priced_authed(subject))
+        .await
+        .expect_err("the abandoned charge still counts");
+    assert!(
+        matches!(err, GatewayError::QuotaExceeded { .. }),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_unary_call_is_recorded_and_charged() {
+    let subject = Uuid::new_v4();
+    let probe = dollar_gateway(Arc::new(crate::store::InMemoryStore::default()), 1);
+    let hold = priced_hold(
+        &probe,
+        &probe.config.read().await.clone(),
+        &priced_authed(subject),
+    );
+    assert!(hold > 0);
+    let store = Arc::new(crate::store::InMemoryStore::default());
+    let gw = Arc::new(dollar_gateway(store.clone(), hold.div_ceil(1000)));
+    let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let released = Arc::new(std::sync::Mutex::new(false));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    gw.adapters
+        .register_chat(Arc::new(GatedAdapter {
+            id: "priced".to_string(),
+            entered: entered.clone(),
+            released,
+            notify,
+        }))
+        .await;
+
+    let session = Uuid::new_v4();
+    let mut req = priced_authed(subject);
+    req.session_id = Some(session);
+    let task = {
+        let gw = gw.clone();
+        tokio::spawn(async move { gw.execute(&req).await })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while entered.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "adapter never entered"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    task.abort();
+    let _ = task.await;
+
+    let row = wait_for_abandoned_row(&store, session).await;
+    assert_eq!(row.status, crate::store::CallStatus::Failed);
+    assert_eq!(row.charged_usd_micros, Some(hold));
+
+    let err = gw
+        .execute(&priced_authed(subject))
+        .await
+        .expect_err("the cancelled call's charge counts");
+    assert!(
+        matches!(err, GatewayError::QuotaExceeded { .. }),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_consumer_that_stops_polling_at_done_is_not_recorded_twice() {
+    use crate::store::GatewayStore as _;
+    let store = Arc::new(crate::store::InMemoryStore::default());
+    let gw = dollar_gateway(store.clone(), 100_000);
+    gw.adapters
+        .register_chat(Arc::new(FakeStreamer {
+            id: "priced".to_string(),
+        }))
+        .await;
+    let session = Uuid::new_v4();
+    let mut req = priced_authed(Uuid::new_v4());
+    req.session_id = Some(session);
+    let events = collect_stream(&gw, &req).await;
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+    // collect_stream dropped the stream after Done; settlement in
+    // Drop must not add a second row.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let rows = store
+        .get_inference_calls_by_session(session)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1, "exactly one row: {rows:?}");
+    assert_eq!(rows[0].status, crate::store::CallStatus::Success);
+}
+
+#[tokio::test]
+async fn a_loop_of_dropped_streams_trips_a_dollar_cap() {
+    use futures::StreamExt as _;
+    let subject = Uuid::new_v4();
+    let probe = dollar_gateway(Arc::new(crate::store::InMemoryStore::default()), 1);
+    let hold = priced_hold(
+        &probe,
+        &probe.config.read().await.clone(),
+        &priced_authed(subject),
+    );
+    assert!(hold > 0);
+    let store = Arc::new(crate::store::InMemoryStore::default());
+    let gw = dollar_gateway(store.clone(), 10);
+    gw.adapters.register_chat(Arc::new(GatedStreamer)).await;
+
+    let mut dropped = 0u64;
+    let mut refused = None;
+    for _ in 0..6 {
+        let session = Uuid::new_v4();
+        let mut req = priced_authed(subject);
+        req.session_id = Some(session);
+        match gw.execute_stream(&req).await {
+            Ok(mut stream) => {
+                let _ = stream.next().await;
+                drop(stream);
+                // Serialize: let this abandonment settle before the
+                // next reservation reads usage.
+                let _row = wait_for_abandoned_row(&store, session).await;
+                dropped += 1;
+            }
+            Err(e) => {
+                refused = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        dropped,
+        10_000 / hold,
+        "each dropped stream charged its hold"
+    );
+    assert!(
+        matches!(refused, Some(GatewayError::QuotaExceeded { .. })),
+        "then the cap refuses: {refused:?}"
+    );
+}
