@@ -485,6 +485,48 @@ pub(super) fn usage_from_anthropic(usage: &AnthropicUsage) -> TokenUsage {
     }
 }
 
+/// Merge the `message_start` usage (input side) with the `message_delta`
+/// usage (output side) into the terminal chunk's usage (#241 S3b). A field
+/// the delta leaves at zero falls back to the start value — Anthropic's
+/// `message_delta` usage carries only `output_tokens` on the wire shape
+/// this adapter streams.
+fn merge_stream_usage(
+    start: Option<&AnthropicUsage>,
+    delta: Option<&AnthropicUsage>,
+) -> Option<TokenUsage> {
+    match (start, delta) {
+        (Some(s), Some(d)) => Some(usage_from_anthropic(&AnthropicUsage {
+            input_tokens: if d.input_tokens > 0 {
+                d.input_tokens
+            } else {
+                s.input_tokens
+            },
+            output_tokens: if d.output_tokens > 0 {
+                d.output_tokens
+            } else {
+                s.output_tokens
+            },
+            cache_creation_input_tokens: if d.cache_creation_input_tokens > 0 {
+                d.cache_creation_input_tokens
+            } else {
+                s.cache_creation_input_tokens
+            },
+            cache_read_input_tokens: if d.cache_read_input_tokens > 0 {
+                d.cache_read_input_tokens
+            } else {
+                s.cache_read_input_tokens
+            },
+            output_tokens_details: d
+                .output_tokens_details
+                .clone()
+                .or_else(|| s.output_tokens_details.clone()),
+        })),
+        (Some(s), None) => Some(usage_from_anthropic(s)),
+        (None, Some(d)) => Some(usage_from_anthropic(d)),
+        (None, None) => None,
+    }
+}
+
 /// Extract text from content blocks, joining all text blocks.
 pub(super) fn extract_text(content: &[ContentBlock]) -> String {
     content
@@ -600,7 +642,7 @@ fn process_sse_line(state: &mut AnthropicStreamState, line: &str) {
                 .as_ref()
                 .and_then(|d| d.stop_reason.clone())
                 .or_else(|| Some("end_turn".to_string()));
-            let usage = event.usage.as_ref().map(usage_from_anthropic);
+            let usage = merge_stream_usage(state.usage.as_ref(), event.usage.as_ref());
             let tool_calls: Vec<ToolCall> = std::mem::take(&mut state.tool_calls)
                 .into_values()
                 .filter_map(StreamingToolCall::finalize)
