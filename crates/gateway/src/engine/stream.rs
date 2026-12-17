@@ -451,6 +451,8 @@ impl super::Gateway {
                                 // reported on its last good chunk are tokens it
                                 // BILLS. This row is accounting.
                                 let failed_call = store.as_ref().map(|_| InferenceCall {
+                                    cost_basis: None,
+                                    charged_usd_micros: None,
                                     id: Uuid::new_v4(),
                                     session_id: request.session_id,
                                     project_id: request.project_id,
@@ -589,6 +591,8 @@ impl super::Gateway {
                     // Built before `tokens` moves into the event below.
                     // Best-effort: a store error never surfaces.
                     let call = store.as_ref().map(|_| InferenceCall {
+                        cost_basis: None,
+                        charged_usd_micros: None,
                         id: Uuid::new_v4(),
                         session_id: request.session_id,
                         project_id: request.project_id,
@@ -750,6 +754,8 @@ impl super::Gateway {
                 // us — the request may have been processed and billed before
                 // the stream could be established.
                 let exhausted_call = store.as_ref().map(|_| InferenceCall {
+                    cost_basis: None,
+                    charged_usd_micros: None,
                     id: Uuid::new_v4(),
                     session_id: request.session_id,
                     project_id: request.project_id,

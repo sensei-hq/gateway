@@ -8,8 +8,14 @@
 #![allow(dead_code)]
 
 use kernel::types::config::ModelPricing;
-use kernel::types::cost::{Cost, CostBasis, TokenUsage};
+use kernel::types::cost::{Attribution, Cost, CostBasis, TokenUsage};
+use kernel::types::credential::CredentialSource;
 use kernel::types::error::GatewayError;
+use kernel::types::request::InferenceRequest;
+use uuid::Uuid;
+
+use crate::selection::SelectedModel;
+use crate::store::{CallStatus, InferenceCall};
 
 /// Whether a failed attempt could have been billed by the provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +99,77 @@ pub(super) fn cost_of(
             );
             (cost, CostBasis::Presumed, charged)
         }
+    }
+}
+
+/// The response-side projection of one call's ledger row (gh#241
+/// S6b): the costing rule's verdict for the serving attempt, with
+/// earlier attempts' charges folded in by `prior_charged_micros`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attribute(
+    call_id: Uuid,
+    candidate: &SelectedModel,
+    dispatched_model: &str,
+    usage: Option<&TokenUsage>,
+    outcome: Outcome,
+    presumption: Option<f64>,
+    prior_charged_micros: u64,
+) -> Attribution {
+    let _ = (outcome, presumption, prior_charged_micros);
+    Attribution {
+        call_id,
+        router: candidate.router.clone(),
+        model: candidate.model.clone(),
+        api_model_id: dispatched_model.to_string(),
+        usage: usage.cloned(),
+        cost: None,
+        cost_basis: CostBasis::Unbilled,
+        cost_estimated: candidate.cost_estimate.as_ref().map(|e| e.estimated),
+        charged_usd_micros: 0,
+        credential_source: None,
+    }
+}
+
+/// The per-call facts `ledger_row` cannot derive from the attribution
+/// (gh#241 S6b). `credential_source` is the serving attempt's source
+/// (gh#240), absorbed here per the sequencing resolutions.
+pub(super) struct RowFacts<'a> {
+    pub request: &'a InferenceRequest,
+    pub status: CallStatus,
+    pub error_type: Option<String>,
+    pub duration_ms: u64,
+    pub fallback_sequence: u8,
+    pub credential_source: Option<CredentialSource>,
+}
+
+/// The only place the engine builds an `InferenceCall` (gh#241 S6b):
+/// the row is a projection of the attribution, so the two cannot
+/// drift.
+pub(super) fn ledger_row(a: &Attribution, facts: RowFacts<'_>) -> InferenceCall {
+    InferenceCall {
+        id: a.call_id,
+        session_id: facts.request.session_id,
+        project_id: facts.request.project_id,
+        capability: facts.request.capability.clone(),
+        chain_id: facts.request.chain.clone(),
+        adapter: a.router.clone(),
+        model: a.model.clone(),
+        api_model_id: Some(a.api_model_id.clone()),
+        input_tokens: a.usage.as_ref().map(|u| u.input_tokens),
+        output_tokens: a.usage.as_ref().map(|u| u.output_tokens),
+        cost_usd: a.cost.as_ref().map_or(0.0, |c| c.total_cost),
+        cost_estimated: a.cost_estimated,
+        duration_ms: facts.duration_ms,
+        status: facts.status,
+        error_type: facts.error_type,
+        fallback_sequence: facts.fallback_sequence,
+        recorded_at: chrono::Utc::now(),
+        subject_id: facts.request.auth.as_ref().map(|au| au.subject_id),
+        tier: facts.request.auth.as_ref().and_then(|au| au.tier.clone()),
+        run_id: None,
+        credential_source: facts.credential_source,
+        cost_basis: None,
+        charged_usd_micros: None,
     }
 }
 

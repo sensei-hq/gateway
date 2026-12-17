@@ -227,6 +227,12 @@ pub struct Attribution {
     /// Computed once by the engine, which writes the same figure on the
     /// call's ledger row.
     pub charged_usd_micros: u64,
+    /// Whose credential served the call (gh#240, absorbed here per
+    /// the sequencing resolutions): the consumer's wallet can choose
+    /// not to debit a call served on the caller's own key. `None`
+    /// when the attempt was refused before credential resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_source: Option<super::credential::CredentialSource>,
 }
 
 /// Round a micro-dollar figure up to an integer, ignoring float noise below
@@ -514,6 +520,7 @@ mod tests {
             reasoning_tokens: 150,
         };
         let full = Attribution {
+            credential_source: None,
             call_id: uuid::Uuid::new_v4(),
             router: "anthropic-direct".into(),
             model: "sonnet".into(),

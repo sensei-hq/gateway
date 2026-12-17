@@ -294,6 +294,8 @@ impl super::Gateway {
         // are the walk's own outcome, not a response's — an exhausted walk has no
         // response to read them from (see [`TraceOutcome`]).
         let failed_call = attempts.last().map(|last| InferenceCall {
+            cost_basis: None,
+            charged_usd_micros: None,
             id: Uuid::new_v4(),
             session_id: request.session_id,
             project_id: request.project_id,
@@ -557,6 +559,8 @@ impl super::Gateway {
                 // burn-rate/spend (and, on the AUTH track, quota) have data.
                 let usage = response.usage.as_ref();
                 let call = InferenceCall {
+                    cost_basis: None,
+                    charged_usd_micros: None,
                     id: Uuid::new_v4(),
                     session_id: request.session_id,
                     project_id: request.project_id,

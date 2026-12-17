@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::types::capability::Capability;
 use crate::types::config::{MeterUnit, QuotaLimit, Window};
+use crate::types::cost::CostBasis;
 use crate::types::credential::CredentialSource;
 use crate::types::error::GatewayError;
 use crate::types::trace::ExecutionTrace;
@@ -76,6 +77,27 @@ pub struct InferenceCall {
     /// this, or the value is dropped without an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_source: Option<CredentialSource>,
+    /// How `cost_usd` was arrived at (gh#241 S6b). `None` on rows
+    /// written before this field existed or built by a consumer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_basis: Option<CostBasis>,
+    /// What this row charges against dollar caps, in micro-USD, as
+    /// computed by the engine's costing rule. `None` on older rows;
+    /// [`InferenceCall::charged_micros`] then derives it from
+    /// `cost_usd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charged_usd_micros: Option<u64>,
+}
+
+impl InferenceCall {
+    /// `charged_usd_micros` when the engine wrote it, else
+    /// `usd_to_micros_ceil(cost_usd)` for a row that predates it.
+    pub fn charged_micros(&self) -> u64 {
+        match self.charged_usd_micros {
+            Some(charged) => charged,
+            None => kernel::types::cost::usd_to_micros_ceil(self.cost_usd),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,6 +516,8 @@ mod tests {
         recorded_at: DateTime<Utc>,
     ) -> InferenceCall {
         InferenceCall {
+            cost_basis: None,
+            charged_usd_micros: None,
             id: Uuid::new_v4(),
             session_id,
             project_id: None,
