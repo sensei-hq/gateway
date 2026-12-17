@@ -1297,7 +1297,9 @@ pub(super) async fn commit_quota(
         output_tokens: recorded.output_tokens.unwrap_or(0) as u64,
         total_tokens: recorded.input_tokens.unwrap_or(0) as u64
             + recorded.output_tokens.unwrap_or(0) as u64,
-        cost_usd_micros: (recorded.cost_usd.max(0.0) * 1000.0).round() as u64,
+        cost_usd_micros: recorded
+            .charged_usd_micros
+            .unwrap_or_else(|| kernel::types::cost::usd_to_micros_ceil(recorded.cost_usd.max(0.0))),
     };
     if let Err(e) = store.commit(r, &actual).await {
         tracing::warn!(error = %e, "failed to commit quota reservation (metering is best-effort)");

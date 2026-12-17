@@ -58,15 +58,14 @@ fn the_reserve(subject: Uuid, reservation: &Reservation) -> QuotaCall {
 }
 
 /// What the `priced` doubles report — 1000 tokens in and 500 out, at $0.0008
-/// and $0.004 per 1k — as the totals a commit carries: $0.0028, which is 3
-/// milli-dollars rounded.
+/// and $0.004 per 1k — as the totals a commit carries: $0.0028 = 2800 micros.
 fn priced_actuals() -> UsageTotals {
     UsageTotals {
         requests: 1,
         input_tokens: 1000,
         output_tokens: 500,
         total_tokens: 1500,
-        cost_usd_micros: 3,
+        cost_usd_micros: 2800,
     }
 }
 

@@ -130,6 +130,9 @@ pub struct UsageTotals {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: u64,
+    /// Micro-USD charged (gh#241 S10): the sum of each row's charged
+    /// amount, so sub-cent calls accumulate instead of rounding to
+    /// zero per call.
     pub cost_usd_micros: u64,
 }
 
@@ -222,7 +225,7 @@ pub trait GatewayStore: Send + Sync {
                 .filter(|(unit, window, _)| *unit == limit.unit && *window == limit.window)
                 .map(|(_, _, d)| *d)
                 .sum();
-            if used.saturating_add(delta) > limit.limit {
+            if used.saturating_add(delta) > crate::engine::util::limit_value(limit) {
                 return Err(GatewayError::QuotaExceeded {
                     unit: limit.unit,
                     window: limit.window,
@@ -291,6 +294,31 @@ pub struct InMemoryStore {
     holds: Mutex<HashMap<Uuid, HeldReservation>>,
 }
 
+/// One row's charged micro-USD (gh#241 S10): the charged amount the
+/// ledger recorded, or — for a row written before the charged column
+/// existed — its cost ceiled to micros. Summing the CHARGED amount (not
+/// a per-row rounding of `cost_usd`) is what lets a thousand
+/// sub-milli calls accumulate instead of each rounding to zero.
+fn call_charged_micros(c: &InferenceCall) -> u64 {
+    c.charged_usd_micros
+        .unwrap_or_else(|| kernel::types::cost::usd_to_micros_ceil(c.cost_usd.max(0.0)))
+}
+
+/// Fold one recorded call into `totals`. The ONE per-call fold:
+/// `fold_usage_since` and `get_usage_by_model_since` both read through
+/// here, so every usage view charges a row identically.
+fn add_call(totals: &mut UsageTotals, c: &InferenceCall) {
+    let input = c.input_tokens.unwrap_or(0) as u64;
+    let output = c.output_tokens.unwrap_or(0) as u64;
+    totals.requests += 1;
+    totals.input_tokens += input;
+    totals.output_tokens += output;
+    totals.total_tokens += input + output;
+    totals.cost_usd_micros = totals
+        .cost_usd_micros
+        .saturating_add(call_charged_micros(c));
+}
+
 /// Fold a subject's [`UsageTotals`] over the recorded calls since `since`.
 /// The ONE fold: `get_usage_since` and the `reserve` override both read
 /// through here, so a reservation checks exactly the usage reporting sees.
@@ -304,13 +332,7 @@ fn fold_usage_since(
         .iter()
         .filter(|c| c.subject_id == Some(subject_id) && c.recorded_at >= since)
     {
-        let input = c.input_tokens.unwrap_or(0) as u64;
-        let output = c.output_tokens.unwrap_or(0) as u64;
-        totals.requests += 1;
-        totals.input_tokens += input;
-        totals.output_tokens += output;
-        totals.total_tokens += input + output;
-        totals.cost_usd_micros += (c.cost_usd.max(0.0) * 1000.0).round() as u64;
+        add_call(&mut totals, c);
     }
     totals
 }
@@ -366,13 +388,7 @@ impl GatewayStore for InMemoryStore {
         let mut map: HashMap<String, UsageTotals> = HashMap::new();
         for c in calls.iter().filter(|c| c.recorded_at >= since) {
             let totals = map.entry(c.model.clone()).or_default();
-            let input = c.input_tokens.unwrap_or(0) as u64;
-            let output = c.output_tokens.unwrap_or(0) as u64;
-            totals.requests += 1;
-            totals.input_tokens += input;
-            totals.output_tokens += output;
-            totals.total_tokens += input + output;
-            totals.cost_usd_micros += (c.cost_usd.max(0.0) * 1000.0).round() as u64;
+            add_call(totals, c);
         }
         let mut result: Vec<(String, UsageTotals)> = map.into_iter().collect();
         result.sort_by(|a, b| a.0.cmp(&b.0)); // determinism: id order
@@ -431,7 +447,7 @@ impl GatewayStore for InMemoryStore {
                 .filter(|(unit, window, _)| *unit == limit.unit && *window == limit.window)
                 .map(|(_, _, d)| *d)
                 .sum();
-            if used.saturating_add(delta) > limit.limit {
+            if used.saturating_add(delta) > crate::engine::util::limit_value(limit) {
                 return Err(GatewayError::QuotaExceeded {
                     unit: limit.unit,
                     window: limit.window,
@@ -858,7 +874,7 @@ mod tests {
         assert_eq!(usage.input_tokens, 200);
         assert_eq!(usage.output_tokens, 100);
         assert_eq!(usage.total_tokens, 300);
-        assert_eq!(usage.cost_usd_micros, 30); // round(0.01*1000)+round(0.02*1000)
+        assert_eq!(usage.cost_usd_micros, 30_000); // $0.01 + $0.02 in micros (gh#241 S10)
     }
 
     // 7c. Unknown subject aggregates to zero.
@@ -898,7 +914,7 @@ mod tests {
         let m1 = by_model.remove("m1").expect("m1 recorded in window");
         assert_eq!(m1.requests, 2);
         assert_eq!(m1.total_tokens, 300); // make_call: 100 in + 50 out per call
-        assert_eq!(m1.cost_usd_micros, 30);
+        assert_eq!(m1.cost_usd_micros, 30_000);
         let m2 = by_model.remove("m2").expect("m2 recorded in window");
         assert_eq!(m2.requests, 1);
         assert_eq!(m2.total_tokens, 150);

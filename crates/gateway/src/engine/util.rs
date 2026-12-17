@@ -267,6 +267,17 @@ pub(crate) fn window_start(now: DateTime<Utc>, w: Window) -> DateTime<Utc> {
 ///
 /// `pub(crate)` for the same reason as [`window_start`]: the store's
 /// reservation default reads usage through this one function.
+/// A limit expressed in the units [`usage_value`] counts (gh#241
+/// S10): configured dollar limits are milli-USD (the `CostUsdMillis`
+/// spelling), usage counts micro-USD, so comparisons convert here —
+/// the ONE conversion site both reserve paths read through.
+pub(crate) fn limit_value(limit: &crate::types::config::QuotaLimit) -> u64 {
+    match limit.unit {
+        MeterUnit::CostUsdMillis => limit.limit.saturating_mul(1_000),
+        _ => limit.limit,
+    }
+}
+
 pub(crate) fn usage_value(u: &UsageTotals, unit: MeterUnit) -> u64 {
     match unit {
         MeterUnit::Requests => u.requests,
