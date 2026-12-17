@@ -450,8 +450,16 @@ impl GatewayError {
     /// included, and commits what it returns instead of releasing
     /// its reservation.
     pub fn billed(&self) -> Option<BilledFailure<'_>> {
-        let _ = self;
-        None
+        match self {
+            Self::StructuredOutputInvalid(rejection) => Some(BilledFailure {
+                adapter: &rejection.adapter,
+                model: &rejection.model,
+                api_model_id: &rejection.api_model_id,
+                usage: rejection.attribution.usage.as_ref(),
+                cost: rejection.attribution.cost.as_ref(),
+            }),
+            _ => None,
+        }
     }
 
     pub fn attribution(&self) -> Option<&Attribution> {
@@ -459,6 +467,7 @@ impl GatewayError {
             Self::AllAttemptsFailed { attribution, .. } | Self::AllGated { attribution, .. } => {
                 attribution.as_deref()
             }
+            Self::StructuredOutputInvalid(rejection) => Some(&rejection.attribution),
             _ => None,
         }
     }
