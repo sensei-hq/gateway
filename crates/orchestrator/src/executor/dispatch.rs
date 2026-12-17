@@ -1603,6 +1603,7 @@ impl Executor {
             }
         });
         Ok(InferenceResponse {
+            attribution: None,
             success: true,
             content: Some(content),
             embeddings: None,

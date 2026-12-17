@@ -106,6 +106,7 @@ mod tests {
 
     fn resp(content: &str) -> InferenceResponse {
         InferenceResponse {
+            attribution: None,
             success: true,
             content: Some(content.to_string()),
             embeddings: None,
