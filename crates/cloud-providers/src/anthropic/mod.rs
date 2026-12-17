@@ -295,6 +295,7 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             byte_stream,
             line_buf: String::new(),
             tool_calls: BTreeMap::new(),
+            usage: None,
             pending: VecDeque::new(),
             eof: false,
         };
