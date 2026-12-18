@@ -33,7 +33,8 @@ pub struct PanelSlotResult {
 }
 
 /// The aggregate result of [`Gateway::execute_panel`](crate::Gateway::execute_panel):
-/// one entry per slot, the summed cost of the successful slots, and any runtime
+/// one entry per slot, the summed cost of every billed slot (successful
+/// slots' actual costs plus rejected slots' billed costs, gh#239 S10), and any runtime
 /// family collisions (two successful slots that ended on the same family despite
 /// distinct primaries — a lost-diversity signal for the consumer).
 #[derive(Debug)]

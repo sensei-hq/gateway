@@ -251,6 +251,7 @@ pub(super) fn stream_error_code(err: &GatewayError) -> String {
             .map(|s| s.to_string())
             .unwrap_or_else(|| "provider_error".to_string()),
         GatewayError::InputRejected { .. } => "input_rejected".to_string(),
+        GatewayError::StructuredOutputInvalid(_) => "structured_output_invalid".to_string(),
         GatewayError::ModelUnavailable { .. } => "model_unavailable".to_string(),
         GatewayError::Unsupported { .. } => "unsupported".to_string(),
         GatewayError::NoCandidates { .. } => "no_candidates".to_string(),
@@ -758,7 +759,13 @@ pub(crate) fn hold_usd(
     let pricing = c.model_config.pricing.as_ref()?;
     let output_allowance = max_output_tokens.unwrap_or(c.model_config.max_output_tokens);
     Some(
-        (input_tokens_pessimistic as f64 / 1000.0) * pricing.input_per_1k
+        // The input allowance prices at the DEARER of the input and
+        // cache-write rates (§2.9): every input token might be a
+        // cache write. `cache_write_per_1k` absent bills at input.
+        (input_tokens_pessimistic as f64 / 1000.0)
+            * pricing
+                .input_per_1k
+                .max(pricing.cache_write_per_1k.unwrap_or(pricing.input_per_1k))
             + (output_allowance as f64 / 1000.0) * pricing.output_per_1k
             + pricing.per_request.unwrap_or(0.0),
     )
@@ -1025,6 +1032,33 @@ mod tests {
                 assert!(result.is_ok(), "{capability:?}: {result:?}");
             }
         }
+    }
+
+    #[test]
+    fn structured_output_invalid_has_a_stable_stream_code() {
+        let err = GatewayError::StructuredOutputInvalid(Box::new(
+            kernel::types::error::StructuredOutputRejection::new(
+                "anthropic".into(),
+                "claude".into(),
+                "claude".into(),
+                kernel::types::error::StructuredOutputFailure::Empty,
+                None,
+                Box::new(kernel::types::cost::Attribution {
+                    call_id: uuid::Uuid::new_v4(),
+                    router: "anthropic".into(),
+                    model: "claude".into(),
+                    api_model_id: "claude".into(),
+                    usage: None,
+                    cost: None,
+                    cost_basis: kernel::types::cost::CostBasis::Unpriced,
+                    cost_estimated: None,
+                    charged_usd_micros: 0,
+                    credential_source: None,
+                }),
+                Vec::new(),
+            ),
+        ));
+        assert_eq!(stream_error_code(&err), "structured_output_invalid");
     }
 
     #[test]

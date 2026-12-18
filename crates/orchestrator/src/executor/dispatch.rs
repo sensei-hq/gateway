@@ -661,12 +661,19 @@ struct Prepared<'a> {
 /// (human-action) all-gated exhaustion therefore fails where the unary path
 /// pauses — the stream event carries no action to rebuild, and the message
 /// is preserved for the operator. Known limitation (#205).
-fn stream_error_to_gateway(
+pub(super) fn stream_error_to_gateway(
     code: String,
     message: String,
     resume_after: Option<chrono::DateTime<chrono::Utc>>,
     attribution: Option<Box<kernel::types::cost::Attribution>>,
 ) -> GatewayError {
+    // A structured-output rejection (gh#239 S11) is terminal and
+    // non-retryable: the reply was billed and refused, and re-driving
+    // the same request buys the same refusal. The message is
+    // content-free by gateway construction, so it rides through.
+    if code == "structured_output_invalid" {
+        return GatewayError::InvalidRequest { message };
+    }
     if code == "all_gated" {
         return GatewayError::AllGated {
             attempts_detail: Vec::new(),
@@ -839,6 +846,9 @@ impl Executor {
         request: &InferenceRequest,
         meter: &Meter<'_>,
     ) -> Result<Result<InferenceResponse, Refusal>, GatewayError> {
+        // Fail closed on an output contract (gh#239 S11), before the
+        // gate, the clamp probe, and any gateway call.
+        super::support::refuse_output_contract(request)?;
         // Bound to a named local: it must live to the end of the function, and only a
         // budgeted run — token cap, money cap or both (AG-12) — acquires it at all.
         let _serialised = match meter.capped() {
@@ -1563,6 +1573,11 @@ impl Executor {
         request: &InferenceRequest,
         meter: &Meter<'_>,
     ) -> Result<Result<InferenceResponse, Refusal>, GatewayError> {
+        // Fail closed on an output contract (gh#239 S11) ahead of
+        // `prepare_metered` — its sole caller-side twin of the unary
+        // refusal (`prepare_metered` itself returns only `Refusal`,
+        // so the `GatewayError` channel lives here).
+        super::support::refuse_output_contract(request)?;
         let prepared = match self.prepare_metered(request, meter).await {
             Ok(prepared) => prepared,
             Err(refusal) => return Ok(Err(refusal)),
@@ -2968,41 +2983,7 @@ impl orchestrator_core::ModelDispatch for SelectorDispatch<'_> {
         // Built here rather than via `build_request`, which hardcodes `system: None`;
         // the selector's instruction ("answer with ONLY the exact agent name") is a
         // system prompt and dropping it would change what the model returns.
-        let request = InferenceRequest {
-            capability: kernel::types::capability::Capability::TextChat,
-            model: None,
-            router: None,
-            chain: Some(chain.to_string()),
-            payload: kernel::types::request::Payload::Chat {
-                messages: vec![kernel::types::request::Message::text(
-                    kernel::types::request::MessageRole::User,
-                    user,
-                )],
-                system: Some(system.to_string()),
-                max_tokens: None,
-                temperature: None,
-                tools: Vec::new(),
-                response_format: None,
-                tool_choice: None,
-                top_p: None,
-                stop: Vec::new(),
-                seed: None,
-                cacheable: false,
-                thinking: None,
-            },
-            budget: None,
-            auth: None,
-            panel: None,
-            consensus: None,
-            allow_fallback: true,
-            credentials: Default::default(),
-            credential_policy: Default::default(),
-            routing: None,
-            correlation_id: None,
-            timeout_ms: None,
-            session_id: None,
-            project_id: None,
-        };
+        let request = super::support::build_selector_request(chain, system, user);
 
         let response = match self
             .exec

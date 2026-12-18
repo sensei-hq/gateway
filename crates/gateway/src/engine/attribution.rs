@@ -410,21 +410,21 @@ mod tests {
 
     fn token_priced() -> ModelPricing {
         ModelPricing {
+            cache_write_per_1k: None,
             input_per_1k: 0.010,
             output_per_1k: 0.030,
             per_request: None,
             cached_input_per_1k: None,
-            cache_write_per_1k: None,
         }
     }
 
     fn flat(fee: f64) -> ModelPricing {
         ModelPricing {
+            cache_write_per_1k: None,
             input_per_1k: 0.0,
             output_per_1k: 0.0,
             per_request: Some(fee),
             cached_input_per_1k: None,
-            cache_write_per_1k: None,
         }
     }
 

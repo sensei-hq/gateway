@@ -34111,3 +34111,166 @@ mod human_escalation {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// gh#239 S11: the orchestrator fails closed on response_format
+// ---------------------------------------------------------------------------
+
+fn response_format_request() -> kernel::types::request::InferenceRequest {
+    use kernel::types::request::{Payload, ResponseFormat};
+    let mut req = super::support::build_request("c", &serde_json::json!({"prompt": "hi"}));
+    match &mut req.payload {
+        Payload::Chat {
+            response_format, ..
+        } => {
+            *response_format = Some(ResponseFormat::JsonSchema {
+                name: "verdict".to_string(),
+                schema: serde_json::json!({"type": "object"}),
+                strict: false,
+            });
+        }
+        _ => unreachable!(),
+    }
+    req
+}
+
+#[tokio::test]
+async fn the_orchestrator_refuses_to_dispatch_a_response_format_request() {
+    for capped in [true, false] {
+        let (gateway, calls) = recording_gateway().await;
+        let exec = Executor::new(Arc::new(gateway), Arc::new(InMemoryJournal::new()), "v1");
+        let live = std::sync::atomic::AtomicU64::new(0);
+        let gate = tokio::sync::Mutex::new(());
+        let meter = super::dispatch::Meter::new(0, capped.then_some(1_000_000), &live, &gate);
+        let req = response_format_request();
+        let out = exec.dispatch_metered(&req, &meter).await;
+        match out {
+            Err(e) => {
+                assert!(
+                    matches!(e, kernel::types::error::GatewayError::InvalidRequest { .. }),
+                    "capped={capped}: got {e:?}"
+                );
+                assert!(!e.is_retryable(), "capped={capped}: not retryable");
+            }
+            Ok(_) => panic!("capped={capped}: refusal must be the error, not a Refusal"),
+        }
+        let calls = calls.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(calls.is_empty(), "capped={capped}: zero gateway calls");
+    }
+}
+
+#[tokio::test]
+async fn the_streamed_dispatch_refuses_a_response_format_request() {
+    for capped in [true, false] {
+        let (gateway, calls) = recording_gateway().await;
+        let exec = Executor::new(Arc::new(gateway), Arc::new(InMemoryJournal::new()), "v1");
+        let live = std::sync::atomic::AtomicU64::new(0);
+        let gate = tokio::sync::Mutex::new(());
+        let meter = super::dispatch::Meter::new(0, capped.then_some(1_000_000), &live, &gate);
+        let req = response_format_request();
+        let run = orchestrator_core::RunId(uuid::Uuid::new_v4());
+        let node = NodeId("n1".into());
+        let out = exec
+            .dispatch_metered_stream(run, &node, 0, &req, &meter)
+            .await;
+        match out {
+            Err(e) => {
+                assert!(
+                    matches!(e, kernel::types::error::GatewayError::InvalidRequest { .. }),
+                    "capped={capped}: got {e:?}"
+                );
+                assert!(!e.is_retryable(), "capped={capped}: not retryable");
+            }
+            Ok(_) => panic!("capped={capped}: refusal must be the error, not a Refusal"),
+        }
+        let calls = calls.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(calls.is_empty(), "capped={capped}: zero gateway calls");
+    }
+}
+
+#[test]
+fn a_structured_rejection_stream_code_is_not_retryable() {
+    let err = super::dispatch::stream_error_to_gateway(
+        "structured_output_invalid".to_string(),
+        "structured_output_invalid: not valid JSON (line 1 column 1)".to_string(),
+        None,
+        None,
+    );
+    assert!(
+        matches!(
+            err,
+            kernel::types::error::GatewayError::InvalidRequest { .. }
+        ),
+        "got {err:?}"
+    );
+    assert!(!err.is_retryable());
+    assert!(
+        err.to_string().contains("not valid JSON"),
+        "the message rides through: {err}"
+    );
+}
+
+#[test]
+fn orchestrator_request_builders_send_no_response_format() {
+    use kernel::types::request::{Message, MessageRole, Payload};
+    let built = [
+        super::support::build_request("c", &serde_json::json!({"prompt": "hi"})),
+        super::support::build_chat_request_with_correlation(
+            "c",
+            "sys",
+            vec![Message::text(MessageRole::User, "hi")],
+            vec![],
+            None,
+        ),
+        super::support::build_selector_request("c", "sys", "user"),
+    ];
+    for req in &built {
+        let Payload::Chat {
+            response_format, ..
+        } = &req.payload
+        else {
+            panic!("chat payload expected");
+        };
+        assert!(
+            response_format.is_none(),
+            "no orchestrator builder sets a response format"
+        );
+    }
+}
+
+#[test]
+fn no_orchestrator_source_sets_a_response_format() {
+    fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name != "tests" {
+                    collect(&path, out);
+                }
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name != "tests.rs" && name != "test_support.rs" {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect(&src, &mut files);
+    assert!(!files.is_empty(), "the scan must actually find sources");
+    let mut offenders = Vec::new();
+    for path in files {
+        let content = std::fs::read_to_string(&path).expect("read source");
+        // Non-test code only: everything before the first #[cfg(test)] tail.
+        let head = content.split("\n#[cfg(test)]").next().unwrap_or(&content);
+        if head.contains("response_format: Some") {
+            offenders.push(path.display().to_string());
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "non-test orchestrator source sets a response format: {offenders:?}"
+    );
+}

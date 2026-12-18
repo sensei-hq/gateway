@@ -2,10 +2,8 @@
 //! (gh#239): what the reply must satisfy before the gateway returns
 //! it as a success.
 //!
-//! The failure vocabulary lives here for now; gh#239 S1 (hot track)
-//! moves [`StructuredOutputFailure`] and [`SchemaViolation`] into the
-//! kernel beside the `StructuredOutputInvalid` error variant that
-//! carries them (see `docs/superpowers/specs/2026-12-15-gh239-241-sequencing.md`).
+//! The failure vocabulary lives in the kernel (gh#239 S1); this
+//! module re-exports it for the engine's call sites.
 //!
 //! Invariant: a failure never carries reply text. A JSON Pointer into
 //! the reply is built from the reply's own keys, so it would leak
@@ -22,70 +20,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use kernel::types::error::GatewayError;
 use kernel::types::io::FinishReason;
 use kernel::types::request::{Payload, ResponseFormat};
-use serde::{Deserialize, Serialize};
 
-/// One schema violation, located in the CALLER'S schema. Never
-/// carries reply text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub(crate) struct SchemaViolation {
-    /// JSON Pointer to the schema keyword that failed
-    /// (`/properties/verdict/enum`), at most 256 chars, cut on a char
-    /// boundary.
-    pub schema_path: String,
-}
-
-impl SchemaViolation {
-    pub(crate) fn new(schema_path: impl Into<String>) -> Self {
-        let path = schema_path.into();
-        let cut = path
-            .char_indices()
-            .nth(256)
-            .map(|(i, _)| i)
-            .unwrap_or(path.len());
-        Self {
-            schema_path: path[..cut].to_string(),
-        }
-    }
-}
-
-/// Why a reply did not satisfy the request's `response_format`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-#[non_exhaustive]
-pub(crate) enum StructuredOutputFailure {
-    /// No text content.
-    Empty,
-    /// The reply stopped at the token cap (`FinishReason::Length`)
-    /// and is not a complete JSON document.
-    Truncated,
-    /// The content is not a JSON document. Position only, never the
-    /// text.
-    NotJson { line: usize, column: usize },
-    /// The content parsed as JSON but violates the schema. At most 8
-    /// entries; `total` is the full count.
-    SchemaMismatch {
-        violations: Vec<SchemaViolation>,
-        total: usize,
-    },
-}
-
-impl std::fmt::Display for StructuredOutputFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty => write!(f, "empty reply"),
-            Self::Truncated => write!(f, "truncated at the token cap"),
-            Self::NotJson { line, column } => {
-                write!(f, "not valid JSON (line {line} column {column})")
-            }
-            Self::SchemaMismatch { total, .. } => {
-                write!(f, "schema mismatch ({total} violations)")
-            }
-        }
-    }
-}
-
-impl std::error::Error for StructuredOutputFailure {}
+/// The failure vocabulary lives in the kernel beside the
+/// `StructuredOutputInvalid` variant that carries it (gh#239 S1);
+/// re-exported here for the engine's call sites.
+pub(crate) use kernel::types::error::{SchemaViolation, StructuredOutputFailure};
 
 /// Most violations a rejection reports; `total` still counts all.
 const MAX_VIOLATIONS: usize = 8;

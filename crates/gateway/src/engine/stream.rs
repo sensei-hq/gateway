@@ -81,6 +81,12 @@ impl super::Gateway {
         // `execute`: unenforceable limits refuse before selection.
         let _ = self.preflight_limits(&config, request)?;
 
+        // Compile the output contract beside preflight (gh#239 S7): a
+        // compile failure is this function's `Err`, before a stream
+        // exists and before anything is reserved — the streaming twin
+        // of `execute`'s S5 compile.
+        let contract = crate::structured::OutputContract::for_payload(&request.payload)?;
+
         // 3. Build SelectionCriteria from request — the ONE construction site
         // (shared with `execute` and the `selected_pricing` probe). Streaming
         // is where an unfit candidate is worst: the provider's 400 arrives
@@ -352,8 +358,25 @@ impl super::Gateway {
                     let stream_start = Instant::now();
 
                     tracing::debug!(adapter = %candidate.router, model = %candidate.model, "streaming candidate");
-                    for ev in pending_switches.drain(..) {
-                        yield ev;
+                    // Output-contract hold (gh#239 S7): with a contract,
+                    // would-be chunks are held — redacted exactly as
+                    // today — instead of yielded, and the accrued
+                    // ProviderSwitch events are held with them, so a
+                    // rejection (or a mid-stream fault) drops everything
+                    // and the consumer sees no content and no switch.
+                    // Each chunk's PRE-redaction content feeds a
+                    // validation buffer that never leaves this generator.
+                    let holding = contract.is_some();
+                    let mut held: Vec<StreamEvent> = Vec::new();
+                    let mut validation_buffer = String::new();
+                    let mut saw_tool_calls = false;
+                    let mut last_finish_token: Option<String> = None;
+                    if holding {
+                        held.append(&mut pending_switches);
+                    } else {
+                        for ev in pending_switches.drain(..) {
+                            yield ev;
+                        }
                     }
 
                     // Forward chunks. Accumulate the latest usage (the terminal
@@ -393,6 +416,20 @@ impl super::Gateway {
                                 // yielded — `Done` already carries the
                                 // usage — so consumers counting chunks see
                                 // the same stream as before gh#103.
+                                if holding {
+                                    // Pre-redaction text, for validation
+                                    // only (gh#239 S7): the buffer never
+                                    // leaves this generator, so what the
+                                    // consumer eventually sees is still
+                                    // the redacted chunk below.
+                                    validation_buffer.push_str(&chunk.content);
+                                    if !chunk.tool_calls.is_empty() {
+                                        saw_tool_calls = true;
+                                    }
+                                    if chunk.finish_reason.is_some() {
+                                        last_finish_token = chunk.finish_reason.clone();
+                                    }
+                                }
                                 if !chunk.content.is_empty() || !chunk.tool_calls.is_empty() {
                                     // Redact at dispatch (gh#208): the wired
                                     // redactor scrubs this chunk's content
@@ -406,11 +443,16 @@ impl super::Gateway {
                                         }
                                         None => chunk.content,
                                     };
-                                    yield StreamEvent::Chunk {
+                                    let event = StreamEvent::Chunk {
                                         content,
                                         tool_calls: chunk.tool_calls,
                                         finish_reason: chunk.finish_reason,
                                     };
+                                    if holding {
+                                        held.push(event);
+                                    } else {
+                                        yield event;
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -606,6 +648,105 @@ impl super::Gateway {
                             phase: crate::gates::AttemptPhase::StreamCompleted,
                         },
                     );
+
+                    // Output-contract validation at completion (gh#239
+                    // S7): the completion dispatch above has already run
+                    // as a success — the endpoint answered. An
+                    // intermediate tool turn (declared tools, choice not
+                    // `None`, calls carried) is exempt (§4.1); every
+                    // other held reply is checked against the unredacted
+                    // buffer. A failure drops the held chunks and the
+                    // held switches, records the billed failure, commits
+                    // the hold, and terminates with a content-free
+                    // `structured_output_invalid` error — no `Done`, no
+                    // `ProviderSwitch`, no second candidate.
+                    if let Some(contract) = &contract {
+                        let declared_tools = matches!(
+                            &request.payload,
+                            crate::types::request::Payload::Chat {
+                                tools,
+                                tool_choice,
+                                ..
+                            } if !tools.is_empty()
+                                && *tool_choice
+                                    != Some(crate::types::request::ToolChoice::None)
+                        );
+                        let is_tool_turn = saw_tool_calls && declared_tools;
+                        let finish_reason = last_finish_token
+                            .as_deref()
+                            .map(crate::types::io::FinishReason::from_provider_token);
+                        if !is_tool_turn
+                            && let Err(failure) =
+                                contract.check(Some(&validation_buffer), finish_reason)
+                        {
+                            let presumption = super::util::hold_usd(
+                                candidate,
+                                super::util::estimate_input_tokens_pessimistic(
+                                    &request.payload,
+                                ),
+                                None,
+                            );
+                            let mut attribution = Box::new(super::attribution::attribute(
+                                call_id,
+                                candidate,
+                                &candidate.api_model_id,
+                                usage_acc.as_ref(),
+                                super::attribution::Outcome::Failed(
+                                    super::attribution::Billing::NotBilled,
+                                ),
+                                presumption,
+                                prior_charged_micros,
+                            ));
+                            attribution.credential_source = credential_source;
+                            let failed_call = store.as_ref().map(|_| {
+                                super::attribution::ledger_row(
+                                    &attribution,
+                                    super::attribution::RowFacts {
+                                        request: &request,
+                                        status: CallStatus::Failed,
+                                        error_type: Some(format!(
+                                            "structured_output_invalid: {failure}"
+                                        )),
+                                        duration_ms: attempt_start
+                                            .elapsed()
+                                            .as_millis()
+                                            as u64,
+                                        fallback_sequence: idx as u8,
+                                        credential_source,
+                                        reservations: reservation
+                                            .iter()
+                                            .map(|r| r.id)
+                                            .collect(),
+                                    },
+                                )
+                            });
+                            // Disarm before the record, like every
+                            // other terminal path (gh#241 S13): the
+                            // settlement below now owns the hold.
+                            abandon_guard.disarm();
+                            let accepted =
+                                record_call_bounded(&store, failed_call.clone()).await;
+                            super::settle_quota(
+                                &store,
+                                &reservation,
+                                failed_call.as_ref(),
+                                accepted,
+                            )
+                            .await;
+                            yield StreamEvent::Error {
+                                code: "structured_output_invalid".to_string(),
+                                message: format!("structured_output_invalid: {failure}"),
+                                resume_after: None,
+                                attribution: Some(attribution),
+                            };
+                            return;
+                        }
+                    }
+                    // Release the held events in order (switches first,
+                    // then chunks) ahead of the success path's `Done`.
+                    for ev in held.drain(..) {
+                        yield ev;
+                    }
 
                     let presumption = super::util::hold_usd(
                         candidate,

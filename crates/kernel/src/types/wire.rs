@@ -79,6 +79,7 @@ fn error_code(err: &GatewayError) -> &'static str {
         GatewayError::InvalidConfig(_) => "invalid_config",
         GatewayError::InvalidRequest { .. } => "invalid_request",
         GatewayError::InputRejected { .. } => "input_rejected",
+        GatewayError::StructuredOutputInvalid(_) => "structured_output_invalid",
         GatewayError::Network(_) => "network",
         GatewayError::Serialization(_) => "serialization",
         // The wire names the failure that ended the workflow (gh#241 S18).
@@ -89,6 +90,33 @@ fn error_code(err: &GatewayError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_output_invalid_has_a_stable_wire_code() {
+        let err = GatewayError::StructuredOutputInvalid(Box::new(
+            crate::types::error::StructuredOutputRejection::new(
+                "anthropic".into(),
+                "claude".into(),
+                "claude".into(),
+                crate::types::error::StructuredOutputFailure::Empty,
+                None,
+                Box::new(crate::types::cost::Attribution {
+                    call_id: uuid::Uuid::new_v4(),
+                    router: "anthropic".into(),
+                    model: "claude".into(),
+                    api_model_id: "claude".into(),
+                    usage: None,
+                    cost: None,
+                    cost_basis: crate::types::cost::CostBasis::Unpriced,
+                    cost_estimated: None,
+                    charged_usd_micros: 0,
+                    credential_source: None,
+                }),
+                Vec::new(),
+            ),
+        ));
+        assert_eq!(error_code(&err), "structured_output_invalid");
+    }
 
     #[test]
     fn wire_request_round_trips_through_json() {

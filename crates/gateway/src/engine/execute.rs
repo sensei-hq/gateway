@@ -3,7 +3,7 @@ use crate::gates::lockout::LockReason;
 use crate::selection::{SelectedModel, SelectionResult};
 use crate::types::config::FallbackTrigger;
 use crate::types::cost::{Cost, CostEstimate};
-use crate::types::error::HumanAction;
+use crate::types::error::{HumanAction, StructuredOutputFailure};
 use crate::types::trace::{
     Attempt, CandidateInfo, ExecutionLocation, ExecutionTrace, RoutingDecision, SkippedInfo,
     TraceStatus,
@@ -24,6 +24,13 @@ pub(super) enum StepOutcome {
     /// The `bool` is the row write's verdict (gh#241 S13): `execute`
     /// commits the reservation only when the row was accepted.
     Done(Box<(InferenceResponse, InferenceCall, bool)>),
+    /// The candidate answered but the reply violates the request's
+    /// output contract (gh#239 S5): the walk stores the rejection
+    /// and breaks — never falls back. The exhaustion path records
+    /// the failed row from the rejected attempt (its tokens and
+    /// cost), writes the trace, commits the hold, and returns the
+    /// rejection as the terminal error.
+    Rejected(Box<crate::types::error::StructuredOutputRejection>),
     /// The candidate failed in a way that permits stepping down the chain (no
     /// adapter registered, or an error whose `should_trigger_fallback` is true);
     /// `execute` continues to the next candidate.
@@ -76,6 +83,11 @@ impl super::Gateway {
         // refuse HERE, ahead of selection work — the reserve below
         // re-resolves and holds.
         let _ = self.preflight_limits(&config, request)?;
+
+        // Compile the output contract once per call, before any
+        // reservation or provider call (gh#239 S5): an invalid schema
+        // is refused here, before the walk spends anything.
+        let contract = crate::structured::OutputContract::for_payload(&request.payload)?;
 
         // 2. Build SelectionCriteria from request — the ONE construction site
         // (shared with streaming and the `selected_pricing` probe).
@@ -173,6 +185,7 @@ impl super::Gateway {
         // One attribution identity per call (gh#241 S6b), whether or
         // not a store is attached; earlier attempts' charges fold
         // into the terminal row's `charged_usd_micros`.
+        let mut rejected: Option<Box<crate::types::error::StructuredOutputRejection>> = None;
         let call_id = Uuid::new_v4();
         let mut prior_charged_micros: u64 = 0;
         // The last failure's attribution inputs (gh#241 S7), captured
@@ -228,6 +241,7 @@ impl super::Gateway {
                     call_id,
                     &mut prior_charged_micros,
                     &mut failure_facts,
+                    contract.as_ref(),
                     reservation.iter().map(|r| r.id).collect(),
                     &abandon_guard,
                 )
@@ -273,6 +287,10 @@ impl super::Gateway {
                     super::settle_quota(&self.store, &reservation, Some(&call), accepted).await;
                     return Ok(response);
                 }
+                StepOutcome::Rejected(rejection) => {
+                    rejected = Some(rejection);
+                    break;
+                }
                 StepOutcome::FallBack => continue,
                 StepOutcome::DeadRouter { router, reason } => {
                     dead_routers
@@ -289,7 +307,9 @@ impl super::Gateway {
         // first still-in-flight one to a terminal `ModelNotReady` (which never
         // triggers fallback) instead of the generic `AllAttemptsFailed`. With no
         // probe attached this block is skipped and behaviour is byte-identical.
-        if let Some(probe) = &self.probe {
+        if rejected.is_none()
+            && let Some(probe) = &self.probe
+        {
             for attempt in &attempts {
                 let phase = probe.phase(&attempt.model).await;
                 if phase.is_in_flight() {
@@ -343,11 +363,16 @@ impl super::Gateway {
             })
             .collect::<Vec<_>>()
             .join("; ");
-        tracing::warn!(
-            attempts = attempts.len(),
-            errors = %errors,
-            "all attempts failed"
-        );
+        // A rejection is not an exhaustion (gh#239 S5): its own warn
+        // already fired at the rejected attempt, and this generic line
+        // would misdescribe a billed, answered call as a walk failure.
+        if rejected.is_none() {
+            tracing::warn!(
+                attempts = attempts.len(),
+                errors = %errors,
+                "all attempts failed"
+            );
+        }
 
         // Best-effort record of the failed terminal call (observability + request
         // counting), attributed to the last attempted candidate — and its trace,
@@ -424,11 +449,15 @@ impl super::Gateway {
                 TraceOutcome {
                     status: TraceStatus::Failed,
                     attempts: &attempts,
-                    // Nothing was served, so there is no cost to report: the walk's
-                    // per-attempt costs stay on `attempts`, where a failed attempt's
-                    // own `cost` is `None` too. A zero here would read as "free".
+                    // Nothing was served, so there is normally no cost to
+                    // report: the walk's per-attempt costs stay on
+                    // `attempts`, where a failed attempt's own `cost` is
+                    // `None` too. A zero here would read as "free". A
+                    // structured-output rejection (gh#239 S5) is the one
+                    // exception: the provider billed the refused reply,
+                    // so its cost is the trace's actual cost.
                     estimated_cost: None,
-                    actual_cost: None,
+                    actual_cost: rejected.as_ref().and_then(|r| r.attribution.cost.clone()),
                     routing: result.decision.clone(),
                 },
                 request.correlation_id.as_deref(),
@@ -445,6 +474,14 @@ impl super::Gateway {
             row_accepted,
         )
         .await;
+
+        // A held rejection (gh#239 S5) is the terminal error: its row
+        // and trace are recorded above through the same builder as any
+        // exhaustion, and it returns ahead of the gated/failure
+        // construction below.
+        if let Some(rejection) = rejected {
+            return Err(GatewayError::StructuredOutputInvalid(rejection));
+        }
 
         // SP-OPS-1.3: carry the retryability the walk already classified, instead of
         // discarding it. `HardFailure` is the non-limit class (5xx / network /
@@ -481,7 +518,8 @@ impl super::Gateway {
 
     /// Run one per-attempt step of the fallback-chain walk against a single
     /// resolved `candidate`: dispatch the request, then either return the
-    /// successful response (filling cost and recording the terminal call) or
+    /// successful response (filling cost and recording the terminal call), reject
+    /// a contract-violating reply (gh#239 S5, `StepOutcome::Rejected`), or
     /// record a failed [`Attempt`] and signal whether `execute` should fall back
     /// to the next candidate or stop. Pushes each attempt onto `attempts` in the
     /// same order/content the inline loop did. The per-attempt seam a later plan
@@ -492,7 +530,7 @@ impl super::Gateway {
     /// routing decision, which does not exist until the walk is over (see
     /// [`build_trace`]).
     #[tracing::instrument(
-        skip(self, request, candidate, attempts, contributions, call_id, prior_charged_micros, failure_facts, reservation_ids, abandon),
+        skip(self, request, candidate, attempts, contributions, call_id, prior_charged_micros, failure_facts, contract, reservation_ids, abandon),
         fields(
             sequence,
             router = %candidate.router,
@@ -512,6 +550,7 @@ impl super::Gateway {
         call_id: Uuid,
         prior_charged_micros: &mut u64,
         failure_facts: &mut Option<super::attribution::FailureFacts>,
+        contract: Option<&crate::structured::OutputContract>,
         reservation_ids: Vec<Uuid>,
         abandon: &super::attribution::AbandonGuard,
     ) -> StepOutcome {
@@ -640,6 +679,82 @@ impl super::Gateway {
                 ));
                 attribution.credential_source = credential_source;
                 response.actual_cost = attribution.cost.clone();
+
+                // Output-contract enforcement (gh#239 S5): after the
+                // healthy-endpoint recording and the cost fill above,
+                // a reply to a `response_format` request is validated
+                // unless it is a degraded placeholder (`success:
+                // false`) or an intermediate tool turn (§4.1). A
+                // violation is terminal — the provider billed this
+                // generation, so the rejection carries its attribution
+                // and the walk never falls back to a second billed
+                // attempt. The rejected attempt's tokens and cost are
+                // what the exhaustion path builds the failed row from,
+                // so the two attributions are built with the same
+                // inputs and cannot disagree.
+                if let Some(contract) = contract
+                    && response.success
+                    && !is_tool_turn(request, &response)
+                    && let Err(failure) =
+                        contract.check(response.content.as_deref(), response.finish_reason)
+                {
+                    let kind = match &failure {
+                        StructuredOutputFailure::Empty => "empty",
+                        StructuredOutputFailure::Truncated => "truncated",
+                        StructuredOutputFailure::NotJson { .. } => "not_json",
+                        StructuredOutputFailure::SchemaMismatch { .. } => "schema_mismatch",
+                        // `#[non_exhaustive]`: a future failure kind
+                        // logs as `other` until it earns a token here.
+                        _ => "other",
+                    };
+                    tracing::warn!(
+                        sequence,
+                        adapter = %candidate.router,
+                        model = %candidate.model,
+                        api_model_id = %candidate.api_model_id,
+                        kind,
+                        "structured output rejected; not falling back"
+                    );
+                    let mut rejection_attribution = Box::new(super::attribution::attribute(
+                        call_id,
+                        candidate,
+                        &candidate.api_model_id,
+                        response.usage.as_ref(),
+                        super::attribution::Outcome::Failed(super::attribution::Billing::NotBilled),
+                        presumption,
+                        *prior_charged_micros,
+                    ));
+                    rejection_attribution.credential_source = credential_source;
+                    attempts.push(Attempt {
+                        sequence,
+                        adapter: candidate.router.clone(),
+                        model: candidate.model.clone(),
+                        api_model_id: candidate.api_model_id.clone(),
+                        status: AttemptStatus::Failed,
+                        duration_ms,
+                        tokens: response.usage.clone(),
+                        cost: rejection_attribution.cost.as_ref().map(|c| c.total_cost),
+                        error: Some(format!("structured_output_invalid: {failure}")),
+                        fallback_triggered: false,
+                        location: Some(candidate_location(candidate)),
+                        credential_source,
+                    });
+                    return StepOutcome::Rejected(Box::new(
+                        crate::types::error::StructuredOutputRejection::new(
+                            candidate.router.clone(),
+                            candidate.model.clone(),
+                            candidate.api_model_id.clone(),
+                            failure,
+                            response.finish_reason,
+                            rejection_attribution,
+                            // Clone, not take: the walk's `attempts`
+                            // still carries this attempt for the
+                            // exhaustion path below, which builds the
+                            // failed row from its last entry.
+                            attempts.clone(),
+                        ),
+                    ));
+                }
 
                 let cost = response.actual_cost.as_ref().map(|c| c.total_cost);
                 tracing::info!(
@@ -839,6 +954,28 @@ struct TraceOutcome<'a> {
 /// Where a candidate's attempt ran (gh#37): the chain entry's plane. Region is
 /// `None` — no config surface carries one yet; the field exists so a future
 /// region-aware routing can fill it without another trace migration.
+/// Whether `response` is an intermediate tool turn the output
+/// contract must not validate (gh#239 §4.1): the request declared at
+/// least one tool, `tool_choice` is not `Some(ToolChoice::None)`, and
+/// the reply carries tool calls. Every other reply to a contract
+/// request is checked — including a tool-call reply to a request
+/// that declared no tools, which then fails as `Empty` for want of
+/// text content.
+fn is_tool_turn(request: &InferenceRequest, response: &InferenceResponse) -> bool {
+    if response.tool_calls.is_empty() {
+        return false;
+    }
+    matches!(
+        &request.payload,
+        crate::types::request::Payload::Chat {
+            tools,
+            tool_choice,
+            ..
+        } if !tools.is_empty()
+            && *tool_choice != Some(crate::types::request::ToolChoice::None)
+    )
+}
+
 fn candidate_location(candidate: &SelectedModel) -> ExecutionLocation {
     ExecutionLocation {
         plane: candidate.plane,

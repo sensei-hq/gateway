@@ -366,6 +366,43 @@ mod tests {
     }
 
     #[test]
+    fn to_chat_request_carries_response_format_and_tool_choice() {
+        use crate::types::request::{ResponseFormat, ToolChoice};
+        let mut ir = chat_req(None);
+        let Payload::Chat {
+            response_format,
+            tool_choice,
+            tools,
+            ..
+        } = &mut ir.payload
+        else {
+            panic!("expected chat payload");
+        };
+        *response_format = Some(ResponseFormat::JsonSchema {
+            name: "verdict".into(),
+            schema: serde_json::json!({"type": "object"}),
+            strict: true,
+        });
+        *tool_choice = Some(ToolChoice::Required);
+        *tools = vec![crate::types::request::ToolDefinition {
+            name: "ping".into(),
+            description: None,
+            input_schema: serde_json::json!({"type": "object"}),
+        }];
+        let cr = to_chat_request(&ir, None).unwrap();
+        assert_eq!(
+            cr.response_format,
+            Some(ResponseFormat::JsonSchema {
+                name: "verdict".into(),
+                schema: serde_json::json!({"type": "object"}),
+                strict: true,
+            })
+        );
+        assert_eq!(cr.tool_choice, Some(ToolChoice::Required));
+        assert_eq!(cr.tools.len(), 1);
+    }
+
+    #[test]
     fn to_chat_request_extracts_payload_and_model() {
         let ir = chat_req(None);
         let cr = to_chat_request(&ir, Some("m1".into())).unwrap();

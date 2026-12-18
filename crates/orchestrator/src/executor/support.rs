@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use kernel::types::capability::Capability;
+use kernel::types::error::GatewayError;
 use kernel::types::request::{InferenceRequest, Message, MessageRole, Payload, ToolDefinition};
 use orchestrator_core::{
     ChildStatus, ContentRef, ContextRef, EdgeKind, EffectId, EffectOutput, Graph, JournalEvent,
@@ -780,6 +781,68 @@ pub(crate) fn build_chat_request_with_correlation(
         credential_policy: Default::default(),
         routing: None,
         correlation_id,
+        timeout_ms: None,
+        session_id: None,
+        project_id: None,
+    }
+}
+
+/// Refuse a request carrying an output contract (gh#239 S11): the
+/// orchestrator's meter is `journaled + live`, so a charge recorded
+/// only on an `Err` reply would be lost on resume — until Err-charging
+/// exists, the orchestrator must not buy a reply it cannot account
+/// for. A structured rejection is exactly that shape (billed, replied,
+/// refused), so dispatch refuses before any gateway call. No builder
+/// in this crate sets a response format; this guards future ones.
+pub(crate) fn refuse_output_contract(request: &InferenceRequest) -> Result<(), GatewayError> {
+    if let Payload::Chat {
+        response_format, ..
+    } = &request.payload
+        && response_format.is_some()
+    {
+        return Err(GatewayError::InvalidRequest {
+            message: "response_format requests are refused by the orchestrator:                       a billed rejection cannot be journaled or charged on resume"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// The selector's one-shot request (gh#239 S11 extraction): system +
+/// single user turn over `chain`, fallback enabled, addressing and
+/// identity defaulted exactly as the inline literal in
+/// `SelectorDispatch::complete` built it. Extracted so all three
+/// request builders are callable from one test
+/// (`orchestrator_request_builders_send_no_response_format`).
+pub(crate) fn build_selector_request(chain: &str, system: &str, user: &str) -> InferenceRequest {
+    InferenceRequest {
+        capability: Capability::TextChat,
+        model: None,
+        router: None,
+        chain: Some(chain.to_string()),
+        payload: Payload::Chat {
+            messages: vec![Message::text(MessageRole::User, user)],
+            system: Some(system.to_string()),
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        },
+        budget: None,
+        auth: None,
+        panel: None,
+        consensus: None,
+        allow_fallback: true,
+        credentials: Default::default(),
+        credential_policy: Default::default(),
+        routing: None,
+        correlation_id: None,
         timeout_ms: None,
         session_id: None,
         project_id: None,

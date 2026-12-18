@@ -265,6 +265,26 @@ redact once over the full text, exactly as the orchestrator does before
 journaling. The seam guarantees only that anything recognizable
 *inside* a single chunk never reaches the consumer in the clear.
 
+**Held delivery for `response_format` requests (gh#239).** When the
+request carries a `response_format`, the walker does not yield chunks
+as they arrive. Each would-be chunk is redacted exactly as above and
+held, together with any accrued `ProviderSwitch` events, while the
+pre-redaction text accumulates in a validation buffer that never
+leaves the generator. At completion the unredacted text is checked
+against the compiled contract (an intermediate tool turn — declared
+tools, `tool_choice` not `none`, tool calls carried — is exempt). A
+pass releases the held events in order, then the usual `Done`. A
+failure drops everything held and terminates with a single
+`StreamEvent::Error` whose `code` is `structured_output_invalid`, whose
+message never contains reply text, and whose `attribution` carries the
+tokens and cost the provider billed; no `Done` and no `ProviderSwitch`
+are emitted, and no second candidate is tried. A mid-stream fault on
+a held stream follows the ordinary fault path, with the held chunks
+dropped. Because delivery is held, a contract stream's first byte
+arrives only at completion — consumers with per-event or idle
+timeouts must size them for the whole generation, not the first
+token.
+
 ---
 
 ## Discrepancies and surprises
