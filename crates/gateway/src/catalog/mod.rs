@@ -67,6 +67,7 @@ mod tests {
                 output_per_1k: 0.0006,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }))),
             CostBand::Low
         ); // 0.0008 < 0.002
@@ -76,6 +77,7 @@ mod tests {
                 output_per_1k: 0.004,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }))),
             CostBand::Mid
         ); // 0.0048 < 0.02
@@ -85,6 +87,7 @@ mod tests {
                 output_per_1k: 0.06,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }))),
             CostBand::High
         ); // 0.08 ≥ 0.02
@@ -95,6 +98,7 @@ mod tests {
                 output_per_1k: 0.0,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }))),
             CostBand::Mid
         );
@@ -104,6 +108,7 @@ mod tests {
                 output_per_1k: 0.0,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }))),
             CostBand::High
         );
@@ -113,6 +118,7 @@ mod tests {
             output_per_1k: 0.06,
             per_request: None,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         })); // would be High
         over.catalog = Some(CatalogMeta {
             cost_band: Some(CostBand::Low),

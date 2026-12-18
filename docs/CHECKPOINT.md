@@ -1,20 +1,21 @@
 # Checkpoint — #240 stack merge + #239/#241 completion
 
 ## Done
-- #240 stack fully merged (#243-#246). PR-5 #247 (241 cold) + PR-7 #248 (239 cold, stacked) open, mergeable, CI running on new main.
-- PR-6 #249 (241 hot S3e,S5,S6a,S6b,S7,S8,S9) open off main. Workspace 2632/0 at head. hold_usd cache-write term pending PR-5 merge (S3d field).
-- PR-8 (#239 hot) next: branch off feat/241-attribution-hot, merge feat/239-structured-cold in.
+- #242 foundation merged. #240 stack fully merged: #243, #244, #245, #246 all on main (CI green incl. macOS after rerun; CodeQL pass).
+- PR-5 (#241 cold S3a-S3d+S21): PR #247 open off main.
+- PR-7 (#239 cold S0/S3/S4/S8/S9): PR #248 open, stacked on PR-5 branch. Workspace 2513/0 at head. S0 rows unverified (no keys); Gemini stays responseSchema.
+- PR-6 (#241 hot S3e,S5,S6a,S6b,S7,S8,S9) in progress on feat/241-attribution-hot.
+- Relay: controller lemon-pisces sent lane-init step; needs user account secret + muse key deposit.
 
 ## Remaining
-- Review + merge #247 -> #248 (retarget), #249. PR-8, PR-9, PR-10, PR-11 (docs + 0.17.0).
-- Relay: needs user account secret + muse key deposit for lane init (gateway-worker).
+- Review + merge #247, then #248 (retarget to main after #247 merges).
+- PR-6 hot slices; PR-8 #239 hot; PR-9 caps; PR-10 workflows/store; PR-11 docs (incl. #240 S9) + 0.17.0.
 
 ## Next command
-git checkout -b feat/239-enforcement-hot feat/241-attribution-hot && git merge feat/239-structured-cold
+Finish PR-6 S3e on feat/241-attribution-hot.
 
 ## Open questions
-- 9be58dd throttled-poll behaviour (merged; owner revisit candidate).
-- PR-5/PR-6 merge order affects cost.rs/hold_usd reconciliation.
+- 9be58dd throttled-poll behaviour (merged with #243; owner revisit candidate).
 
 ## Known-broken
-- Nothing known broken.
+- Nothing known broken. macOS CI capacity cancellations recur; rerun --failed recovers.

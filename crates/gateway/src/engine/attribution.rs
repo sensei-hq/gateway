@@ -233,6 +233,7 @@ mod tests {
             output_per_1k: 0.030,
             per_request: None,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         }
     }
 
@@ -242,6 +243,7 @@ mod tests {
             output_per_1k: 0.0,
             per_request: Some(fee),
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         }
     }
 
