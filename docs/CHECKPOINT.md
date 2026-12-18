@@ -1,34 +1,32 @@
 # Checkpoint — resume here (2026-12-16, session alpine-enceladus)
 
 Worktree: /Users/Jerry/Developer/gateway-239-241 (main checkout untouched
-on feat/assistant-auth-modes). Branch feat/241-workflows-conformance,
-PR #252 OPEN, stacked on feat/241-caps-holds (#251).
-Done: #240 stack merged to main (#242-#246). PR-10 code-complete:
-S18 305ffe95 (workflows charge caller, WorkflowAborted), S19 9798ee63
-(CallerResolver stamps both dispatch sites + hold bound), S20 ba987f11
-(store_conformance behind conformance feature + CI leg). Gates:
-workspace 2706/0, conformance 6/6, clippy/doc/fmt clean (both feature sets).
-Open PRs #247-#252: NONE merged by agent — merge authorization is the
-user's. Merge order (PR-8 #250 vs PR-9 #251 first) is the user's call.
-Reconcile at merge: billed() WorkflowAborted arm when PR-8 lands;
-cost_usd_micros expectations in PR-8 S5 tests; execute/stream/mod.rs overlap.
-Remaining: PR-11 docs sweep + 0.17.0 (spec §8 in
-docs/superpowers/specs/2026-12-15-gh241-*.md: CHANGELOG Breaking +
-Behaviour blocks, upgrading.md 0.16.x->0.17.0 section, feature-doc
-updates incl. site copies; fallback-chains WorkflowAborted row already done).
-Next command: branch feat/241-docs off feat/241-workflows-conformance,
-read spec §8, write PR-11 red tests first (docs-sync gates).
+on feat/assistant-auth-modes). Session: alpine-enceladus.
+Done: #240 stack merged to main (#242-#246). Open PR stacks (NONE merged
+by agent; merge authorization + order are the user's):
+#247 PR-5 (#241 cold S3a-S3d+S21), #248 PR-7 (#239 cold), #249 PR-6
+(#241 hot), #250 PR-8 (#239 hot), #251 PR-9 (#241 caps/holds),
+#252 PR-10 (#241 S18-S20 workflows/CallerResolver/conformance),
+#253 PR-11 (#241 S22 docs sweep, stacked on PR-10 branch).
+PR-11 commit 786b5635 on feat/241-docs: 22 files, gates green
+(docs_sync/capabilities/paths-check, site check+server tests+build,
+workspace 2706/0). Docs describe final 0.17.0 state: S3b/S3d/S21 rows
+land with PR-5 (#247); #239 changelog section left empty for PR-8 stack.
+Remaining: (1) user merges stacks serially (reconcile: billed()
+WorkflowAborted arm when PR-8 lands; cost_usd_micros in PR-8 S5 tests;
+execute/stream/mod.rs overlap PR-8 vs PR-9); (2) release commit:
+make bump to 0.17.0 + hand-edit quickstart v0.16.0 tag pin, verify
+shipped artifact reproduces fixes, merge to main, CI green;
+(3) close #239/#240/#241/#242 issues as their stacks land.
+Next command: gh pr view 253 (once pushed) or await merge authorization.
 Coordination: rainy-radiance (StorySmith) caught up — torii owns serving
-(torii#51 AG-16 closest tracker; wire contract torii's to define);
-sidecar shim is STORYSMITH-side wrapper (user decision), gateway provides
-library + kernel wire types (PROTOCOL_VERSION 1); BYOK credentials shape
-{router_id: api_key} + caller_only confirmed from merged code.
-Relay: lemon-pisces deployed sealed-delivery lane init (no secret paste).
-BLOCKED on user clicking "Deliver account key" on gateway-worker card in
-Relay app; then run lane init+register (device 01a28169-...8249, commands
-in lemon-pisces message), report lane code to lemon-pisces, deposit muse
-key, relay secrets once, start claim loop. Coordinate w/ rainy-radiance after.
-Open decisions: 9be58dd throttled-poll revisit (owner); PR-8/PR-9 merge order.
-Known-broken: nothing. Builds volume 97% (4.7Gi free after incremental
-clear); standing rule: reclaim-space --keep-days 0 --apply when a full
-rebuild needs the space. Never plain cargo clean (target symlinks to Builds).
+(torii#51 AG-16); sidecar shim is STORYSMITH-side (user decision);
+BYOK shape confirmed. Relay: lemon-pisces sealed-delivery lane init;
+BLOCKED on user clicking "Deliver account key" (gateway-worker card),
+then lane init+register (device 01a28169-...8249), report code to
+lemon-pisces, deposit muse key, relay secrets once, claim loop.
+Open decisions: 9be58dd throttled-poll revisit (owner); merge order.
+Known-broken: site client browser tests fail locally (Playwright
+Chromium reclaimed; CI provisions its own). Builds volume 99% (1.9Gi
+free): standing rule reclaim-space --keep-days 0 --apply before a full
+rebuild. Never plain cargo clean (target symlinks to Builds).
