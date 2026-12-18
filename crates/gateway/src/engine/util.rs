@@ -262,6 +262,8 @@ pub(super) fn stream_error_code(err: &GatewayError) -> String {
         GatewayError::InvalidRequest { .. } => "invalid_request".to_string(),
         GatewayError::Network(_) => "network".to_string(),
         GatewayError::Serialization(_) => "serialization".to_string(),
+        // The stream names the failure that ended the workflow (gh#241 S18).
+        GatewayError::WorkflowAborted { source, .. } => stream_error_code(source),
     }
 }
 

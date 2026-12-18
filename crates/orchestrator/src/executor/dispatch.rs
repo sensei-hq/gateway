@@ -291,6 +291,48 @@ impl MoneyRates {
     }
 }
 
+/// gh#241 S19: the smallest dollar cap (micro-dollars) among the stamped
+/// caller's own limits — the config spelling is millis, the hold
+/// arithmetic is micros. `None` when the caller carries no dollar cap.
+fn smallest_dollar_cap_micros(auth: &kernel::types::request::AuthContext) -> Option<u64> {
+    auth.caller.as_ref().and_then(|caller| {
+        caller
+            .limits
+            .iter()
+            .filter(|l| l.unit == kernel::types::config::MeterUnit::CostUsdMillis)
+            .map(|l| l.limit.saturating_mul(1000))
+            .min()
+    })
+}
+
+/// gh#241 S19: bound one turn's hold by the stamped caller's dollar cap.
+/// Sets `max_tokens` — only when the request carries none, never widening
+/// or narrowing a caller's own ceiling — to the output the cap affords at
+/// the chain's worst-case prices, capped by the chain's smallest output
+/// limit. When even `MIN_OUTPUT_TOKENS` is unaffordable the request goes
+/// out unclamped and the gateway's reservation refuses it there if the
+/// cap truly cannot cover one minimal turn: the clamp bounds the hold,
+/// the reservation enforces.
+fn apply_hold_bound(
+    request: &mut InferenceRequest,
+    rates: &MoneyRates,
+    limit_micros: u64,
+    est_input: u64,
+    ceiling: Option<u32>,
+) {
+    let affordable =
+        rates.affordable_output(limit_micros.saturating_sub(rates.reserved(est_input)));
+    if affordable < orchestrator_core::MIN_OUTPUT_TOKENS {
+        return;
+    }
+    let want = affordable.min(ceiling.map_or(u64::MAX, u64::from));
+    if let Payload::Chat { max_tokens, .. } = &mut request.payload
+        && max_tokens.is_none()
+    {
+        *max_tokens = Some(u32::try_from(want).unwrap_or(u32::MAX));
+    }
+}
+
 /// AG-12: a micro-dollar figure as dollars for an operator, exactly — integer division,
 /// no float — e.g. `63000` → `$0.063000`.
 pub(super) fn usd(micro: u64) -> String {
@@ -720,6 +762,78 @@ impl Executor {
     /// never drives executor nodes, so a nested `Subgraph`/`Loop`/`Map` child (each of
     /// which reaches this function only from its OWN task, never from inside another's
     /// critical section) blocks on the gate and is woken when the holder releases.
+    /// gh#241 S19: stamp the run's caller onto `request` when it carries
+    /// no auth of its own — resolve the [`CallerResolver`] for the run
+    /// this drive is executing ([`crate::metering::current_run`]) and
+    /// return a clone with `auth` set, hold-bounded by the caller's
+    /// dollar cap. No resolver wired, no run scope, an already-addressed
+    /// request, or a resolver answering `Ok(None)` all dispatch the
+    /// request untouched. A resolver error fails the call before
+    /// anything is dispatched.
+    ///
+    /// [`dispatch_metered`](Self::dispatch_metered) keeps its own inline
+    /// copy of this body — see the nesting note above
+    /// `dispatch_metered_stream`.
+    pub(super) async fn stamp_caller<'a>(
+        &self,
+        request: &'a InferenceRequest,
+    ) -> Result<std::borrow::Cow<'a, InferenceRequest>, GatewayError> {
+        let Some(resolver) = &self.caller_resolver else {
+            return Ok(std::borrow::Cow::Borrowed(request));
+        };
+        if request.auth.is_some() {
+            return Ok(std::borrow::Cow::Borrowed(request));
+        }
+        let Some(run) = crate::metering::current_run() else {
+            return Ok(std::borrow::Cow::Borrowed(request));
+        };
+        let auth = resolver.caller(run).await.map_err(|e| {
+            GatewayError::InvalidConfig(format!("caller resolver failed for run {}: {e}", run.0))
+        })?;
+        let Some(auth) = auth else {
+            return Ok(std::borrow::Cow::Borrowed(request));
+        };
+        let mut stamped = request.clone();
+        stamped.auth = Some(auth);
+        self.bound_hold_by_cap(&mut stamped).await;
+        Ok(std::borrow::Cow::Owned(stamped))
+    }
+
+    /// The hold bound's async half: probe the chain's worst-case pricing
+    /// and smallest output limit, then apply [`apply_hold_bound`]. The
+    /// probes read the CURRENT gateway config — the same race the money
+    /// clamp documents (a hot-reloaded dearer chain can overshoot the
+    /// bound by the price spread; the reservation still enforces). No
+    /// chain, no pricing, no caller dollar cap, or a non-chat payload
+    /// ⇒ the request goes out unclamped.
+    async fn bound_hold_by_cap(&self, request: &mut InferenceRequest) {
+        let Some(chain) = request.chain.clone() else {
+            return;
+        };
+        if !matches!(
+            request.payload,
+            Payload::Chat {
+                max_tokens: None,
+                ..
+            }
+        ) {
+            return;
+        }
+        let Some(auth) = request.auth.clone() else {
+            return;
+        };
+        let Some(limit_micros) = smallest_dollar_cap_micros(&auth) else {
+            return;
+        };
+        let Some(pricing) = self.gateway.worst_case_pricing(&chain).await else {
+            return;
+        };
+        let rates = MoneyRates::from_pricing(&pricing);
+        let est_input = u64::from(gateway::estimate_input_tokens_pessimistic(&request.payload));
+        let ceiling = self.gateway.min_max_output_tokens(&chain).await;
+        apply_hold_bound(request, &rates, limit_micros, est_input, ceiling);
+    }
+
     pub(super) async fn dispatch_metered(
         &self,
         request: &InferenceRequest,
@@ -1289,6 +1403,38 @@ impl Executor {
             }
             _ => request,
         };
+        // gh#241 S19: stamp the run's caller — an INLINE copy of
+        // [`stamp_caller`](Self::stamp_caller) (see the nesting note above
+        // `dispatch_metered_stream`): this fn is awaited at the loopest
+        // nesting in the executor, so it gains no helper layer.
+        let mut caller_stamped;
+        let request: &InferenceRequest = match (
+            &self.caller_resolver,
+            &request.auth,
+            crate::metering::current_run(),
+        ) {
+            (Some(resolver), None, Some(run)) => {
+                let auth = resolver.caller(run).await.map_err(|e| {
+                    GatewayError::InvalidConfig(format!(
+                        "caller resolver failed for run {}: {e}",
+                        run.0
+                    ))
+                })?;
+                match auth {
+                    None => request,
+                    Some(auth) => {
+                        caller_stamped = {
+                            let mut stamped = request.clone();
+                            stamped.auth = Some(auth);
+                            stamped
+                        };
+                        self.bound_hold_by_cap(&mut caller_stamped).await;
+                        &caller_stamped
+                    }
+                }
+            }
+            _ => request,
+        };
         // Boxed: `Gateway::execute` is a very large async fn, and this
         // call is polled at the bottom of the drive's nesting — its future
         // state belongs on the heap, not on the (CI-sized) test thread
@@ -1459,8 +1605,11 @@ impl Executor {
         request: &InferenceRequest,
     ) -> Result<InferenceResponse, GatewayError> {
         use futures::StreamExt;
+        // gh#241 S19: stamp the run's caller (the streamed twin of the
+        // inline copy in `dispatch_metered`).
+        let stamped_caller = self.stamp_caller(request).await?;
         // Boxed for the same stack-depth reason as `dispatch_metered`.
-        let mut stream = Box::pin(self.gateway.execute_stream(request)).await?;
+        let mut stream = Box::pin(self.gateway.execute_stream(&stamped_caller)).await?;
         let mut content = String::new();
         let mut tool_calls = Vec::new();
         let mut done_model: Option<String> = None;

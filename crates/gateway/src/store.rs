@@ -342,8 +342,7 @@ impl InMemoryStore {
 
     /// Test/conformance seam (gh#241 S13): age `subject`'s holds by
     /// `by`, so expiry behaviour can be exercised without sleeping.
-    // PR-10 (S18) widens this gate to the conformance feature.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "conformance"))]
     pub fn backdate_holds(&self, subject: Uuid, by: chrono::Duration) {
         let mut holds = self.holds.lock().unwrap();
         for h in holds.values_mut() {

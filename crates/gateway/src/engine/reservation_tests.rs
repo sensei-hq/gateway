@@ -2199,3 +2199,539 @@ async fn an_identified_call_with_no_limits_is_served_under_require_auth() {
         .await
         .expect("identified, unlimited: served — the flag requires identity, not a cap");
 }
+
+// ---------------------------------------------------------------------------
+// gh#241 S18 — workflows charge their caller, refuse anonymously under
+// require_auth, and abort as a whole on a refusal, naming every paid leg.
+// ---------------------------------------------------------------------------
+
+use crate::types::capability::Capability;
+use crate::types::config::{ConsensusConfig, DistinctBy, PanelConfig, PanelSlot, RoleSpec};
+use crate::types::request::CallerCaps;
+
+/// Debaters d0..d2 (routers r0..r2, families f0..f2), synthesizer ds/rs,
+/// judge dj/rj — each leg its own counting adapter so a test can attribute
+/// rows and hits per leg.
+fn workflow_setup() -> (GatewayConfig, HashMap<String, Arc<CountingOkAdapter>>) {
+    let mut routers = HashMap::new();
+    let mut models = HashMap::new();
+    let mut chains = HashMap::new();
+    let mut adapters = HashMap::new();
+    for i in 0..3 {
+        let r = format!("r{i}");
+        routers.insert(r.clone(), router(true));
+        models.insert(
+            format!("m{i}"),
+            chat_model(&format!("m{i}"), &r, &format!("f{i}")),
+        );
+        chains.insert(
+            format!("d{i}"),
+            super::tests::one_model_chain(&format!("d{i}"), &format!("m{i}"), &r),
+        );
+        adapters.insert(
+            r.clone(),
+            Arc::new(CountingOkAdapter {
+                id: r,
+                hits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+        );
+    }
+    for (chain, model, r, fam) in [("ds", "ms", "rs", "fs"), ("dj", "mj", "rj", "fj")] {
+        routers.insert(r.to_string(), router(true));
+        models.insert(model.to_string(), chat_model(model, r, fam));
+        chains.insert(
+            chain.to_string(),
+            super::tests::one_model_chain(chain, model, r),
+        );
+        adapters.insert(
+            r.to_string(),
+            Arc::new(CountingOkAdapter {
+                id: r.to_string(),
+                hits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+        );
+    }
+    (
+        GatewayConfig {
+            routers,
+            models,
+            chains,
+            constraints: Default::default(),
+            panels: Default::default(),
+            consensus: Default::default(),
+        },
+        adapters,
+    )
+}
+
+async fn workflow_gateway(
+    config: GatewayConfig,
+    store: Arc<dyn crate::store::GatewayStore>,
+    adapters: &HashMap<String, Arc<CountingOkAdapter>>,
+) -> Gateway {
+    let gw = gw_from(config).with_store(store);
+    for adapter in adapters.values() {
+        gw.adapters.register_chat(adapter.clone()).await;
+    }
+    gw
+}
+
+fn debate_spec(debaters: usize, judge: bool) -> ConsensusConfig {
+    ConsensusConfig {
+        id: "cons".to_string(),
+        capability: Capability::TextChat,
+        panel: PanelConfig {
+            id: "debate".to_string(),
+            capability: Capability::TextChat,
+            distinct_by: DistinctBy::None,
+            strict: false,
+            slots: (0..debaters)
+                .map(|i| PanelSlot {
+                    chain: format!("d{i}"),
+                    label: None,
+                    system_prompt: None,
+                })
+                .collect(),
+        },
+        synthesizer: RoleSpec {
+            chain: "ds".to_string(),
+            system_prompt: None,
+        },
+        judge: judge.then(|| RoleSpec {
+            chain: "dj".to_string(),
+            system_prompt: None,
+        }),
+        judge_quorum: None,
+    }
+}
+
+fn workflow_origin(subject: Uuid, caller: Uuid, session: Uuid, project: Uuid) -> InferenceRequest {
+    let mut request = chat_request();
+    request.auth = Some(AuthContext {
+        subject_id: subject,
+        tier: None,
+        caller: Some(CallerCaps {
+            id: caller,
+            limits: vec![],
+        }),
+    });
+    request.session_id = Some(session);
+    request.project_id = Some(project);
+    request
+}
+
+fn allow_requests(config: &mut GatewayConfig, n: u64) {
+    config.constraints.default = Some(TierConstraints {
+        quota: requests_per_day(n),
+        per_capability: HashMap::new(),
+    });
+}
+
+fn hits(adapter: &Arc<CountingOkAdapter>) -> usize {
+    adapter.hits.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn every_leg_of_a_consensus_is_charged_to_its_caller() {
+    let (mut config, adapters) = workflow_setup();
+    allow_requests(&mut config, 10);
+    let store = Arc::new(RecordingStore::default());
+    let gw = workflow_gateway(config, store.clone(), &adapters).await;
+    let (subject, caller, session, project) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let origin = workflow_origin(subject, caller, session, project);
+
+    gw.execute_consensus_for(&debate_spec(2, true), "argue it", &origin)
+        .await
+        .unwrap();
+
+    // Two debaters + synthesizer + judge: every row carries the origin's
+    // subject, caller, session and project.
+    let mut legs = 0;
+    for r in ["r0", "r1", "rs", "rj"] {
+        for row in store.calls_for(r) {
+            legs += 1;
+            assert_eq!(row.subject_id, Some(subject), "row adapter {r}");
+            assert_eq!(row.caller_id, Some(caller), "row adapter {r}");
+            assert_eq!(row.session_id, Some(session), "row adapter {r}");
+            assert_eq!(row.project_id, Some(project), "row adapter {r}");
+        }
+    }
+    assert_eq!(legs, 4, "debate(2) + synthesis + judge each left a row");
+}
+
+#[tokio::test]
+async fn an_anonymous_consensus_is_refused_when_identity_is_required() {
+    let (mut config, adapters) = workflow_setup();
+    config.constraints.require_auth = true;
+    let store = Arc::new(RecordingStore::default());
+    let gw = workflow_gateway(config, store.clone(), &adapters).await;
+
+    let err = gw
+        .execute_consensus(&debate_spec(2, true), "argue it")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, GatewayError::InvalidRequest { .. }),
+        "anonymous consensus under require_auth must refuse, got {err:?}"
+    );
+    assert_eq!(hits(&adapters["r0"]), 0, "no debater ran");
+    assert_eq!(hits(&adapters["rs"]), 0, "the synthesizer never ran");
+
+    // Addressed entry point WITHOUT identity refuses the same way.
+    let gw2 = {
+        let (mut c2, a2) = workflow_setup();
+        c2.constraints.require_auth = true;
+        c2.consensus
+            .insert("cons".to_string(), debate_spec(2, true));
+        workflow_gateway(c2, store.clone(), &a2).await
+    };
+    let mut anonymous = chat_request();
+    anonymous.consensus = Some("cons".to_string());
+    let err = gw2
+        .execute_consensus_addressed(&anonymous)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, GatewayError::InvalidRequest { .. }),
+        "addressed-but-anonymous consensus must refuse, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_consensus_whose_every_debater_is_refused_returns_the_refusal() {
+    let (mut config, adapters) = workflow_setup();
+    allow_requests(&mut config, 0);
+    let store = Arc::new(crate::store::InMemoryStore::default());
+    let gw = workflow_gateway(config, store.clone(), &adapters).await;
+    let origin = workflow_origin(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+
+    let err = gw
+        .execute_consensus_for(&debate_spec(2, false), "argue it", &origin)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, GatewayError::QuotaExceeded { .. }),
+        "every debater refused => the refusal itself, not a provider summary; got {err:?}"
+    );
+    assert!(
+        !err.is_retryable(),
+        "a quota refusal is an abort, not retryable"
+    );
+    assert_eq!(hits(&adapters["rs"]), 0, "nothing to synthesize");
+}
+
+#[tokio::test]
+async fn a_capped_consensus_fails_as_a_whole_not_per_slot() {
+    let (mut config, adapters) = workflow_setup();
+    // Room for exactly two of the three debaters.
+    allow_requests(&mut config, 2);
+    let store = Arc::new(crate::store::InMemoryStore::default());
+    let gw = workflow_gateway(config, store.clone(), &adapters).await;
+    let origin = workflow_origin(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+
+    let err = gw
+        .execute_consensus_for(&debate_spec(3, false), "argue it", &origin)
+        .await
+        .unwrap_err();
+
+    match &err {
+        GatewayError::WorkflowAborted {
+            source,
+            served_attributions,
+        } => {
+            assert!(
+                matches!(**source, GatewayError::QuotaExceeded { .. }),
+                "the abort source is the refusal, got {source:?}"
+            );
+            assert_eq!(
+                served_attributions.len(),
+                2,
+                "both paid debaters are named as served"
+            );
+        }
+        other => panic!("a capped consensus aborts as a whole, got {other:?}"),
+    }
+    assert!(!err.is_retryable());
+    assert_eq!(hits(&adapters["rs"]), 0, "no synthesis after the abort");
+}
+
+#[tokio::test]
+async fn a_refusal_at_the_judge_returns_every_paid_leg() {
+    let (mut config, adapters) = workflow_setup();
+    // Room for the two debaters and the synthesizer — not the judge.
+    allow_requests(&mut config, 3);
+    let store = Arc::new(crate::store::InMemoryStore::default());
+    let gw = workflow_gateway(config, store.clone(), &adapters).await;
+    let session = Uuid::new_v4();
+    let origin = workflow_origin(Uuid::new_v4(), Uuid::new_v4(), session, Uuid::new_v4());
+
+    let err = gw
+        .execute_consensus_for(&debate_spec(2, true), "argue it", &origin)
+        .await
+        .unwrap_err();
+
+    let served: Vec<Uuid> = match &err {
+        GatewayError::WorkflowAborted {
+            source,
+            served_attributions,
+        } => {
+            assert!(matches!(**source, GatewayError::QuotaExceeded { .. }));
+            served_attributions.iter().map(|a| a.call_id).collect()
+        }
+        other => panic!("a refusal at the judge aborts the workflow, got {other:?}"),
+    };
+    let mut row_ids: Vec<Uuid> = store
+        .get_inference_calls_by_session(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    row_ids.sort();
+    let mut served_sorted = served.clone();
+    served_sorted.sort();
+    assert_eq!(served_sorted, row_ids, "every paid leg is named");
+    assert_eq!(hits(&adapters["rj"]), 0, "the judge never ran");
+}
+
+#[tokio::test]
+async fn a_strict_distinctness_drop_is_still_a_slot_failure() {
+    // Two debaters in the SAME family under strict family distinctness: the
+    // formation refusal (InvalidConfig) stands — it is a config error, not a
+    // caller refusal, and must not become a WorkflowAborted.
+    let (config, adapters) = workflow_setup();
+    let store = Arc::new(RecordingStore::default());
+    let gw = workflow_gateway(config, store.clone(), &adapters).await;
+    let mut spec = debate_spec(2, false);
+    spec.panel.distinct_by = DistinctBy::Family;
+    // Both debaters fall back to family f0: rebuild d1's model family by
+    // pointing slot 2 at chain d0's twin is complex; instead reuse d0 twice —
+    // formation sees two slots whose primaries share family f0.
+    spec.panel.slots[1].chain = "d0".to_string();
+    let origin = workflow_origin(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+
+    let err = gw
+        .execute_consensus_for(&spec, "argue it", &origin)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, GatewayError::InvalidConfig(_)),
+        "distinctness is a formation refusal, got {err:?}"
+    );
+    assert_eq!(hits(&adapters["r0"]), 0, "no debater ran");
+}
+
+#[tokio::test]
+async fn a_capped_panel_reports_the_refusal_in_its_slot() {
+    // Characterisation: a plain panel keeps its per-slot contract — the
+    // refusal surfaces inside the slot, not as the panel's error.
+    let (mut config, adapters) = workflow_setup();
+    allow_requests(&mut config, 0);
+    let store = Arc::new(crate::store::InMemoryStore::default());
+    let gw = workflow_gateway(config, store.clone(), &adapters).await;
+    let mut spec = debate_spec(2, false);
+    spec.panel.id = "panel-only".to_string();
+    let origin = workflow_origin(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+
+    let panel = gw
+        .execute_panel(&origin, &spec.panel)
+        .await
+        .expect("a plain panel still returns its per-slot results");
+    assert!(
+        panel
+            .slots
+            .iter()
+            .all(|s| matches!(s.result, Err(GatewayError::QuotaExceeded { .. }))),
+        "each slot carries the refusal: {:?}",
+        panel.slots.iter().map(|s| &s.result).collect::<Vec<_>>()
+    );
+}
+
+/// Answers its first call and fails every later one — two purpose steps over
+/// one router, the second of which must fail.
+struct FailAfterFirstAdapter {
+    id: String,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl crate::adapters::capability::Model for FailAfterFirstAdapter {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::adapters::capability::ChatModel for FailAfterFirstAdapter {
+    async fn chat(
+        &self,
+        _cfg: &crate::types::config::RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            Ok(crate::types::io::ChatResponse {
+                content: Some("step one".to_string()),
+                model: Some(self.id.clone()),
+                ..Default::default()
+            })
+        } else {
+            Err(GatewayError::ProviderError {
+                adapter: self.id.clone(),
+                message: "step two fell over".to_string(),
+                status: Some(500),
+            })
+        }
+    }
+}
+
+fn purpose_gateway(store: Arc<RecordingStore>, allowance: Option<u64>) -> Gateway {
+    let mut config = test_config_with_noop();
+    if let Some(n) = allowance {
+        allow_requests(&mut config, n);
+    }
+    gw_from(config).with_store(store)
+}
+
+fn two_step_purpose() -> crate::purpose::Purpose {
+    use crate::purpose::{PurposeBuilder, StepBuilder};
+    PurposeBuilder::new("two-step")
+        .step(StepBuilder::new(Capability::TextChat).build())
+        .step(StepBuilder::new(Capability::TextChat).build())
+        .build()
+}
+
+#[tokio::test]
+async fn an_anonymous_purpose_is_refused_when_identity_is_required() {
+    use crate::purpose::execute_purpose;
+
+    let adapter = Arc::new(FailAfterFirstAdapter {
+        id: "noop".to_string(),
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let mut config = test_config_with_noop();
+    config.constraints.require_auth = true;
+    let store = Arc::new(RecordingStore::default());
+    let gw = gw_from(config).with_store(store.clone());
+    gw.adapters.register_chat(adapter.clone()).await;
+
+    let err = execute_purpose(&gw, &two_step_purpose(), "do it")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, GatewayError::InvalidRequest { .. }),
+        "anonymous purpose under require_auth must refuse, got {err:?}"
+    );
+    assert_eq!(
+        adapter.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no step ran"
+    );
+}
+
+#[tokio::test]
+async fn a_purpose_run_for_a_caller_charges_every_step_to_it() {
+    use crate::purpose::execute_purpose_for;
+
+    let ok = Arc::new(CountingOkAdapter {
+        id: "noop".to_string(),
+        hits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let store = Arc::new(RecordingStore::default());
+    let mut config = test_config_with_noop();
+    allow_requests(&mut config, 10);
+    let gw = gw_from(config).with_store(store.clone());
+    gw.adapters.register_chat(ok).await;
+    let (subject, caller, session, project) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let origin = workflow_origin(subject, caller, session, project);
+
+    execute_purpose_for(&gw, &two_step_purpose(), "do it", &origin)
+        .await
+        .unwrap();
+
+    let rows = store.calls_for("noop");
+    assert_eq!(rows.len(), 2, "both steps left a row");
+    for row in &rows {
+        assert_eq!(row.subject_id, Some(subject));
+        assert_eq!(row.caller_id, Some(caller));
+        assert_eq!(row.session_id, Some(session));
+        assert_eq!(row.project_id, Some(project));
+    }
+}
+
+#[tokio::test]
+async fn a_purpose_that_fails_at_step_two_returns_step_one_as_served() {
+    use crate::purpose::execute_purpose_for;
+
+    let adapter = Arc::new(FailAfterFirstAdapter {
+        id: "noop".to_string(),
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let store = Arc::new(RecordingStore::default());
+    let gw = purpose_gateway(store.clone(), Some(10));
+    gw.adapters.register_chat(adapter.clone()).await;
+    let origin = workflow_origin(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+
+    let err = execute_purpose_for(&gw, &two_step_purpose(), "do it", &origin)
+        .await
+        .unwrap_err();
+
+    let mut step_one_ids: Vec<Uuid> = store
+        .calls_for("noop")
+        .into_iter()
+        .filter(|row| row.status == crate::store::CallStatus::Success)
+        .map(|row| row.id)
+        .collect();
+    step_one_ids.sort();
+    match &err {
+        GatewayError::WorkflowAborted {
+            source,
+            served_attributions,
+        } => {
+            assert!(
+                source.to_string().contains("step two"),
+                "the step failure is the source, got {source:?}"
+            );
+            let mut served: Vec<Uuid> = served_attributions.iter().map(|a| a.call_id).collect();
+            served.sort();
+            assert_eq!(served, step_one_ids, "step one is named as served");
+        }
+        other => panic!("a mid-purpose failure aborts with served legs, got {other:?}"),
+    }
+}

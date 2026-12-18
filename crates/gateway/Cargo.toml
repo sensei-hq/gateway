@@ -24,6 +24,14 @@ local-kokoro = ["local", "local-engine/kokoro"]
 # any `metrics` recorder (e.g. Prometheus); OTel export is via `tracing`
 # spans (set up an OpenTelemetry subscriber — no extra feature needed).
 metrics = ["dep:metrics"]
+# Store conformance suite (gh#241 S20): `store_conformance` module +
+# the `store_conformance` integration test, absent from default builds.
+conformance = []
+
+[[test]]
+name = "store_conformance"
+path = "tests/store_conformance.rs"
+required-features = ["conformance"]
 
 [dependencies]
 # Ergonomic `stream! { ... yield ev; ... }` macro used by
