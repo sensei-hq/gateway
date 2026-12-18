@@ -1,34 +1,32 @@
-# Checkpoint — 2026-12-16
+# Checkpoint — 2026-12-18
 
-Slice: serial merge finish — #250 (PR-8, #239 hot) reconciled with main.
+Slice: 0.17.0 release — bump cut, docs fix riding release branch.
 
 ## Done
 
-- Merged to main: #247 (PR-5), #249 (PR-6), #251 (PR-9), #252 (PR-10),
-  #253 (PR-11 docs), #248 (PR-7). #240 stack and #242 already landed.
-- #250 reconciled in /tmp/gw250 on feat/239-enforcement-hot: merged
-  origin/main; unions in error.rs/execute.rs/panel.rs/stream.rs;
-  stream rejection now settles via settle_quota (S13) + disarms guard.
-- Local gates on reconciled tree: workspace 2794 passed / 0 failed,
-  conformance 813 passed, clippy -D warnings clean, rustdoc clean,
-  fmt clean.
+- All stacks merged to main: #242 foundation, #240 stack (#243–#246),
+  #247 (PR-5), #249 (PR-6), #248 (PR-7), #251 (PR-9), #252 (PR-10),
+  #253 (PR-11 docs), #250 (PR-8) — merge 55ffa15b.
+- `make bump v=minor` on release-0.17.0: full check green, bump commit
+  1ca0ca0e, annotated tag v0.17.0 pushed, 11.1GiB target reclaimed.
+- Fix edits: quickstart + observability pins → v0.17.0, CHANGELOG
+  headed `## 0.17.0 (2026-12-18)`. docs_sync gate 3/3 green.
 
 ## Next command
 
-Push feat/239-enforcement-hot, watch PR #250 CI to green (rerun
---failed if macOS starves), merge #250. Then release commit: 0.17.0
-bump (`make bump`) + hand-edit quickstart v0.16.0 tag pin, verify
-shipped artifact, confirm main CI green, close #239/#240/#241.
+Push release-0.17.0 fix commit, PR → main, merge on green CI. Then
+verify shipped artifact (release-build a bin from tag v0.17.0, run
+--version), confirm main CI green, close #239/#240/#241. Sensei
+consumer re-pin to v0.17.0 pending (bump reminder).
 
 ## Open questions
 
 - Owner may revisit 9be58dd (throttled poll waits out the throttle).
 - Relay lane init blocked on user "Deliver account key" click +
   muse key deposit; then coordinate with StorySmith (rainy-radiance).
-- Builds volume regrows: `reclaim-space --only cargo --keep-days 0
-  --apply` before any full rebuild that hits disk pressure.
 
 ## Known-broken
 
-- Nothing locally. Site client browser tests need Playwright Chromium
-  (removed by reclaim-space); CI provisions its own.
+- Tag v0.17.0 tree: docs_sync red (quickstart pin lags) until fix
+  commit reaches main — same wart as v0.16.0 (d21f9a47). Harmless.
+- Site client browser tests need Playwright Chromium; CI provides it.
