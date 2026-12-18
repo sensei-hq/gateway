@@ -163,6 +163,28 @@ for wire compatibility with consumers (`sensei`, `strategos`), and
 
 ---
 
+## Usage reporting and costing (gh#241)
+
+Adapters report usage; the **engine** costs it (see
+[Budget & Cost](../governance/budget-and-cost.md) for `CostBasis`/`Attribution`).
+What each surface reports since gh#241:
+
+| Surface | Behaviour |
+|---|---|
+| Gemini | `output_tokens` **includes thinking tokens** (`thoughtsTokenCount` rides inside `candidatesTokenCount`); thinking is priced at the output rate and reported as `reasoning_tokens`. |
+| Anthropic | Cache reads/writes are reported **beside** `input_tokens` (unary `input_tokens` already includes cache reads — never double-count). Streamed input tokens arrive on `message_start` and are merged into the terminal usage, cache fields included. |
+| OpenRouter / Cloudflare (Workers AI) | Usage rides a **top-level** `usage` field, not the OpenAI `choices[0].usage` nest — the client reads the envelope the host actually sends. |
+| Ollama (chat) | `ChatResponseUsage` mirrored into `TokenUsage` (`prompt_eval_count` / `eval_count`). |
+| llama.cpp chat | Reports prompt/generated counts derived from the eval path (gh#241 S21). |
+| Media / TTS / local engines | Usually **no usage** — costed by the flat `per_request` fee when the operator declares one, else `Unpriced`/`Unmetered` semantics (never an invented zero). |
+
+The engine's rule is uniform: report usage → priced; flat-priced → the fee;
+served without usage → `Unmetered` (caps charged the candidate's presumption);
+no pricing configured → `Unpriced` (`cost: None`, skipped under a budget or dollar
+cap). Zero is an operator-declared price, never inferred from missing data.
+
+---
+
 ## The per-capability registry
 
 A single `dyn` object cannot be several traits at once, so storage becomes **one

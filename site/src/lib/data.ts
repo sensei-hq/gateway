@@ -72,7 +72,7 @@ export const features = {
 		{
 			tag: 'budget',
 			title: 'Budget filtering & metering',
-			body: 'Filter candidates by cost before a request goes out, and record real per-call spend so burn-rate is queryable.'
+			body: 'Filter candidates by cost before a request goes out, hold dollar caps pre-dispatch, and read the exact per-call attribution so burn-rate is queryable to the micro-dollar.'
 		},
 		{
 			tag: 'modalities',
@@ -97,7 +97,7 @@ export const features = {
 		{
 			tag: 'credentials',
 			title: 'BYOK credentials & quotas',
-			body: 'A separate vault seals API keys and OAuth/bearer tokens with envelope encryption; per-tier subscription quotas stop overspend before a request goes out.'
+			body: 'A separate vault seals API keys and OAuth/bearer tokens with envelope encryption; per-caller BYOK credentials and tier + per-caller quotas stop overspend before a request goes out.'
 		},
 		{
 			tag: 'tracing',

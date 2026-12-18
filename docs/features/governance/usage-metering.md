@@ -36,6 +36,21 @@ Feature: Usage metering
     Then the 80%-headroom model is tried first
 ```
 
+## Gateway-side row fields (gh#241)
+
+The gateway defines the ledger row torii persists; since gh#241 each
+`InferenceCall` also carries:
+
+- `cost_basis` — how the cost is known: `priced` / `unpriced` / `unmetered` /
+  `presumed` / `unbilled`. An `unpriced` row has `cost_usd: 0.0` with basis
+  `unpriced` — unknown is never a measured zero.
+- `charged_usd_micros` — what dollar caps charged for the call, in micros
+  (for `unmetered`/`presumed` calls, the serving candidate's presumption).
+  Aggregates sum `coalesce(charged_usd_micros, ceil(cost_usd × 1e6))`.
+- `caller_id` — the per-caller metering key; a row folds under the caller as
+  well as under its subject.
+- `reservations` — the quota holds the row settles.
+
 ## Notes
 
 - Stateful → lives in the data-tier, not the pure gateway core.

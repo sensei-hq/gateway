@@ -44,6 +44,21 @@ let gateway = gateway.with_execution_observer(Arc::new(DashboardSink));
 Observers fire on both success and exhaustion paths with the same trace the
 engine persists to the `GatewayStore`.
 
+## Attribution
+
+Every terminal call carries an `Attribution` — the call's itemized bill —
+on the surface you already read: `InferenceResponse.attribution` (unary),
+`StreamEvent::Done.attribution` / `StreamEvent::Error.attribution` (streamed),
+and `GatewayError::attribution()` / the `AllAttemptsFailed`/`AllGated`
+`attribution` fields (failures, present exactly when a failed ledger row was
+built). Fields: `call_id` (the ledger row id — your debit idempotency key),
+`router`, `model`, `api_model_id`, `usage`, `cost` (priced cost, `None` when
+unknown), `cost_basis` (`Priced` / `Unpriced` / `Unmetered` / `Presumed` /
+`Unbilled`), `cost_estimated`, `charged_usd_micros` (what caps were charged —
+the presumption for unmetered/presumed calls, never a silent $0) and
+`credential_source`. `Done` no longer carries separate `tokens`/`cost`
+scalars: read them from `attribution`.
+
 ## Spans
 
 `#[tracing::instrument]` spans (no feature needed; export via any OpenTelemetry

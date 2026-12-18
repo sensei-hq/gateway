@@ -59,7 +59,11 @@ Plus routing: `capability`, `model?`, `router?`, `chain?`, `budget?`,
 ### Response (`InferenceResponse`, JSON)
 
 `{success, content?, tool_calls[], usage?, estimated_cost?, actual_cost?,
-model?, degraded, routing?, reranked?}` — `reranked` carries the best-first
+attribution?, attempts[], finish_reason?, model?, routing?, reranked?}` —
+`attribution` (gh#241) is the call's itemized bill (`call_id`, `cost_basis`,
+`charged_usd_micros`, `credential_source`, priced `cost` when known; the
+ledger row's id is the debit idempotency key) and `attempts` the per-attempt
+trace. `reranked` carries the best-first
 ranked indices + scores for a `TextRerank` call (gh#208) — exported below as
 `wire_types.rs` structs that serialize through the SAME `#[serde]` impls as
 `InferenceRequest` / `InferenceResponse`, so the JSON is byte-identical by
