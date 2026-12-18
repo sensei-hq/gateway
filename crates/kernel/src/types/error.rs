@@ -1,6 +1,7 @@
 use super::capability::Capability;
 use super::config::{FallbackTrigger, MeterUnit, Window};
 use super::cost::{Attribution, TokenUsage};
+use uuid::Uuid;
 
 /// A caller-actionable remedy attached to a terminal `AllGated` when no candidate
 /// has a timed retry (every candidate is health-locked terminally, over budget, or
@@ -26,6 +27,10 @@ pub enum HumanAction {
     /// The request requires a caller credential and none was supplied for a
     /// candidate's router (gh#240).
     ProvideCredential,
+    /// Every candidate is unpriced under a dollar cap (gh#241 S14): no
+    /// waiting prices a model; the operator must declare pricing (or a
+    /// zero price, for a genuinely free model) for the serving model.
+    DeclarePricing,
 }
 
 /// The remedy as a sentence an operator can act on, because a `Debug`-rendered
@@ -45,6 +50,9 @@ impl std::fmt::Display for HumanAction {
                 "route to a model with a larger context window, or send less"
             }
             HumanAction::ProvideCredential => "supply the caller's provider credential",
+            HumanAction::DeclarePricing => {
+                "declare pricing for the serving model (a zero price for a genuinely free model)"
+            }
         })
     }
 }
@@ -88,12 +96,16 @@ pub enum GatewayError {
 
     /// A subject's subscription quota is exhausted for this unit/window. A hard
     /// stop (per-subject, not per-provider), so it does not trigger fallback.
-    #[error("quota exceeded: {used} of {limit} {unit:?} used in this {window:?}")]
+    #[error("{}", quota_exceeded_message(*unit, *window, *limit, *used, *subject, *requested))]
     QuotaExceeded {
         unit: MeterUnit,
         window: Window,
         limit: u64,
         used: u64,
+        /// The subject whose quota refused (gh#241 S11).
+        subject: Uuid,
+        /// What this call asked for in `unit` (its pre-call delta).
+        requested: u64,
     },
 
     #[error("timeout after {duration_ms}ms for model '{model}' on adapter '{adapter}'")]
@@ -297,6 +309,33 @@ impl From<reqwest::Error> for GatewayError {
         } else {
             GatewayError::Network(e)
         }
+    }
+}
+
+/// The two `QuotaExceeded` sentences (gh#241 S11): who refused and
+/// what was asked, or — when the ask alone exceeds the limit — that
+/// it can never fit (in which form the subject id is not printed).
+fn quota_exceeded_message(
+    unit: MeterUnit,
+    window: Window,
+    limit: u64,
+    used: u64,
+    subject: Uuid,
+    requested: u64,
+) -> String {
+    let effective_limit = if unit == MeterUnit::CostUsdMillis {
+        limit.saturating_mul(1_000)
+    } else {
+        limit
+    };
+    if requested > effective_limit {
+        format!(
+            "quota exceeded: a single request of {requested} {unit:?} can never fit              the {limit} {unit:?} limit for this {window:?}"
+        )
+    } else {
+        format!(
+            "quota exceeded for subject {subject}: requested {requested} {unit:?}              in this {window:?} (used {used} of {limit} {unit:?})"
+        )
     }
 }
 
@@ -957,6 +996,41 @@ mod tests {
                 skipped: Vec::new(),
             }
             .should_trigger_fallback(&all_triggers)
+        );
+    }
+
+    #[test]
+    fn quota_exceeded_display_names_the_request() {
+        let subject = Uuid::new_v4();
+        let err = GatewayError::QuotaExceeded {
+            unit: MeterUnit::Requests,
+            window: Window::Day,
+            limit: 100,
+            used: 100,
+            subject,
+            requested: 5,
+        };
+        let text = err.to_string();
+        assert!(text.contains("5"), "names what was asked: {text}");
+        assert!(text.contains(&subject.to_string()), "names who: {text}");
+    }
+
+    #[test]
+    fn a_request_larger_than_the_limit_says_it_can_never_fit() {
+        let subject = Uuid::new_v4();
+        let err = GatewayError::QuotaExceeded {
+            unit: MeterUnit::Requests,
+            window: Window::Day,
+            limit: 100,
+            used: 0,
+            subject,
+            requested: 500,
+        };
+        let text = err.to_string();
+        assert!(text.contains("can never fit"), "says so plainly: {text}");
+        assert!(
+            !text.contains(&subject.to_string()),
+            "the subject id is not printed: {text}"
         );
     }
 }

@@ -77,12 +77,15 @@ so quota counters never touch `f64`; the dollar `Cost` path stays `f64`.
 pub struct AuthContext {
     pub subject_id: Uuid,       // team/tenant the call is metered against
     pub tier: Option<String>,   // selects the configured TierConstraints
+    pub caller: Option<CallerCaps>, // gh#241 S16: per-caller key + own limits
 }
 // InferenceRequest.auth: Option<AuthContext>   (skipped on the wire when None)
 ```
 
 Opaque ids only — no tokens. `None` ⇒ the call is recorded without a subject and no
-quota is enforced.
+quota is enforced. With `caller` set, the row also folds under `caller.id` and
+`caller.limits` are reserved against that key alongside the subject's tier quota
+(gh#241 S16); the caller's set never loosens the subject's.
 
 ## 5. Enforcement — `Gateway::reserve_quota` (`src/engine/mod.rs`)
 

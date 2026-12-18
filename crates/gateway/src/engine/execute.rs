@@ -21,7 +21,9 @@ pub(super) enum StepOutcome {
     /// row travels WITH the outcome rather than through a side channel, so the two
     /// cannot disagree about which call is being described.
     /// Boxed to keep the enum small (the other variants carry no data).
-    Done(Box<(InferenceResponse, InferenceCall)>),
+    /// The `bool` is the row write's verdict (gh#241 S13): `execute`
+    /// commits the reservation only when the row was accepted.
+    Done(Box<(InferenceResponse, InferenceCall, bool)>),
     /// The candidate failed in a way that permits stepping down the chain (no
     /// adapter registered, or an error whose `should_trigger_fallback` is true);
     /// `execute` continues to the next candidate.
@@ -69,6 +71,11 @@ impl super::Gateway {
         // rather than about a walk that could not succeed (see
         // `engine::util::preflight`).
         super::util::preflight(&config, request)?;
+        // Enforceability before selection (gh#241 S14): limits that
+        // cannot be enforced (no store; dollar cap on a soft store)
+        // refuse HERE, ahead of selection work — the reserve below
+        // re-resolves and holds.
+        let _ = self.preflight_limits(&config, request)?;
 
         // 2. Build SelectionCriteria from request — the ONE construction site
         // (shared with streaming and the `selected_pricing` probe).
@@ -77,7 +84,11 @@ impl super::Gateway {
 
         // 3. Select all candidates
         let svc = self.selection_service(&config);
-        let result = svc.select_all(&criteria);
+        let mut result = svc.select_all(&criteria);
+        // Under a dollar cap, unpriced candidates are withheld before
+        // the hold is computed (gh#241 S14) — they cannot be priced
+        // into a reservation.
+        Self::withhold_unpriced(&mut result, &config, request);
 
         // 4. No candidates? Selection admitted nothing. If every skip was a gate
         // (health-lock / cooling / breaker-open / model-lockout / over-budget /
@@ -114,7 +125,14 @@ impl super::Gateway {
         // auth / matching constraints; the reservation is ended below —
         // `commit_quota` once a terminal row is recorded, `release_quota`
         // when none is.
-        let reservation = self.reserve_quota(&config, request, input_tokens).await?;
+        let attemptable: &[crate::selection::SelectedModel] = if request.allow_fallback {
+            &result.all_candidates
+        } else {
+            &result.all_candidates[..1]
+        };
+        let reservation = self
+            .reserve_quota(&config, request, input_tokens, attemptable)
+            .await?;
 
         // 5. Get fallback triggers from chain (or empty)
         let fallback_triggers = result
@@ -161,6 +179,13 @@ impl super::Gateway {
         // where the error still exists; consumed at exhaustion.
         let mut failure_facts: Option<super::attribution::FailureFacts> = None;
 
+        // Abandon settlement (gh#241 S15): armed here, told each
+        // dispatched candidate below, disarmed by every terminal path
+        // once its row is built. A cancelled/abandoned `execute`
+        // future drops it and the in-flight attempt settles as a row.
+        let abandon_guard =
+            super::attribution::AbandonGuard::new(self.store.clone(), reservation.clone());
+
         for (sequence, candidate) in (1_u8..).zip(result.all_candidates.iter().take(max_attempts)) {
             if let Some(action) = dead_routers.get(&candidate.router) {
                 tracing::debug!(
@@ -173,7 +198,26 @@ impl super::Gateway {
                 terminal_skips += 1;
                 continue;
             }
-            match self
+            abandon_guard.dispatching(super::attribution::AbandonFacts {
+                request: request.clone(),
+                candidate: candidate.clone(),
+                call_id,
+                usage: None,
+                presumption: super::util::hold_usd(
+                    candidate,
+                    super::util::estimate_input_tokens_pessimistic(&request.payload),
+                    match &request.payload {
+                        crate::types::request::Payload::Chat { max_tokens, .. } => *max_tokens,
+                        _ => None,
+                    },
+                )
+                .unwrap_or(0.0),
+                prior_charged_micros,
+                started: std::time::Instant::now(),
+                fallback_sequence: sequence.saturating_sub(1),
+                credential_source: None,
+            });
+            let outcome = self
                 .attempt_candidate(
                     request,
                     candidate,
@@ -184,11 +228,14 @@ impl super::Gateway {
                     call_id,
                     &mut prior_charged_micros,
                     &mut failure_facts,
+                    reservation.iter().map(|r| r.id).collect(),
+                    &abandon_guard,
                 )
-                .await
-            {
+                .await;
+            abandon_guard.idle();
+            match outcome {
                 StepOutcome::Done(boxed) => {
-                    let (mut response, call) = *boxed;
+                    let (mut response, call, accepted) = *boxed;
                     // AC10 — carry the routing decision out to the caller.
                     // `attempt_candidate` sees one candidate and cannot know why
                     // that candidate came first, so the attachment belongs here,
@@ -218,11 +265,12 @@ impl super::Gateway {
                         request.correlation_id.as_deref(),
                     ))
                     .await;
-                    // The row exists (`attempt_candidate` recorded it before
-                    // returning `Done`), so the hold converts to recorded
-                    // usage — end the reservation AFTER the record, never
-                    // before, or a concurrent reserve between would slip in.
-                    super::commit_quota(&self.store, &reservation, &call).await;
+                    // Settlement (gh#241 S13): the row was accepted →
+                    // commit the hold (after the record, never before,
+                    // or a concurrent reserve between would slip in);
+                    // refused → leave the hold to expire or be ended
+                    // by the row when it lands.
+                    super::settle_quota(&self.store, &reservation, Some(&call), accepted).await;
                     return Ok(response);
                 }
                 StepOutcome::FallBack => continue,
@@ -246,8 +294,13 @@ impl super::Gateway {
                 let phase = probe.phase(&attempt.model).await;
                 if phase.is_in_flight() {
                     // No row is recorded on this path, so the hold rolls
-                    // back rather than converting to usage.
-                    super::release_quota(&self.store, &reservation).await;
+                    // back rather than converting to usage. Disarm
+                    // first (gh#241 S15): the release below is the
+                    // settlement, not the guard's.
+                    abandon_guard.disarm();
+                    for r in &reservation {
+                        super::release_quota(&self.store, &Some(r.clone())).await;
+                    }
                     return Err(GatewayError::ModelNotReady {
                         model: attempt.model.clone(),
                         phase,
@@ -354,12 +407,17 @@ impl super::Gateway {
                     duration_ms: last.duration_ms,
                     fallback_sequence: last.sequence.saturating_sub(1),
                     credential_source: last.credential_source,
+                    reservations: reservation.iter().map(|r| r.id).collect(),
                 },
             )),
             _ => None,
         };
+        // The exhaustion outcome is decided and its row (if any)
+        // built: disarm before the write (gh#241 S15).
+        abandon_guard.disarm();
+        let mut row_accepted = false;
         if let Some(call) = &failed_call {
-            self.record_call(call).await;
+            row_accepted = self.record_call(call).await;
             self.record_trace(build_trace(
                 call,
                 &result,
@@ -377,12 +435,16 @@ impl super::Gateway {
             ))
             .await;
         }
-        // End the reservation: the failed row was recorded (converts to
-        // usage) or no attempt ever ran (nothing to convert — roll back).
-        match &failed_call {
-            Some(call) => super::commit_quota(&self.store, &reservation, call).await,
-            None => super::release_quota(&self.store, &reservation).await,
-        }
+        // End the reservation by the settlement rule (gh#241 S13):
+        // recorded row → commit; refused write → hold left to expire;
+        // no attempt ever ran → roll back.
+        super::settle_quota(
+            &self.store,
+            &reservation,
+            failed_call.as_ref(),
+            row_accepted,
+        )
+        .await;
 
         // SP-OPS-1.3: carry the retryability the walk already classified, instead of
         // discarding it. `HardFailure` is the non-limit class (5xx / network /
@@ -430,7 +492,7 @@ impl super::Gateway {
     /// routing decision, which does not exist until the walk is over (see
     /// [`build_trace`]).
     #[tracing::instrument(
-        skip(self, request, candidate, attempts, contributions, call_id, prior_charged_micros, failure_facts),
+        skip(self, request, candidate, attempts, contributions, call_id, prior_charged_micros, failure_facts, reservation_ids, abandon),
         fields(
             sequence,
             router = %candidate.router,
@@ -450,6 +512,8 @@ impl super::Gateway {
         call_id: Uuid,
         prior_charged_micros: &mut u64,
         failure_facts: &mut Option<super::attribution::FailureFacts>,
+        reservation_ids: Vec<Uuid>,
+        abandon: &super::attribution::AbandonGuard,
     ) -> StepOutcome {
         let start = Instant::now();
 
@@ -476,6 +540,7 @@ impl super::Gateway {
         // Whose credential that is, for the attempt and the ledger row. `None`
         // only when the attempt was refused before it had one.
         let credential_source = auth.as_ref().ok().map(|auth| auth.source());
+        abandon.note_credential_source(credential_source);
         let outcome = match auth {
             Err(e) => Some(Err(e)),
             // Dispatch by capability to the matching registry map + typed
@@ -619,14 +684,19 @@ impl super::Gateway {
                         duration_ms,
                         fallback_sequence: sequence.saturating_sub(1),
                         credential_source,
+                        reservations: reservation_ids.clone(),
                     },
                 );
-                self.record_call(&call).await;
+                // Outcome decided, row built: disarm BEFORE awaiting
+                // the write, so a drop mid-write cannot write a
+                // second (abandoned) row (gh#241 S15).
+                abandon.disarm();
+                let accepted = self.record_call(&call).await;
                 response.attribution = Some(attribution);
 
                 // The row rides the outcome so `execute` can link this call's trace
                 // to it — see the variant's own note.
-                StepOutcome::Done(Box::new((response, call)))
+                StepOutcome::Done(Box::new((response, call, accepted)))
             }
             Err(err) => {
                 let duration_ms = start.elapsed().as_millis() as u64;

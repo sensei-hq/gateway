@@ -48,6 +48,7 @@ pub(super) fn preflight(
     validate_decision_payload(&request.payload)?;
     validate_payload_kind(request)?;
     validate_routing(request.routing.as_ref())?;
+    validate_auth(&config.constraints, request)?;
     validate_model_pin(request)?;
     validate_credentials(request, config)?;
     Ok(())
@@ -182,6 +183,23 @@ fn payload_kind(payload: &Payload) -> &'static str {
 /// Rejecting the pair on one entry point only would be the same defect as a
 /// preference reaching one entry point and not the other, which is why this runs
 /// in [`preflight`].
+/// Refuse an anonymous request when identity is required
+/// (gh#241 S17): with `require_auth` set, no code path reaches a
+/// provider without an `AuthContext`. The flag requires identity,
+/// not a cap — an identified call with no limits still serves.
+pub(crate) fn validate_auth(
+    constraints: &crate::types::config::ConstraintsConfig,
+    request: &InferenceRequest,
+) -> Result<(), GatewayError> {
+    if constraints.require_auth && request.auth.is_none() {
+        return Err(GatewayError::InvalidRequest {
+            message: "authentication required: request carries no auth context                       (require_auth is enabled)"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_routing(routing: Option<&RoutingPreferences>) -> Result<(), GatewayError> {
     let both = routing.is_some_and(|p| p.order.is_some() && p.ranking.is_some());
     if both {
@@ -254,26 +272,43 @@ pub(super) fn stream_error_code(err: &GatewayError) -> String {
 /// reservation default (gh#198) computes window starts in `store.rs`. One
 /// derivation of the period table — a second would drift, which is how a
 /// "same" number quietly becomes two.
-pub(crate) fn window_start(now: DateTime<Utc>, w: Window) -> DateTime<Utc> {
-    let period = match w {
+/// How long a window lasts (gh#241 S13): the one place window
+/// lengths are spelled, read by both `window_start` and the hold
+/// expiry rule (`held_at + min(ttl, window)`).
+pub(crate) fn window_period(w: Window) -> chrono::Duration {
+    match w {
         Window::Day => chrono::Duration::days(1),
         Window::Week => chrono::Duration::days(7),
         Window::Month => chrono::Duration::days(30),
-    };
-    now - period
+    }
+}
+
+pub(crate) fn window_start(now: DateTime<Utc>, w: Window) -> DateTime<Utc> {
+    now - window_period(w)
 }
 
 /// Read a subject's aggregated usage for a given meter unit.
 ///
 /// `pub(crate)` for the same reason as [`window_start`]: the store's
 /// reservation default reads usage through this one function.
+/// A limit expressed in the units [`usage_value`] counts (gh#241
+/// S10): configured dollar limits are milli-USD (the `CostUsdMillis`
+/// spelling), usage counts micro-USD, so comparisons convert here —
+/// the ONE conversion site both reserve paths read through.
+pub(crate) fn limit_value(limit: &crate::types::config::QuotaLimit) -> u64 {
+    match limit.unit {
+        MeterUnit::CostUsdMillis => limit.limit.saturating_mul(1_000),
+        _ => limit.limit,
+    }
+}
+
 pub(crate) fn usage_value(u: &UsageTotals, unit: MeterUnit) -> u64 {
     match unit {
         MeterUnit::Requests => u.requests,
         MeterUnit::InputTokens => u.input_tokens,
         MeterUnit::OutputTokens => u.output_tokens,
         MeterUnit::TotalTokens => u.total_tokens,
-        MeterUnit::CostUsdMillis => u.cost_usd_millis,
+        MeterUnit::CostUsdMillis => u.cost_usd_micros,
     }
 }
 
@@ -284,12 +319,34 @@ pub(crate) fn usage_value(u: &UsageTotals, unit: MeterUnit) -> u64 {
 ///
 /// `pub(crate)` for the same reason as [`window_start`]: the engine's quota
 /// reservation (gh#198) builds its deltas from this one function.
-pub(crate) fn call_estimate(unit: MeterUnit, input_tokens: u32) -> u64 {
+pub(crate) fn call_estimate(unit: MeterUnit, input_tokens: u32, hold_micros: u64) -> u64 {
     match unit {
         MeterUnit::Requests => 1,
         MeterUnit::InputTokens | MeterUnit::TotalTokens => input_tokens as u64,
-        MeterUnit::OutputTokens | MeterUnit::CostUsdMillis => 0,
+        MeterUnit::OutputTokens => 0,
+        // gh#241 S14: the dollar delta IS the hold (micro-USD of the
+        // dearest attemptable candidate, computed in reserve_quota).
+        MeterUnit::CostUsdMillis => hold_micros,
     }
+}
+
+/// The pre-dispatch hold for a dollar cap, in micro-USD (gh#241
+/// S14): the dearest attemptable candidate's `hold_usd` — a walk may
+/// land on any of them, so the reservation must cover the worst.
+/// Unpriced candidates contribute nothing (under a dollar cap they
+/// are withheld before this runs; elsewhere no dollar limit reads
+/// the figure). No candidates, or none priced, holds nothing.
+pub(crate) fn hold_cost_micros(
+    candidates: &[crate::selection::SelectedModel],
+    input_tokens_pessimistic: u32,
+    max_output_tokens: Option<u32>,
+) -> u64 {
+    candidates
+        .iter()
+        .filter_map(|c| hold_usd(c, input_tokens_pessimistic, max_output_tokens))
+        .map(kernel::types::cost::usd_to_micros_ceil)
+        .max()
+        .unwrap_or(0)
 }
 
 /// Count `text` in cl100k BPE tokens (AG-8 #153: a real tokenizer, not a
@@ -842,6 +899,7 @@ mod tests {
     use super::*;
     use crate::skip_reason::SkipReason;
     use crate::types::request::{Message, MessageContent, MessageRole, ToolCall, ToolDefinition};
+    use std::collections::HashMap;
 
     /// One payload of every kind.
     fn a_payload_of_every_kind() -> Vec<Payload> {
@@ -2046,5 +2104,120 @@ mod tests {
         };
         let expected = count_tokens("A timelapse of a blooming flower") as u32;
         assert_eq!(estimate_input_tokens(&payload), expected);
+    }
+
+    // gh#241 S14: the pre-dispatch hold.
+    fn hold_candidate(
+        id: &str,
+        input_per_1k: f64,
+        output_per_1k: f64,
+        max_output_tokens: u32,
+    ) -> crate::selection::SelectedModel {
+        use crate::types::config::{ModelConfig, ModelPricing, RouterConfig};
+        crate::selection::SelectedModel {
+            model: id.to_string(),
+            router: "r".to_string(),
+            router_config: RouterConfig {
+                adapter: None,
+                url: "http://localhost".to_string(),
+                api_key_env: None,
+                api_key: None,
+                bearer_token: None,
+                enabled: true,
+                timeout_ms: None,
+                headers: HashMap::new(),
+            },
+            model_config: ModelConfig {
+                id: id.to_string(),
+                api_model_id: None,
+                provider: "r".to_string(),
+                family: None,
+                capabilities: vec![Capability::TextChat],
+                context_window: 8192,
+                max_output_tokens,
+                pricing: Some(ModelPricing {
+                    input_per_1k,
+                    output_per_1k,
+                    per_request: None,
+                    cached_input_per_1k: None,
+                    cache_write_per_1k: None,
+                }),
+                catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
+            },
+            api_model_id: id.to_string(),
+            priority: 1,
+            cost_estimate: None,
+            plane: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_hold_is_the_dearest_attemptable_candidate() {
+        let cheap = hold_candidate("cheap", 0.001, 0.001, 100);
+        let dear = hold_candidate("dear", 0.01, 0.02, 1000);
+        let both = hold_cost_micros(&[cheap.clone(), dear.clone()], 1000, None);
+        let dear_only = hold_cost_micros(&[dear], 1000, None);
+        let cheap_only = hold_cost_micros(&[cheap], 1000, None);
+        assert_eq!(both, dear_only, "the hold prices the dearest attemptable");
+        assert!(both > cheap_only);
+    }
+
+    #[test]
+    fn only_the_primary_is_held_when_fallback_is_off() {
+        // The engine passes a one-candidate slice when fallback is off;
+        // the hold must then price only that candidate (its caller-side
+        // pin is the engine test of the same name in reservation_tests).
+        let cheap = hold_candidate("cheap", 0.001, 0.001, 100);
+        let dear = hold_candidate("dear", 0.01, 0.02, 1000);
+        let primary_only = hold_cost_micros(std::slice::from_ref(&cheap), 1000, None);
+        let all = hold_cost_micros(&[cheap, dear], 1000, None);
+        assert!(primary_only < all);
+    }
+
+    #[test]
+    fn the_hold_counts_tool_calls_in_the_history() {
+        let mut heavy = Message::text(MessageRole::Assistant, "");
+        heavy.tool_calls = vec![ToolCall {
+            id: "call_1".to_string(),
+            name: "search".to_string(),
+            arguments: "x".repeat(1200),
+        }];
+        let payload = Payload::Chat {
+            messages: vec![heavy],
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        };
+        let plain = estimate_input_tokens(&payload);
+        let pessimistic = estimate_input_tokens_pessimistic(&payload);
+        assert!(
+            pessimistic > plain,
+            "tool-call arguments count pessimistically ({pessimistic} > {plain})"
+        );
+        let candidate = hold_candidate("m", 0.001, 0.001, 100);
+        let hold_plain = hold_usd(&candidate, plain, None).expect("priced");
+        let hold_pessimistic = hold_usd(&candidate, pessimistic, None).expect("priced");
+        assert!(hold_pessimistic > hold_plain);
+    }
+
+    #[test]
+    fn the_hold_prices_max_tokens_when_set_and_the_model_ceiling_when_not() {
+        let candidate = hold_candidate("m", 0.001, 0.01, 1024);
+        let capped = hold_usd(&candidate, 100, Some(10)).unwrap();
+        let uncapped = hold_usd(&candidate, 100, None).unwrap();
+        let at_ceiling = hold_usd(&candidate, 100, Some(1024)).unwrap();
+        assert!(capped < uncapped, "an explicit cap lowers the hold");
+        assert_eq!(uncapped, at_ceiling, "unset means the model ceiling");
     }
 }

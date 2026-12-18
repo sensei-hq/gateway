@@ -19,7 +19,7 @@ use crate::store::{
     CallStatus, GatewayStore, InferenceCall, Reservation, StoredTrace, UsageTotals,
 };
 use crate::types::capability::Capability;
-use crate::types::config::{FallbackChainConfig, GatewayConfig, MeterUnit, QuotaLimit, Window};
+use crate::types::config::{FallbackChainConfig, GatewayConfig, MeterUnit, QuotaLimit};
 use crate::types::cost::{Cost, TokenUsage};
 use crate::types::error::GatewayError;
 use crate::types::request::{InferenceRequest, InferenceResponse, StreamEvent};
@@ -144,6 +144,10 @@ pub struct Gateway {
     /// rebuild when `with_resilience` changes it.
     resilience_min_samples: u32,
 }
+
+/// The subject's limit set and the caller's, as resolved by
+/// `Gateway::effective_limits` (gh#241 S16).
+type LimitSets = (Vec<QuotaLimit>, Vec<QuotaLimit>);
 
 impl Gateway {
     pub fn new(
@@ -888,11 +892,15 @@ impl Gateway {
     /// The call is taken by REFERENCE so the caller can keep it: `execute` writes
     /// the call's trace after its walk, and the trace names this row
     /// ([`Self::record_trace`]).
-    async fn record_call(&self, call: &InferenceCall) {
-        if let Some(store) = &self.store
-            && let Err(e) = store.insert_inference_call(call).await
-        {
-            tracing::warn!(error = %e, "failed to record inference call (metering is best-effort)");
+    /// Persist one ledger row; `true` when the store accepted it
+    /// (gh#241 S13) — the caller settles the reservation from this:
+    /// accepted → commit, refused → leave the hold to expire. No
+    /// store attached counts as accepted (no reservation exists then
+    /// either, so nothing is left dangling).
+    async fn record_call(&self, call: &InferenceCall) -> bool {
+        match &self.store {
+            None => true,
+            Some(store) => store.insert_inference_call(call).await.is_ok(),
         }
     }
 
@@ -1049,30 +1057,172 @@ impl Gateway {
         config: &GatewayConfig,
         request: &InferenceRequest,
         input_tokens: u32,
-    ) -> Result<Option<Reservation>, GatewayError> {
+        attemptable: &[crate::selection::SelectedModel],
+    ) -> Result<Vec<Reservation>, GatewayError> {
         let Some(auth) = &request.auth else {
-            return Ok(None);
+            return Ok(Vec::new());
+        };
+        let Some((subject_limits, caller_limits)) = self.preflight_limits(config, request)? else {
+            return Ok(Vec::new());
+        };
+        let store = self.store.as_ref().expect("preflight_limits checked");
+
+        // The dollar hold (gh#241 S14): when a dollar limit is in
+        // effect — subject OR caller — this call reserves the DEAREST
+        // attemptable candidate's hold before dispatch — the walk may
+        // land on any of them. Computed only when a dollar limit
+        // applies, so non-dollar paths pay nothing. Settlement (S13)
+        // frees the unused part when the row lands at actuals.
+        let any_dollar = subject_limits
+            .iter()
+            .chain(caller_limits.iter())
+            .any(|l| l.unit == MeterUnit::CostUsdMillis);
+        let hold_micros = if any_dollar {
+            let max_output = match &request.payload {
+                crate::types::request::Payload::Chat { max_tokens, .. } => *max_tokens,
+                _ => None,
+            };
+            util::hold_cost_micros(
+                attemptable,
+                util::estimate_input_tokens_pessimistic(&request.payload),
+                max_output,
+            )
+        } else {
+            0
         };
 
-        // Resolve the tier's constraints: the named tier, else the default.
-        let constraints = auth
-            .tier
-            .as_deref()
-            .and_then(|t| config.constraints.tiers.get(t))
-            .or(config.constraints.default.as_ref());
-        let Some(constraints) = constraints else {
-            return Ok(None);
+        // One pre-call delta per limit; the store's `reserve` checks
+        // each set atomically (a hold for impls that override it, the
+        // soft read-then-check for those that don't). Subject set
+        // first, then the caller's set against the caller's own key
+        // (gh#241 S16): a caller refusal releases the subject hold
+        // taken moments before, so a refused call holds nothing.
+        let deltas_for = |limits: &[QuotaLimit]| {
+            limits
+                .iter()
+                .map(|l| {
+                    (
+                        l.unit,
+                        l.window,
+                        call_estimate(l.unit, input_tokens, hold_micros),
+                    )
+                })
+                .collect::<Vec<_>>()
         };
-
-        // Effective limits = tier-wide quota + this capability's overrides.
-        let mut limits: Vec<&QuotaLimit> = constraints.quota.iter().collect();
-        if let Some(extra) = constraints.per_capability.get(&request.capability) {
-            limits.extend(extra.iter());
+        let mut reservations = Vec::new();
+        if !subject_limits.is_empty() {
+            let deltas = deltas_for(&subject_limits);
+            reservations.push(
+                store
+                    .reserve(auth.subject_id, &deltas, &subject_limits)
+                    .await?,
+            );
         }
-        if limits.is_empty() {
+        if !caller_limits.is_empty() {
+            let caller = auth.caller.as_ref().expect("caller limits imply a caller");
+            let deltas = deltas_for(&caller_limits);
+            match store.reserve(caller.id, &deltas, &caller_limits).await {
+                Ok(r) => reservations.push(r),
+                Err(e) => {
+                    for r in &reservations {
+                        release_quota(&self.store, &Some(r.clone())).await;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(reservations)
+    }
+
+    /// The limits that apply to `request` (gh#241 S12/S16): the
+    /// subject's set — the named tier's quota (else the default
+    /// tier's) plus this capability's overrides — and the caller's
+    /// own set when the auth carries per-caller caps. Pure — no
+    /// store, no refusal — so every consumer reads the same sets.
+    /// Either set is empty when it does not apply (no auth, no
+    /// matching tier, no caller).
+    fn effective_limits(config: &GatewayConfig, request: &InferenceRequest) -> LimitSets {
+        let caller_limits = request
+            .auth
+            .as_ref()
+            .and_then(|a| a.caller.as_ref())
+            .map(|c| c.limits.clone())
+            .unwrap_or_default();
+        let subject_limits = {
+            let Some(auth) = &request.auth else {
+                return (Vec::new(), caller_limits);
+            };
+            let constraints = auth
+                .tier
+                .as_deref()
+                .and_then(|t| config.constraints.tiers.get(t))
+                .or(config.constraints.default.as_ref());
+            let Some(constraints) = constraints else {
+                return (Vec::new(), caller_limits);
+            };
+            let mut limits: Vec<QuotaLimit> = constraints.quota.clone();
+            if let Some(extra) = constraints.per_capability.get(&request.capability) {
+                limits.extend(extra.iter().cloned());
+            }
+            limits
+        };
+        (subject_limits, caller_limits)
+    }
+
+    /// Withhold unpriced candidates under a dollar cap (gh#241 S14):
+    /// a candidate with no pricing has no computable hold, so a
+    /// dollar-capped call must not start on it — it moves to
+    /// `skipped` with `UnpricedUnderCostCap` (gated
+    /// `Terminal(DeclarePricing)`), priced candidates stay in order,
+    /// and the selection decision is left exactly as produced. No
+    /// dollar limit in effect → no-op: unpriced chains keep serving
+    /// under requests/token caps.
+    fn withhold_unpriced(
+        result: &mut crate::selection::SelectionResult,
+        config: &GatewayConfig,
+        request: &InferenceRequest,
+    ) {
+        let (subject_limits, caller_limits) = Self::effective_limits(config, request);
+        if !subject_limits
+            .iter()
+            .chain(caller_limits.iter())
+            .any(|l| l.unit == MeterUnit::CostUsdMillis)
+        {
+            return;
+        }
+        let mut withheld: Vec<crate::selection::SelectedModel> = Vec::new();
+        result.all_candidates.retain(|c| {
+            if c.model_config.pricing.is_none() {
+                withheld.push(c.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for c in withheld {
+            result.skipped.push(crate::selection::SkippedCandidate {
+                model: c.model.clone(),
+                router: c.router.clone(),
+                reason: crate::skip_reason::SkipReason::UnpricedUnderCostCap,
+            });
+        }
+    }
+
+    /// Whether `limits` may be enforced at all (gh#241 S12): `Ok(None)`
+    /// when nothing applies; `InvalidConfig` when limits apply but no
+    /// store is attached (the gh#198 fail-open), or when a DOLLAR limit
+    /// meets a store that does not hold reservations — the soft check
+    /// would let concurrent calls jointly overshoot it. No path reaches
+    /// `reserve` past this gate.
+    fn preflight_limits(
+        &self,
+        config: &GatewayConfig,
+        request: &InferenceRequest,
+    ) -> Result<Option<LimitSets>, GatewayError> {
+        let (subject_limits, caller_limits) = Self::effective_limits(config, request);
+        if subject_limits.is_empty() && caller_limits.is_empty() {
             return Ok(None);
         }
-
         // Limits configured, nothing to enforce them against: fail closed.
         // (Before gh#198 this returned `Ok` — a hard limit that silently
         // never engaged, the #198 fail-open.)
@@ -1083,19 +1233,30 @@ impl Gateway {
                     .to_string(),
             ));
         };
-
-        // One pre-call delta per effective limit; the store's `reserve`
-        // checks the whole set atomically (a hold for impls that override
-        // it, the soft read-then-check for those that don't).
-        let deltas: Vec<(MeterUnit, Window, u64)> = limits
-            .iter()
-            .map(|l| (l.unit, l.window, call_estimate(l.unit, input_tokens)))
-            .collect();
-        let owned_limits: Vec<QuotaLimit> = limits.into_iter().cloned().collect();
-        let reservation = store
-            .reserve(auth.subject_id, &deltas, &owned_limits)
-            .await?;
-        Ok(Some(reservation))
+        // Caller caps need a holding store for ANY unit (gh#241 S16):
+        // settlement applies to both reservations, and a soft check
+        // would let a caller's concurrent calls jointly overshoot.
+        if !caller_limits.is_empty() && !store.enforces_hard_caps() {
+            return Err(GatewayError::InvalidConfig(
+                "per-caller quota limits require a store that holds reservations \
+                 atomically — this GatewayStore does not; attach a holding store or \
+                 remove the caller limits"
+                    .to_string(),
+            ));
+        }
+        if !store.enforces_hard_caps()
+            && subject_limits
+                .iter()
+                .any(|l| l.unit == MeterUnit::CostUsdMillis)
+        {
+            return Err(GatewayError::InvalidConfig(
+                "a dollar (CostUsdMillis) quota limit requires a store that holds \
+                 reservations atomically — this GatewayStore does not; attach a holding \
+                 store or remove the dollar limits"
+                    .to_string(),
+            ));
+        }
+        Ok(Some((subject_limits, caller_limits)))
     }
 
     /// Like [`Gateway::new`], but with a store: validate `config` first and
@@ -1116,7 +1277,7 @@ impl Gateway {
         store: Option<Arc<dyn GatewayStore>>,
     ) -> Result<Self, GatewayError> {
         crate::config::validate_config(&config)?;
-        crate::config::validate_quota_store_pair(&config.constraints, store.is_some())?;
+        crate::config::validate_quota_store_pair(&config.constraints, store.as_deref())?;
         let gateway = Self::new(config, adapters, circuit_breaker);
         Ok(match store {
             Some(store) => gateway.with_store(store),
@@ -1301,10 +1462,47 @@ pub(super) async fn commit_quota(
         output_tokens: recorded.output_tokens.unwrap_or(0) as u64,
         total_tokens: recorded.input_tokens.unwrap_or(0) as u64
             + recorded.output_tokens.unwrap_or(0) as u64,
-        cost_usd_millis: (recorded.cost_usd.max(0.0) * 1000.0).round() as u64,
+        cost_usd_micros: recorded
+            .charged_usd_micros
+            .unwrap_or_else(|| kernel::types::cost::usd_to_micros_ceil(recorded.cost_usd.max(0.0))),
     };
     if let Err(e) = store.commit(r, &actual).await {
         tracing::warn!(error = %e, "failed to commit quota reservation (metering is best-effort)");
+    }
+}
+
+/// Settle a reservation from its row's write outcome (gh#241 S13):
+/// row accepted → `commit` (the row names the reservation, so for a
+/// holding store the insert already ended the hold and this commit
+/// is the no-op clause 4 promises); row built but the write failed
+/// or timed out → leave the hold (it ends when the row lands or the
+/// hold expires) and warn naming the reservation ids and call; no
+/// row built → `release`. The ONE settlement rule both entry points
+/// read through.
+pub(super) async fn settle_quota(
+    store: &Option<Arc<dyn GatewayStore>>,
+    reservations: &[Reservation],
+    row: Option<&InferenceCall>,
+    accepted: bool,
+) {
+    match (row, accepted) {
+        (Some(call), true) => {
+            for r in reservations {
+                commit_quota(store, &Some(r.clone()), call).await;
+            }
+        }
+        (Some(call), false) => {
+            tracing::warn!(
+                call_id = %call.id,
+                reservations = ?call.reservations,
+                "ledger row write failed or timed out; quota hold left to expire (gh#241 S13)"
+            );
+        }
+        (None, _) => {
+            for r in reservations {
+                release_quota(store, &Some(r.clone())).await;
+            }
+        }
     }
 }
 

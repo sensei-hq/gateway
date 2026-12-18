@@ -1523,6 +1523,8 @@ pub(super) fn authed(subject: Uuid, tier: Option<&str>) -> InferenceRequest {
     r.auth = Some(AuthContext {
         subject_id: subject,
         tier: tier.map(Into::into),
+
+        caller: None,
     });
     r
 }
@@ -1549,6 +1551,7 @@ async fn execute_enforces_request_quota_as_hard_stop() {
             },
         )]),
         default: None,
+        require_auth: false,
     };
     let gw = constrained_gateway(constraints, store.clone());
     register_noop(&gw).await;
@@ -1558,18 +1561,27 @@ async fn execute_enforces_request_quota_as_hard_stop() {
 
     gw.execute(&req).await.unwrap(); // within quota, records 1
     let err = gw.execute(&req).await.unwrap_err(); // exceeds
-    assert!(
-        matches!(
-            err,
-            GatewayError::QuotaExceeded {
-                unit: MeterUnit::Requests,
-                window: Window::Day,
-                limit: 1,
-                used: 1,
-            }
-        ),
-        "expected QuotaExceeded, got {err:?}"
-    );
+    match err {
+        GatewayError::QuotaExceeded {
+            unit,
+            window,
+            limit,
+            used,
+            subject: refused_subject,
+            requested,
+        } => {
+            assert_eq!(unit, MeterUnit::Requests);
+            assert_eq!(window, Window::Day);
+            assert_eq!(limit, 1);
+            assert_eq!(used, 1);
+            assert_eq!(
+                refused_subject, subject,
+                "the refusal names the subject (gh#241 S11)"
+            );
+            assert_eq!(requested, 1, "and what the call asked for");
+        }
+        other => panic!("expected QuotaExceeded, got {other:?}"),
+    }
     // The blocked call contacted no provider, so only the first recorded.
     let usage = store
         .get_usage_since(subject, Utc::now() - chrono::Duration::hours(1))
@@ -1589,6 +1601,7 @@ async fn execute_without_auth_bypasses_quota() {
             quota: requests_per_day(1),
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let gw = constrained_gateway(constraints, store);
     register_noop(&gw).await;
@@ -1607,6 +1620,7 @@ async fn execute_uses_default_tier_when_tier_absent() {
             quota: requests_per_day(1),
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let gw = constrained_gateway(constraints, store);
     register_noop(&gw).await;
@@ -1634,6 +1648,7 @@ async fn execute_enforces_per_capability_override() {
             },
         )]),
         default: None,
+        require_auth: false,
     };
     let gw = constrained_gateway(constraints, store);
     register_noop(&gw).await;
@@ -1661,6 +1676,7 @@ fn try_new_with_store_rejects_quota_constraints_without_a_store() {
             quota: requests_per_day(1),
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let err = match Gateway::try_new_with_store(
         config,
@@ -1693,6 +1709,65 @@ fn try_new_with_store_accepts_no_quota_without_a_store() {
 }
 
 #[test]
+fn try_new_with_store_refuses_a_dollar_tier_on_a_soft_store() {
+    // gh#241 S12: a dollar cap needs a store that holds reservations;
+    // the checked construction refuses the pairing up front.
+    let mut config = test_config_with_noop();
+    config.constraints = ConstraintsConfig {
+        tiers: HashMap::new(),
+        default: Some(TierConstraints {
+            quota: vec![QuotaLimit {
+                unit: crate::types::config::MeterUnit::CostUsdMillis,
+                window: crate::types::config::Window::Day,
+                limit: 1_000_000,
+            }],
+            per_capability: HashMap::new(),
+        }),
+        require_auth: false,
+    };
+    let soft: Arc<dyn crate::store::GatewayStore> =
+        Arc::new(SoftOnlyStore(Arc::new(InMemoryStore::default())));
+    let err = match Gateway::try_new_with_store(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        Some(soft),
+    ) {
+        Ok(_) => panic!("a dollar tier on a soft store must fail construction"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, GatewayError::InvalidConfig(_)),
+        "expected InvalidConfig, got {err:?}"
+    );
+}
+
+#[test]
+fn try_new_with_store_accepts_a_dollar_tier_on_a_holding_store() {
+    let mut config = test_config_with_noop();
+    config.constraints = ConstraintsConfig {
+        tiers: HashMap::new(),
+        default: Some(TierConstraints {
+            quota: vec![QuotaLimit {
+                unit: crate::types::config::MeterUnit::CostUsdMillis,
+                window: crate::types::config::Window::Day,
+                limit: 1_000_000,
+            }],
+            per_capability: HashMap::new(),
+        }),
+        require_auth: false,
+    };
+    let holding: Arc<dyn crate::store::GatewayStore> = Arc::new(InMemoryStore::default());
+    Gateway::try_new_with_store(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        Some(holding),
+    )
+    .expect("a dollar tier on a holding store is accepted");
+}
+
+#[test]
 fn try_new_with_store_accepts_quota_constraints_with_a_store() {
     let mut config = test_config_with_noop();
     config.constraints = ConstraintsConfig {
@@ -1701,6 +1776,7 @@ fn try_new_with_store_accepts_quota_constraints_with_a_store() {
             quota: requests_per_day(1),
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let store: Arc<dyn crate::store::GatewayStore> = Arc::new(InMemoryStore::default());
     Gateway::try_new_with_store(
@@ -1724,6 +1800,7 @@ async fn execute_fails_closed_when_quotas_are_configured_but_no_store_is_attache
             quota: requests_per_day(1),
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let gw = Gateway::new(
         config,
@@ -1754,6 +1831,7 @@ async fn concurrent_reserved_calls_cannot_exceed_a_hard_limit() {
             quota: requests_per_day(5),
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let gw = constrained_gateway(constraints, store.clone());
     register_noop(&gw).await;
@@ -1857,6 +1935,7 @@ async fn default_reserve_falls_back_to_the_soft_check() {
             quota: requests_per_day(1),
             per_capability: HashMap::new(),
         }),
+        require_auth: false,
     };
     let gw = Gateway::new(
         config,
@@ -1930,6 +2009,8 @@ async fn in_memory_holds_count_against_the_limit_until_released_or_committed() {
             tier: None,
             run_id: None,
             credential_source: None,
+            reservations: Vec::new(),
+            caller_id: None,
         })
         .await
         .unwrap();
@@ -7673,6 +7754,8 @@ pub(super) fn seed_request_call(subject: Uuid) -> crate::store::InferenceCall {
         tier: Some("free".to_string()),
         run_id: None,
         credential_source: None,
+        reservations: Vec::new(),
+        caller_id: None,
     }
 }
 
@@ -7737,6 +7820,7 @@ async fn subscription_quota_exhaustion_does_not_demote_or_lock() {
             },
         )]),
         default: None,
+        require_auth: false,
     };
     let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
     let gw = Gateway::new(config, AdapterRegistry::new(), cb).with_store(store);
@@ -7757,6 +7841,7 @@ async fn subscription_quota_exhaustion_does_not_demote_or_lock() {
     req.auth = Some(AuthContext {
         subject_id: subject,
         tier: Some("free".to_string()),
+        caller: None,
     });
 
     // (a) The subscription hard stop surfaces as QuotaExceeded, NOT AllGated.
@@ -7766,11 +7851,16 @@ async fn subscription_quota_exhaustion_does_not_demote_or_lock() {
             window,
             limit,
             used,
+            subject: refused_subject,
+            requested,
+            ..
         } => {
             assert_eq!(unit, MeterUnit::Requests);
             assert_eq!(window, Window::Day);
             assert_eq!(limit, 1);
             assert_eq!(used, 1);
+            assert_eq!(refused_subject, subject);
+            assert_eq!(requested, 1);
         }
         other => panic!(
             "a subscription quota must hard-stop as QuotaExceeded, never demote/AllGated, got: {other}"
@@ -9461,6 +9551,8 @@ async fn a_consumer_that_stops_at_done_is_still_metered() {
     request.auth = Some(AuthContext {
         subject_id: subject,
         tier: None,
+
+        caller: None,
     });
 
     let mut stream = gw
@@ -11908,6 +12000,7 @@ async fn an_error_raised_before_any_attempt_has_no_attribution() {
             },
         )]),
         default: None,
+        require_auth: false,
     };
     let gw = constrained_gateway(constraints, store.clone());
     register_noop(&gw).await;
