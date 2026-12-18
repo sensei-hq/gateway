@@ -17,13 +17,14 @@ use super::config::ModelPricing;
 ///   rate (see [`Cost::from_usage_with_cached`]).
 /// - `cache_write_tokens` — input written into the prompt cache
 ///   (Anthropic `cache_creation_input_tokens`). Sits **outside**
-///   `input_tokens` and carries no rate of its own: it keeps its
-///   pre-#203 billing (i.e. it is reported, not priced).
+///   `input_tokens` but is billed work (#241 S3c): priced at the input
+///   rate (or `cache_write_per_1k` when configured, S3d).
 /// - `reasoning_tokens` — thinking/reasoning tokens (OpenAI
 ///   `completion_tokens_details.reasoning_tokens`, Gemini
 ///   `thoughtsTokenCount`). A subset of `output_tokens` where the
-///   provider counts it there (OpenAI); otherwise the provider's own
-///   thinking count. Billed at the output rate.
+///   provider counts it there (OpenAI); on Gemini it is counted outside
+///   `candidatesTokenCount`, so the adapter adds it into `output_tokens`
+///   (#241 S3a). Either way it is billed at the output rate.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u32,
@@ -88,6 +89,7 @@ impl Cost {
             input_per_1k,
             output_per_1k,
             None,
+            None,
             per_request_fee,
         )
     }
@@ -97,16 +99,24 @@ impl Cost {
     /// clamped so a provider count that overshoots `input_tokens` can
     /// never bill negative fresh input. `None` bills cached reads at
     /// the full input rate (the pre-#203 formula).
-    /// Cache-write and reasoning counts carry no rate of their own:
-    /// writes stay outside `input_tokens` (unbilled, as before),
-    /// reasoning rides inside `output_tokens` at the output rate.
+    /// Cache writes are billed at the input rate here (#241 S3c — the
+    /// provider charged for writing them); [`Cost::from_pricing`] bills
+    /// them at `cache_write_per_1k` when configured (#241 S3d). Reasoning
+    /// rides inside `output_tokens` at the output rate.
     pub fn from_usage_with_cached(
         usage: &TokenUsage,
         input_per_1k: f64,
         output_per_1k: f64,
         cached_per_1k: Option<f64>,
     ) -> Self {
-        Self::from_usage_with_fee_and_cached(usage, input_per_1k, output_per_1k, cached_per_1k, 0.0)
+        Self::from_usage_with_fee_and_cached(
+            usage,
+            input_per_1k,
+            output_per_1k,
+            cached_per_1k,
+            None,
+            0.0,
+        )
     }
 
     /// `from_usage_with_cached` plus the model's flat per-request fee.
@@ -115,12 +125,15 @@ impl Cost {
         input_per_1k: f64,
         output_per_1k: f64,
         cached_per_1k: Option<f64>,
+        cache_write_per_1k: Option<f64>,
         per_request_fee: f64,
     ) -> Self {
         let fresh_input = usage.input_tokens.saturating_sub(usage.cached_read_tokens);
         let cached_rate = cached_per_1k.unwrap_or(input_per_1k);
+        let write_rate = cache_write_per_1k.unwrap_or(input_per_1k);
         let input_cost = (fresh_input as f64 / 1000.0) * input_per_1k
-            + (usage.cached_read_tokens as f64 / 1000.0) * cached_rate;
+            + (usage.cached_read_tokens as f64 / 1000.0) * cached_rate
+            + (usage.cache_write_tokens as f64 / 1000.0) * write_rate;
         let output_cost = (usage.output_tokens as f64 / 1000.0) * output_per_1k;
         Self {
             input_tokens: usage.input_tokens,
@@ -153,8 +166,9 @@ impl Cost {
 
     /// The one costing formula: usage priced by an operator's
     /// [`ModelPricing`]. Equal to [`Cost::from_usage_with_fee_and_cached`]
-    /// fed the pricing's four fields: `input_cost` covers fresh input and
-    /// cached reads (at `cached_input_per_1k`, else the input rate),
+    /// fed the pricing's fields: `input_cost` covers fresh input, cached
+    /// reads (at `cached_input_per_1k`, else the input rate) and cache
+    /// writes (at `cache_write_per_1k`, else the input rate),
     /// `output_cost` covers `output_tokens`, and `per_request` (else `0.0`)
     /// is the fee.
     pub fn from_pricing(usage: &TokenUsage, pricing: &ModelPricing) -> Self {
@@ -163,6 +177,7 @@ impl Cost {
             pricing.input_per_1k,
             pricing.output_per_1k,
             pricing.cached_input_per_1k,
+            pricing.cache_write_per_1k,
             pricing.per_request.unwrap_or(0.0),
         )
     }
@@ -367,9 +382,38 @@ mod tests {
     }
 
     #[test]
-    fn cost_cache_write_tokens_are_not_billed() {
-        // Cache writes keep their pre-#203 billing: they sit outside
-        // input_tokens and carry no rate of their own, so they cost $0.
+    fn cache_writes_use_their_own_rate_when_configured() {
+        use crate::types::config::ModelPricing;
+        let mut pricing = ModelPricing {
+            input_per_1k: 0.010,
+            output_per_1k: 0.030,
+            per_request: Some(0.0),
+            cached_input_per_1k: Some(0.001),
+            cache_write_per_1k: Some(0.002),
+        };
+        let usage = TokenUsage {
+            cache_write_tokens: 5000,
+            ..TokenUsage::default()
+        };
+        let cost = Cost::from_pricing(&usage, &pricing);
+        assert!(
+            (cost.total_cost - 0.010).abs() < 1e-9,
+            "5k writes at $0.002/1k = $0.010, got input {} total {}",
+            cost.input_cost,
+            cost.total_cost
+        );
+        assert!((cost.input_cost - 0.010).abs() < 1e-9);
+
+        // Validation still guards the rate the formula trusts.
+        pricing.cache_write_per_1k = Some(-1.0);
+        assert!(pricing.validate().is_err());
+    }
+
+    #[test]
+    fn cache_writes_are_billed_at_the_input_rate() {
+        // #241 S3c: cache writes sit outside input_tokens but are billed
+        // work — the provider charged for writing them — so the shared
+        // formula prices them at the input rate.
         let usage = TokenUsage {
             input_tokens: 1000,
             output_tokens: 500,
@@ -379,7 +423,30 @@ mod tests {
             reasoning_tokens: 0,
         };
         let cost = Cost::from_usage_with_cached(&usage, 0.010, 0.030, Some(0.001));
-        let expected_input = (900.0 / 1000.0) * 0.010 + (100.0 / 1000.0) * 0.001;
+        let expected_input =
+            (900.0 / 1000.0) * 0.010 + (100.0 / 1000.0) * 0.001 + (900.0 / 1000.0) * 0.010;
+        assert!(
+            (cost.input_cost - expected_input).abs() < 1e-12,
+            "fresh input + cached reads + cache writes at the input rate: {} vs {expected_input}",
+            cost.input_cost
+        );
+    }
+
+    #[test]
+    fn cost_cache_write_tokens_are_billed_at_the_input_rate() {
+        // #241 S3c supersedes the pre-#203 billing: cache writes sit
+        // outside input_tokens but are billed at the input rate.
+        let usage = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 500,
+            total_tokens: 1500,
+            cached_read_tokens: 100,
+            cache_write_tokens: 900,
+            reasoning_tokens: 0,
+        };
+        let cost = Cost::from_usage_with_cached(&usage, 0.010, 0.030, Some(0.001));
+        let expected_input =
+            (900.0 / 1000.0) * 0.010 + (100.0 / 1000.0) * 0.001 + (900.0 / 1000.0) * 0.010;
         assert!((cost.input_cost - expected_input).abs() < 1e-12);
     }
 
@@ -466,6 +533,7 @@ mod tests {
                 pricing.input_per_1k,
                 pricing.output_per_1k,
                 pricing.cached_input_per_1k,
+                pricing.cache_write_per_1k,
                 pricing.per_request.unwrap_or(0.0),
             );
             assert_eq!(
@@ -479,12 +547,14 @@ mod tests {
             output_per_1k: 0.030,
             per_request: Some(0.04),
             cached_input_per_1k: Some(0.001),
+            cache_write_per_1k: None,
         });
         assert_same(ModelPricing {
             input_per_1k: 0.010,
             output_per_1k: 0.030,
             per_request: None,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         });
     }
 

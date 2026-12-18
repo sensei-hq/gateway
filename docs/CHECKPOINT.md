@@ -1,9 +1,21 @@
-# docs/CHECKPOINT.md — current state (update per commit, overwrite, <40 lines)
+# Checkpoint — #240 stack merge + #239/#241 completion
 
-Slice: #240 BYOK per-caller credentials — ALL 13 SLICES DONE (S0,S1,S1b,S2,S3a–S3d,S4,S5,S7,S6,S8).
-Stack: 1 feat/240-async-adapter-errors (S0) → PR #243 · 2 feat/240-credential-seam (S1,S1b,S2) → PR #244 · 3 feat/240-caller-policy (S3a–S3d,S4) → PR #245 · 4 feat/240-hardening (S5,S7,S6,S8) → PR #246.
-Done: every slice test-first (red+green commits, hook lint on each). Branch 4 gate at cf2f6ecf: workspace 2588 passed/0 failed, fmt+clippy -D warnings clean, cargo doc -D warnings clean, gateway --no-default-features + --features local green. PR #243/#244/#245 CI fully green at last check.
-Remaining in #240: S9 docs/changelog/site sweep (sequencing PR-11, not in this stack); merge the stack serially (244→main after 243, etc. — GitHub retargets stacked PRs on merge).
-Next command: review/merge #243, then #244, #245, #246 in order; then S9.
-Open questions: 9be58dd throttled-poll waited-out behaviour (spec §S0 endorses; owner may revisit); Q4 smith-platform confirmation (local evidence: no Rust hop there, torii serializes no request — S6 shipped on that); Q13/Q14 sign-off (spec §9 defaults taken). Relay enrollment request from lemon-pisces peer session NOT acted on (no user instruction).
-Known-broken: none. Never plain `cargo clean` (target symlinks to /Volumes/Builds).
+## Done
+- #242 foundation merged. #240 stack fully merged: #243, #244, #245, #246 all on main (CI green incl. macOS after rerun; CodeQL pass).
+- PR-5 (#241 cold S3a-S3d+S21): PR #247 open off main.
+- PR-7 (#239 cold S0/S3/S4/S8/S9): PR #248 open, stacked on PR-5 branch. Workspace 2513/0 at head. S0 rows unverified (no keys); Gemini stays responseSchema.
+- PR-6 (#241 hot S3e,S5,S6a,S6b,S7,S8,S9) in progress on feat/241-attribution-hot.
+- Relay: controller lemon-pisces sent lane-init step; needs user account secret + muse key deposit.
+
+## Remaining
+- Review + merge #247, then #248 (retarget to main after #247 merges).
+- PR-6 hot slices; PR-8 #239 hot; PR-9 caps; PR-10 workflows/store; PR-11 docs (incl. #240 S9) + 0.17.0.
+
+## Next command
+Finish PR-6 S3e on feat/241-attribution-hot.
+
+## Open questions
+- 9be58dd throttled-poll behaviour (merged with #243; owner revisit candidate).
+
+## Known-broken
+- Nothing known broken. macOS CI capacity cancellations recur; rerun --failed recovers.

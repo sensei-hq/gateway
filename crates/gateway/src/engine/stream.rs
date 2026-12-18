@@ -478,6 +478,7 @@ impl super::Gateway {
                                                 p.input_per_1k,
                                                 p.output_per_1k,
                                                 p.cached_input_per_1k,
+                                                p.cache_write_per_1k,
                                                 p.per_request.unwrap_or(0.0),
                                             )
                                             .total_cost
@@ -576,6 +577,7 @@ impl super::Gateway {
                                 p.input_per_1k,
                                 p.output_per_1k,
                                 p.cached_input_per_1k,
+                                p.cache_write_per_1k,
                                 p.per_request.unwrap_or(0.0),
                             )
                             .total_cost

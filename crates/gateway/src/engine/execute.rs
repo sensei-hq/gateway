@@ -522,6 +522,7 @@ impl super::Gateway {
                         // gh#203: cached reads price at the cached rate;
                         // `None` bills them at the full input rate.
                         pricing.cached_input_per_1k,
+                        pricing.cache_write_per_1k,
                         pricing.per_request.unwrap_or(0.0),
                     ));
                 }

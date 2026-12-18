@@ -47,11 +47,11 @@ pub(super) fn run_streaming_generation(
     // stopped silently on receiver-dropped cancellation) and returns
     // `Err(())`, so the terminal chunk below is skipped — matching each of the
     // original seven `return`s exactly.
-    if let Ok(finish_reason) = stream_tokens(&inner, &request, &tx) {
+    if let Ok((finish_reason, usage)) = stream_tokens(&inner, &request, &tx) {
         let _ = tx.blocking_send(Ok(StreamChunk {
             content: String::new(),
             finish_reason: Some(finish_reason.into()),
-            usage: None,
+            usage: Some(usage),
             tool_calls: Vec::new(),
         }));
     }
@@ -168,14 +168,15 @@ fn decode_step(
 }
 
 /// Setup → loop { [`decode_step`] } → flush. Returns the finish reason
-/// (`"stop"` on EOG, `"length"` on hitting `max_new`) on a clean run; every
-/// early exit returns `Err(())` after `emit_err` has sent the error (or
-/// silently on cancellation), so the caller skips the terminal chunk.
+/// (`"stop"` on EOG, `"length"` on hitting `max_new`) and the token usage
+/// on a clean run; every early exit returns `Err(())` after `emit_err`
+/// has sent the error (or silently on cancellation), so the caller skips
+/// the terminal chunk.
 fn stream_tokens(
     inner: &Inner,
     request: &StreamingGenerationRequest,
     tx: &tokio::sync::mpsc::Sender<Result<StreamChunk, GatewayError>>,
-) -> Result<&'static str, ()> {
+) -> Result<(&'static str, TokenUsage), ()> {
     let adapter_id = request.adapter_id.as_str();
     let prompt_tokens = &request.prompt_tokens;
 
@@ -232,11 +233,12 @@ fn stream_tokens(
         emitted: 0,
     };
     let mut finish_reason = "length";
+    let mut generated_count: usize = 0;
 
     for offset in 0..request.max_new {
         let next_pos = start_pos + offset as i32;
         match decode_step(&mut state, &inner.model, tx, adapter_id, next_pos)? {
-            StreamStep::Emitted => {}
+            StreamStep::Emitted => generated_count += 1,
             StreamStep::EndOfGeneration => {
                 finish_reason = "stop";
                 break;
@@ -259,5 +261,8 @@ fn stream_tokens(
         }));
     }
 
-    Ok(finish_reason)
+    Ok((
+        finish_reason,
+        usage_from_counts(prompt_tokens.len(), generated_count),
+    ))
 }
