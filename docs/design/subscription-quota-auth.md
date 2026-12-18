@@ -90,6 +90,13 @@ So the gateway-side AUTH surface is:
   **Superseded by gh#198**: the reserve/commit path shipped (defaulted trait
   methods — impls that don't override keep the soft behaviour), so a limit is now
   hard for stores that override `reserve` and soft only for those that don't.
+  **Superseded further by gh#241**: the hard-cap contract makes the split explicit
+  per limit class — a **dollar** limit or any **per-caller** limit refuses to engage
+  on a store that does not hold atomically (build-time rejection on the checked
+  constructor, per-request `InvalidConfig` otherwise), while subject request/token
+  caps keep the gh#198 soft default. `gateway::store_conformance` checks a store
+  against the contract; D3's blanket "soft for v1" no longer describes any limit
+  class that can move money.
 - **D4 = subject-level enforcement** for v1 (per-capability *limits* are
   configurable, but usage is aggregated per subject, not per model).
 - **D5 = keep the per-request `budget` affordability filter separate** from windowed
@@ -235,7 +242,7 @@ affordability → pick a cheaper candidate), quota is **per-subject, not
 per-provider** — no other candidate helps. So it is a **hard stop**: refused once,
 up front, before the candidate loop; **not** a `FallbackTrigger`.
 
-## 6. Concurrency: soft limits for v1 (D3) — superseded by gh#198
+## 6. Concurrency: soft limits for v1 (D3) — superseded by gh#198 and gh#241
 
 "Read usage → call → record" is TOCTOU: concurrent requests for one subject can both
 pass pre-flight and overshoot (by ~the in-flight concurrency). v1 accepted this

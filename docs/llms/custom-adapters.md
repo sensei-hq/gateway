@@ -85,6 +85,22 @@ Implement only what your provider does; register into each:
 A chat+embed adapter implements both and registers into both maps from its single
 `register_into` — one `Arc`, two capabilities.
 
+## Reporting usage and cost (gh#241)
+
+The engine costs what you report; adapters never price:
+
+- Return `usage: Some(TokenUsage { .. })` whenever the provider exposes counts,
+  including `cached_read_tokens`, `cache_write_tokens` and `reasoning_tokens`
+  when it reports them — each is priced at its own rate when the operator
+  configured one (`cached_input_per_1k` / `cache_write_per_1k`), else at the
+  input rate. Thinking tokens inside an output count are output-priced.
+- `usage: None` on a **served** call is `Unmetered`: no cost is invented, and
+  dollar caps charge the candidate's presumption instead of $0. On a stream,
+  carry usage on the terminal chunk; a usage-less streamed success records
+  `None` tokens (not zeros) — never fabricate counts you did not observe.
+- A flat `per_request` fee needs no usage at all: the engine prices it as a
+  flat cost (`Cost::flat`) for media/TTS/image-shaped responses.
+
 A host of TypeSafe's System One API (`POST {base}/v1/systemone`) usually needs no new
 adapter: `gateway::adapters::systemone::SystemOneAdapter::from_config_with_id("<router id>",
 &cfg)` is a decision-only, bearer-auth adapter for any such host — give the router a

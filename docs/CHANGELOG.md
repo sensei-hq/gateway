@@ -6,6 +6,50 @@ carries its own copy, so bump both together.
 
 ## Unreleased
 
+### Breaking
+
+- **A request without a `router` may not set both `chain` and `model`** — refused with
+  `GatewayError::InvalidRequest` before selection. A direct request now sends the model's
+  resolved `api_model_id`, never the registry id from `request.model`.
+- **`UsageTotals.cost_usd_millis` is renamed `cost_usd_micros`** and aggregates are the sum
+  of each row's `charged_usd_micros` (sub-milli calls now accumulate instead of rounding
+  away per call). Self-built `InferenceCall` rows gain `cost_basis`, `charged_usd_micros`,
+  `caller_id` and `reservations`; SQL stores add the nullable columns and sum
+  `coalesce(charged_usd_micros, ceil(cost_usd * 1e6))`.
+- **`InferenceResponse` gains `attribution`** — exhaustive literals must add it.
+  `StreamEvent::Done` loses `tokens`/`cost` and gains `attribution`; `StreamEvent::Error`
+  gains `attribution`.
+- **`AllAttemptsFailed` gains `attribution`; `AllGated` gains `attempts_detail` and
+  `attribution`** — patterns and constructors must add the fields.
+- **`QuotaExceeded` gains `subject` and `requested`** (the key refused and the delta
+  refused). **`InputRejected` gains `usage`** (`None` on constructors).
+- **New error surface:** `GatewayError::WorkflowAborted { source, served_attributions }`
+  and `HumanAction::DeclarePricing` — exhaustive matches must add arms.
+- **`AuthContext` gains `caller`** (`Option<CallerCaps>`) — literals must add `caller`.
+- **`ModelPricing` gains `cache_write_per_1k`** — literals must add it (`None`).
+- **Dollar caps and per-caller caps refuse to engage on a store that does not hold
+  reservations**: `Gateway::try_new_with_store` rejects the pairing at build and every
+  request fails closed (`InvalidConfig`) until the store returns `true` from
+  `enforces_hard_caps` (the hard-cap contract; `gateway::store_conformance` checks it).
+
+### Behaviour changes
+
+- Dollar caps hold before dispatch (the dearest candidate's worst case), skip unpriced
+  candidates, and are refused on a store that does not enforce hard caps.
+- Flat-priced calls report a cost without usage.
+- A usage-less streamed success records `None` tokens instead of `Some(0)`. A token-priced
+  model with a `per_request` fee whose stream reports no usage records `cost_usd: 0.0` with
+  `cost_basis: unmetered` instead of the fee.
+- A mid-stream failure, a timeout and an abandoned call are `Presumed` and charged the
+  candidate's presumption against dollar caps.
+- Cache writes are priced (`cache_write_per_1k`). Gemini `output_tokens` includes thinking.
+  Streamed Anthropic usage includes input tokens.
+- Reservations are not committed when the row write fails. A row ends the holds it names.
+- Consensus and purpose legs inherit the caller. A `QuotaExceeded` or `InvalidRequest` from
+  a leg aborts the consensus. A failure after a served leg is `WorkflowAborted`.
+- A streamed agent turn's failure reason is rendered as `all N attempts failed: …`.
+- `ceil_micro` saturates on NaN and negative input.
+
 ### Gate, signal and human-turn authorization (#193, engine half of torii#47)
 
 - Approver lists, the run issuer, and identity-checked answers. `AwaitSignal`,
@@ -156,14 +200,54 @@ carries its own copy, so bump both together.
   itemized bill: `call_id`, `router`, `model`, `api_model_id`, `usage`, `cost`, `cost_basis`,
   `cost_estimated`, `charged_usd_micros`) and `CostBasis` (`priced`, `unpriced`, `unmetered`,
   `presumed`, `unbilled` on the wire), plus `ceil_micros` and `usd_to_micros_ceil`, which round
-  a figure up to whole micro-dollars without charging float noise. These are types only: no
-  response, stream event or error carries an `Attribution` yet.
+  a figure up to whole micro-dollars without charging float noise. Every terminal call now
+  carries one (see below).
 - **Behaviour change: micro-dollar rounding saturates on a figure it cannot trust.** The
   orchestrator's `ceil_micro` now uses the kernel's `ceil_micros`, so a NaN or negative
   micro-dollar figure rounds to `u64::MAX` instead of 0. Validated prices cannot produce
   either. A negative or NaN input rate or `per_request` fee built in code, skipping
   validation, used to reserve nothing under a run's money cap, so the call was dispatched;
   the run now pauses before dispatch.
+- **Attribution on every surface.** Unary responses carry `attribution`; `StreamEvent::Done`
+  carries it (the `tokens`/`cost` fields are gone, the billed figure is
+  `attribution.charged_usd_micros`); stream `Error` events and the exhaustion errors
+  (`AllAttemptsFailed`, `AllGated`) carry the failed call's attribution when a row was
+  built. Ledger rows carry `cost_basis` and `charged_usd_micros` beside `cost_usd`.
+- **One costing rule.** The engine prices what the adapter reported: reported usage is
+  `Priced` (a flat `per_request` fee prices with no usage at all); served-but-unmetered is
+  `Unmetered` and caps are charged the serving candidate's presumption, never zero;
+  unpriced is `Unpriced` with `cost: None` (never reported as zero) and is skipped under a
+  dollar cap. Timeouts, mid-stream faults and abandoned calls are `Presumed`. Cache writes
+  are priced when `cache_write_per_1k` is set; Gemini output includes thinking tokens;
+  streamed Anthropic usage includes input tokens.
+- **Dollar holds.** A `cost_usd_millis` limit (subject or caller) holds the dearest
+  attemptable candidate's worst case — pessimistic input estimate plus the request's
+  `max_tokens` (else the model's own ceiling) at that candidate's rates, plus any
+  `per_request` fee — before dispatch, and settles at actuals when the row lands.
+  Unpriced candidates are withheld under a dollar cap; if none priced remains the call
+  ends `AllGated { human_action: DeclarePricing }`. Holds count until a row naming them
+  lands, a commit/release ends them, their window passes, or the store's hold TTL does.
+- **Per-caller caps.** `AuthContext.caller` (`CallerCaps { id, limits }`) folds usage
+  under the caller's own key and reserves the caller's limits alongside the subject's
+  tier quota. `ConstraintsConfig.require_auth` refuses anonymous requests (identity, not
+  a cap) on every path — unary, streamed, panel, consensus, purpose and orchestrator
+  dispatch. `QuotaExceeded` names the key refused (`subject`) and the delta refused
+  (`requested`).
+- **Hard-cap contract + conformance suite.** A store returns `true` from
+  `enforces_hard_caps` only under the contract (atomic reserve, caller-key fold,
+  row-ends-hold, idempotent settlement, refusal shape). `gateway::store_conformance`
+  (feature `conformance`) checks a store against it — `usage_accounting`, `hard_caps`,
+  `holds_expire` — and the in-memory store passes all three in this repo's own suite.
+- **Workflows charge their caller.** Consensus debaters, synthesizer and judge, and every
+  purpose step, inherit the origin's auth, session, project and credentials. A
+  `QuotaExceeded`/`InvalidRequest` from any debater, or any failure after served legs,
+  aborts the workflow as `GatewayError::WorkflowAborted { source, served_attributions }`
+  naming every paid leg (the bare source when nothing was served).
+- **Orchestrator runs carry their caller.** `Executor::with_caller_resolver` stamps each
+  run's `AuthContext` at both gateway call sites; a dollar-capped caller's turns are
+  hold-bounded (`max_tokens` sized from the chain's worst-case pricing, never widening a
+  caller's own). A streamed agent turn's failure reason now renders the exhaustion text
+  (`all N attempts failed: …`).
 
 ## 0.16.0 (2026-12-14) — AG-8 (#135–#166), #199, #200
 

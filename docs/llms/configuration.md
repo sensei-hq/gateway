@@ -167,6 +167,17 @@ referencing an unknown model, a model whose `provider` has no router, a model wh
 `max_output_tokens` is 0, and a model whose `pricing` carries a non-finite or negative
 value (`model '<id>' has unusable pricing: <reason>`).
 
+Quota limits in `constraints` are `QuotaLimit { unit, window, limit }` with
+`unit: Requests | InputTokens | OutputTokens | TotalTokens | CostUsdMillis` and
+rolling `window: Day | Week | Month` (`ConstraintsConfig.require_auth` additionally
+refuses auth-less requests outright). **Invalid pairing:** a `CostUsdMillis` limit
+anywhere, or any per-caller limit, requires a store that holds reservations
+atomically — `Gateway::try_new_with_store` rejects the pairing at build and requests
+fail closed with `InvalidConfig` until the store returns `true` from
+`enforces_hard_caps` (the hard-cap contract; `gateway::store_conformance` checks it).
+`pricing: None` on a model means **unpriced** — never free: it is skipped under a
+budget or dollar cap and its cost reports basis `Unpriced` (see recipes.md).
+
 ## Load from JSON instead
 
 Every config type is `Serialize`/`Deserialize`. New 0.3 fields (`constraints`,
