@@ -1289,7 +1289,12 @@ impl Executor {
             }
             _ => request,
         };
-        let response = self.gateway.execute(request).await?;
+        // Boxed: `Gateway::execute` is a very large async fn, and this
+        // call is polled at the bottom of the drive's nesting — its future
+        // state belongs on the heap, not on the (CI-sized) test thread
+        // stack. (gh#241 merge: the hold/reserve plumbing in `execute`
+        // pushed `loop_gate_hooks_*` over the edge on CI.)
+        let response = Box::pin(self.gateway.execute(request)).await?;
         let Some(usage) = &response.usage else {
             if meter.capped() {
                 return Ok(Err(Refusal::Unmetered {
@@ -1454,7 +1459,8 @@ impl Executor {
         request: &InferenceRequest,
     ) -> Result<InferenceResponse, GatewayError> {
         use futures::StreamExt;
-        let mut stream = self.gateway.execute_stream(request).await?;
+        // Boxed for the same stack-depth reason as `dispatch_metered`.
+        let mut stream = Box::pin(self.gateway.execute_stream(request)).await?;
         let mut content = String::new();
         let mut tool_calls = Vec::new();
         let mut done_model: Option<String> = None;
