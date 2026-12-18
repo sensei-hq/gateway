@@ -32979,6 +32979,9 @@ mod spend_unrecorded;
 // #205: opt-in streaming agent turns — observable only, journal byte-identical.
 mod agent_streaming;
 
+// gh#241 S19: runs carry their caller (CallerResolver stamping + hold bound).
+mod caller_caps;
+
 /// AG-15 (#90): engine-enforced agent tool policy — confirm-before-run and the per-tool call
 /// ceiling. Every test drives agent "a" on chain "c" through the scripted gateway, with the
 /// `fs.write` `ScopedWriter` as the tool, so the SINK proves whether the tool really ran.

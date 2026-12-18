@@ -172,10 +172,15 @@ per-request `TenantKeyCache`; the gateway itself stays credential-store-agnostic
   enforced). See `docs/features/`.
 - **Purpose workflows** — `execute_purpose` runs a declarative multi-step pipeline,
   threading each step's output into the next and picking a model by tier.
-- **Subscription / quota** — operator tier limits + `AuthContext` on the request,
-  enforced pre-flight as a hard stop.
+- **Subscription / quota** — operator tier limits + per-caller caps (`AuthContext`
+  incl. `CallerCaps`) on the request, plus optional `require_auth`; dollar limits
+  are held pre-dispatch and refuse to engage on a store that does not hold
+  atomically (`enforces_hard_caps`, the hard-cap contract). Every response also
+  carries `attribution` (cost basis + charged micros) since gh#241.
 - **Persistence** — implement the `GatewayStore` trait and attach with
-  `gateway.with_store(...)`; the gateway ships no DB.
+  `gateway.with_store(...)`; the gateway ships no DB. Check your store with
+  `gateway::store_conformance` (feature `conformance`) before enabling dollar or
+  per-caller caps.
 
 ## Reporting issues
 

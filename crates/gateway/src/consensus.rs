@@ -11,6 +11,7 @@
 use crate::panel::PanelResponse;
 use crate::types::capability::Capability;
 use crate::types::cost::Cost;
+use crate::types::error::GatewayError;
 use crate::types::request::{InferenceRequest, InferenceResponse, Message, MessageRole, Payload};
 
 /// The result of a consensus run: every debater's outcome, the merged
@@ -55,6 +56,39 @@ pub(crate) fn render_debate(panel: &PanelResponse) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+/// Make `leg` charge the same caller as `origin` (gh#241 S18): the full
+/// identity — auth (subject, tier, per-caller caps), session and project —
+/// plus the credential inheritance of
+/// [`InferenceRequest::inherit_caller_credentials`]. A workflow leg built
+/// without it runs anonymous: uncharged, uncounted, and (under
+/// `require_auth`) refused at the first step instead of charged to its
+/// caller.
+pub(crate) fn inherit_caller(leg: &mut InferenceRequest, origin: &InferenceRequest) {
+    leg.auth = origin.auth.clone();
+    leg.session_id = origin.session_id;
+    leg.project_id = origin.project_id;
+    leg.inherit_caller_credentials(origin);
+}
+
+/// End a multi-leg workflow that already paid for some legs (gh#241 S18):
+/// with served legs to name, the failure rides as
+/// [`GatewayError::WorkflowAborted`] carrying their attributions; with
+/// none, `source` returns bare — the refusal IS the whole outcome and
+/// wrapping it would only bury it. Shared by consensus and purpose.
+pub(crate) fn abort_workflow(
+    source: GatewayError,
+    served_attributions: Vec<kernel::types::cost::Attribution>,
+) -> GatewayError {
+    if served_attributions.is_empty() {
+        source
+    } else {
+        GatewayError::WorkflowAborted {
+            source: Box::new(source),
+            served_attributions,
+        }
+    }
 }
 
 /// Build a single-turn chat request (used for the synthesizer and judge legs;

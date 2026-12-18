@@ -68,6 +68,14 @@ One accounting record per model invocation.
 | `error_type` | `Option<String>` | Error classification when failed. |
 | `fallback_sequence` | `u8` | Position in the fallback walk (0 = first candidate). |
 | `recorded_at` | `DateTime<Utc>` | When the call was recorded (the field spend queries filter on). |
+| `subject_id` | `Option<Uuid>` | Metering subject (team/tenant) from `request.auth`; `None` when unauthenticated. Quota folds under this key. |
+| `tier` | `Option<String>` | Subscription tier label at call time. |
+| `caller_id` | `Option<Uuid>` | Per-caller metering key (`auth.caller.id`, gh#241). A row folds under the caller **as well as** the subject: usage reads and reserves count it under both keys. |
+| `cost_basis` | `Option<CostBasis>` | How `cost_usd` was arrived at — `priced` / `unpriced` / `unmetered` / `presumed` / `unbilled` (gh#241). `None` only on rows written before gh#241. `Unpriced` rows carry `cost_usd: 0.0` with basis `unpriced` — unknown is never reported as a measured zero. |
+| `charged_usd_micros` | `Option<u64>` | What dollar caps were charged for this call, in micros, by the engine's costing rule (gh#241). For `unmetered`/`presumed` calls this is the serving candidate's presumption, not the priced cost. `None` on older rows; stores sum `coalesce(charged_usd_micros, ceil(cost_usd × 1e6))`. |
+| `reservations` | `Vec<Uuid>` | Quota holds this row settles (gh#241): inserting the row ends each named hold in the same atomic step, so a hold and its row never both count. Empty when the call held nothing. |
+| `credential_source` | `Option<CredentialSource>` | Whose credential the (last) attempt presented — `caller` or `operator` (gh#240). The credential value itself is never stored. |
+| `run_id` | `Option<Uuid>` | Orchestrator run the call was made inside, when a run-scoped store stamps it (the engine leaves it `None`). |
 
 #### Three things to know about streamed rows (SP-ROUTE-1.2)
 
@@ -92,7 +100,7 @@ their terminal `StreamEvent::Error`, mirroring `execute` field-for-field:
 |---|---|---|---|
 | Stream completes | `Success` | reported usage | costed from usage |
 | Stream completes but the reply is rejected | `Failed` | reported usage | costed from usage |
-| Stream dies mid-generation | `Failed` | usage reported before the death | costed from that usage |
+| Stream dies mid-generation | `Failed` (basis `presumed`, gh#241) | usage reported before the death | caps charged the candidate's presumption; any reported-usage pricing stays as a lower bound |
 | Every candidate fails at setup | `Failed` | `None` — unknown, as `execute` writes | `0.0` |
 
 The rejected-reply row is a streamed structured-output refusal
@@ -162,6 +170,12 @@ pub trait GatewayStore: Send + Sync {
     async fn get_usage_by_model_since(&self, since: DateTime<Utc>) -> Result<Vec<(String, UsageTotals)>, GatewayError>; // defaulted: empty
     async fn get_usage_since(&self, subject_id: Uuid, since: DateTime<Utc>) -> Result<UsageTotals, GatewayError>;
 
+    // Hard-cap seam (gh#241), all defaulted — see "Hard-cap contract" below.
+    fn enforces_hard_caps(&self) -> bool;                // default: false
+    async fn reserve(&self, subject: Uuid, deltas: &[(MeterUnit, Window, u64)], limits: &[QuotaLimit]) -> Result<Reservation, GatewayError>; // default: soft read-check, holds nothing
+    async fn commit(&self, reservation: &Reservation, actual: &UsageTotals) -> Result<(), GatewayError>;  // default: no-op
+    async fn release(&self, reservation: &Reservation) -> Result<(), GatewayError>;                        // default: no-op
+
     async fn insert_execution_trace(&self, trace: &StoredTrace) -> Result<Uuid, GatewayError>;
     async fn get_execution_trace(&self, id: Uuid) -> Result<Option<StoredTrace>, GatewayError>;
     async fn get_traces_by_call(&self, inference_call_id: Uuid) -> Result<Vec<StoredTrace>, GatewayError>;
@@ -187,15 +201,18 @@ crate's error type.
   pairs. The reference impl sorts alphabetically by model name; the trait itself
   does not mandate an order.
 - **`get_usage_by_model_since(&self, since) -> Vec<(String, UsageTotals)>`** —
-  Per-model usage totals (requests, input/output/total tokens, milli-USD) for
+  Per-model usage totals (requests, input/output/total tokens, micro-USD in `cost_usd_micros`) for
   calls with `recorded_at >= since`; a model with none is absent (readers
   treat absent as zero). This is the usage-read port the dynamic intra-tier
   strategies (`headroom` / `least-used`) order by (gh#208). Defaulted to
   "no usage known" (empty), so pre-existing impls keep working: without an
   override the two strategies degrade to `priority` order.
-- **`get_usage_since(&self, subject_id, since) -> UsageTotals`** — One
-  subject's aggregated usage since `since`, for quota enforcement; an unknown
-  subject yields zeroes.
+- **`get_usage_since(&self, subject_id, since) -> UsageTotals`** — One key's
+  aggregated usage since `since`, for quota enforcement; an unknown key yields
+  zeroes. The key is a subject **or a caller**: a row counts when the key equals
+  its `subject_id` *or* its `caller_id` (gh#241). `cost_usd_micros` sums each
+  row's charged micros (`charged_usd_micros`, else `ceil(cost_usd × 1e6)` for
+  pre-gh#241 rows), so sub-milli calls accumulate instead of rounding away.
 
 ### Execution-trace methods
 
@@ -205,6 +222,33 @@ crate's error type.
   its own id; `None` if not found (a missing row is not an error).
 - **`get_traces_by_call(&self, inference_call_id) -> Vec<StoredTrace>`** — All
   traces whose `inference_call_id == Some(inference_call_id)`.
+
+### Hard-cap contract and conformance (gh#241)
+
+`enforces_hard_caps` may return `true` only when **all** of these hold:
+
+1. `reserve` is an atomic check-and-hold — concurrent reserves for one key cannot
+   jointly pass a limit.
+2. Rows count under both their `subject_id` and their `caller_id` (above).
+3. A hold counts as used until a row naming it in `reservations` is inserted,
+   `commit`/`release` ends it, it reaches `held_at + window` for the limit being
+   checked, or it reaches the store's configured hold TTL
+   (`InMemoryStore::with_hold_ttl`; default none — a hold counts until its window
+   passes).
+4. Inserting a row that names a hold ends it in the same atomic step; a later
+   `commit` for it is a no-op.
+5. `commit` and `release` are idempotent.
+6. A refusal is `QuotaExceeded` carrying the called key as `subject` and the delta
+   as `requested`.
+
+The engine refuses to engage a dollar limit or any per-caller limit on a store
+returning `false` (checked at build by `Gateway::try_new_with_store`, and per
+request with `InvalidConfig`); subject request/token caps keep the soft default
+behaviour. `gateway::store_conformance` (feature `conformance`) checks a store
+against the usage contract, clauses 1/2/4/5/6 (`hard_caps`) and clause 3
+(`holds_expire`, with a consumer-supplied `backdate` over its hold storage) —
+run it in your own test suite before claiming hard caps. A row write failure
+never commits the call's reservations: the engine releases them instead.
 
 ## What the crate ships
 

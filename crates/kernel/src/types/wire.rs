@@ -82,6 +82,8 @@ fn error_code(err: &GatewayError) -> &'static str {
         GatewayError::StructuredOutputInvalid(_) => "structured_output_invalid",
         GatewayError::Network(_) => "network",
         GatewayError::Serialization(_) => "serialization",
+        // The wire names the failure that ended the workflow (gh#241 S18).
+        GatewayError::WorkflowAborted { source, .. } => error_code(source),
     }
 }
 

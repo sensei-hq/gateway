@@ -858,7 +858,7 @@ mod tests {
             input_tokens: 0,
             output_tokens: 0,
             total_tokens,
-            cost_usd_millis: 0,
+            cost_usd_micros: 0,
         }
     }
 

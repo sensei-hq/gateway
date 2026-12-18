@@ -28,6 +28,9 @@ impl super::Gateway {
         }
 
         let config = self.config.read().await.clone();
+        // Identity gate first (gh#241 S17): an anonymous panel is
+        // refused as a whole, never Ok with every slot failed.
+        super::util::validate_auth(&config.constraints, request)?;
         // Compile the output contract once, before formation and
         // fan-out (gh#239 S10): a bad schema fails the panel here
         // rather than once per slot inside each slot's `execute`.

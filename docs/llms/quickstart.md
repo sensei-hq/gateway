@@ -42,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             capabilities: vec![Capability::TextChat],
             context_window: 128_000,
             max_output_tokens: 4096,
-            pricing: None,                              // add ModelPricing to get cost figures
+            pricing: None,                              // unpriced ≠ free: set ModelPricing (even explicit zeros) to get cost figures; skipped under budgets/dollar caps otherwise
             family: None,                               // lineage for panel distinctness
             catalog: None,                              // free-tier terms + attribute tags
         })
@@ -144,6 +144,11 @@ call, raised before selection — never retried or fallen back), `Authentication
 `ProviderError`, `InputRejected` (this candidate cannot serve the request's input while its endpoint is healthy — it always falls back, is never retried and never counts toward the breaker), `BudgetExceeded`, `QuotaExceeded`, `AllAttemptsFailed { attempts_detail }`
 (carries every attempt's error). Prefer `Gateway::try_new(..)` over `new` to validate
 config up front.
+
+Quotas, per-caller caps and `require_auth` live in `constraints` (a governor over
+`AuthContext` on the request) — see [recipes](recipes.md);
+dollar limits need a store that holds reservations atomically
+(`enforces_hard_caps`), checked by `gateway::store_conformance`.
 
 Next: [configuration](configuration.md) for chains + pricing, [recipes](recipes.md)
 for streaming/cost/quotas.

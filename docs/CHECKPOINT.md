@@ -1,21 +1,22 @@
-# Checkpoint — #239/#241 completion (PR-8 ready to open)
+# Checkpoint — #240 stack merge + #239/#241 completion
 
 ## Done
-- #240 stack fully merged (#243-#246). PRs #247 (241 cold), #248 (239 cold, stacked on #247), #249 (241 hot) open; merges await user review/authorization.
-- PR-8 complete and open as #250 (stacked on #249's branch; CI running, mergeable). S1, S2-reduced, S5, S7, S10, S11 (+ selector extraction refactor). Workspace 2720/0, clippy/doc clean.
+- #242 foundation merged. #240 stack: #243, #244, #245 merged (245 macOS rerun green after runner-capacity cancellation). #246 retargeted to main, CI running (run 49947312105, monitor armed).
+- PR-5 (#241 cold S3a-S3d+S21): PR #247 open off main.
+- PR-7 (#239 cold S0/S3/S4/S8/S9): PR #248 open, stacked on PR-5 branch. Workspace 2513/0 at head. S0 rows unverified (no keys); Gemini stays responseSchema.
+- Relay: controller lemon-pisces sent lane-init step; needs user account secret + muse key deposit.
 
 ## Remaining
-- PR-9 caps/holds (#241 S10-S17); PR-10 workflows/store conformance (#241 S18-S20); PR-11 docs sweep + 0.17.0 (#239 S12, #241 S21 docs).
-- Relay lane init waits on user account secret + muse key deposit.
-- Builds volume 91% after clearing 19G incremental cache in gateway-239-241 target (2026-12-16).
+- Merge #246 when CI green (user-authorized). Then #240 S9 docs sweep is in PR-11.
+- PR-6 #241 hot (S3e,S5,S6a,S6b,S7,S8,S9) off feat/240-hardening; retarget to main after #246 merges. PR-5/PR-7 also need update-branch onto new main.
+- PR-8 #239 hot; PR-9 caps; PR-10 workflows/store; PR-11 docs + 0.17.0.
 
 ## Next command
-PR-9 kickoff: read #241 spec S10-S17 (caps/holds), branch off feat/241-attribution-hot (or main once #249 lands), write S10 red tests. Watch #250 CI.
+Merge #246 on monitor completion; branch feat/241-attribution-hot off origin/feat/240-hardening.
 
 ## Open questions
-- 9be58dd throttled-poll behaviour (merged; owner revisit candidate).
-- Q4 smith-platform: local evidence only (no Rust gateway hop).
-- PR-8 landing conflicts with PR-5/#249 in cost.rs/hold_usd; reconcile at merge.
+- 9be58dd throttled-poll behaviour (kept; owner revisit candidate).
+- Relay lane init blocked on user-held account secret.
 
 ## Known-broken
-- Nothing known broken at 1e2e2db8 (checkpoint) / 64f60000 (code).
+- Nothing known broken. macOS CI capacity cancellations recur; rerun --failed recovers.

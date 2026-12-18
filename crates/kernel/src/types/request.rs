@@ -474,6 +474,21 @@ pub struct AuthContext {
     /// Subscription tier label; selects the configured `TierConstraints`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
+    /// Per-caller caps (gh#241 S16): when set, usage also folds under
+    /// `caller.id` and `caller.limits` are reserved against it
+    /// alongside — never instead of — the subject's tier quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerCaps>,
+}
+
+/// A consumer's per-caller metering key and caps (gh#241 S16).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallerCaps {
+    /// The caller's own key: rows fold under it as well as under the
+    /// subject's, and `limits` are checked against it.
+    pub id: Uuid,
+    /// This caller's own limits, in the same units/windows as tier quota.
+    pub limits: Vec<super::config::QuotaLimit>,
 }
 
 /// serde default for [`InferenceRequest::allow_fallback`]: an absent field
@@ -2702,6 +2717,7 @@ mod tests {
         let ctx = AuthContext {
             subject_id: id,
             tier: Some("pro".into()),
+            caller: None,
         };
         let json = serde_json::to_string(&ctx).unwrap();
         let back: AuthContext = serde_json::from_str(&json).unwrap();
@@ -2712,6 +2728,30 @@ mod tests {
         let back2: AuthContext =
             serde_json::from_str(&format!("{{\"subject_id\":\"{id}\"}}")).unwrap();
         assert!(back2.tier.is_none());
+
+        // gh#241 S16: without a caller the field is absent from the
+        // wire shape entirely (byte-identical to pre-S16); with one,
+        // id and limits round-trip.
+        assert!(!json.contains("caller"), "no caller key when unset: {json}");
+        let caller_id = Uuid::new_v4();
+        let with_caller = AuthContext {
+            subject_id: id,
+            tier: None,
+            caller: Some(CallerCaps {
+                id: caller_id,
+                limits: vec![crate::types::config::QuotaLimit {
+                    unit: crate::types::config::MeterUnit::Requests,
+                    window: crate::types::config::Window::Day,
+                    limit: 3,
+                }],
+            }),
+        };
+        let json = serde_json::to_string(&with_caller).unwrap();
+        let back: AuthContext = serde_json::from_str(&json).unwrap();
+        let caller = back.caller.expect("caller round-trips");
+        assert_eq!(caller.id, caller_id);
+        assert_eq!(caller.limits.len(), 1);
+        assert_eq!(caller.limits[0].limit, 3);
     }
 
     #[test]

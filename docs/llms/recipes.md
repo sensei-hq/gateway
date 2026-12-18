@@ -197,7 +197,7 @@ let gateway = Gateway::new(config, adapters, cb).with_store(store); // a store i
 
 // Request: tag it with the subject + tier (resolved by your auth layer / Kavach).
 let req = InferenceRequest {
-    auth: Some(AuthContext { subject_id: team_uuid, tier: Some("free".into()) }),
+    auth: Some(AuthContext { subject_id: team_uuid, tier: Some("free".into()), caller: None }),
     .. // capability, payload, etc.
 };
 // Over quota ⇒ Err(GatewayError::QuotaExceeded { .. }) BEFORE any provider call.
@@ -205,7 +205,51 @@ let req = InferenceRequest {
 
 No store, no `auth`, or no matching tier ⇒ no enforcement (unchanged behaviour).
 Units: `Requests | InputTokens | OutputTokens | TotalTokens | CostUsdMillis`;
-windows are rolling `Day | Week | Month`.
+windows are rolling `Day | Week | Month`. A refusal is
+`GatewayError::QuotaExceeded { unit, window, limit, used, subject, requested }` —
+`subject` names the key refused (a caller id for caller caps) and `requested` the
+delta (for a dollar limit, the hold).
+
+## Per-caller caps and `require_auth` (gh#241)
+
+Stamp `caller` on the auth context to meter (and cap) the individual caller
+beside the subject's tier quota — rows fold under both keys, and the caller's
+limits reserve atomically alongside the subject's:
+
+```rust
+let req = InferenceRequest {
+    auth: Some(AuthContext {
+        subject_id: team_uuid,
+        tier: Some("free".into()),
+        caller: Some(CallerCaps {
+            id: caller_uuid,
+            limits: vec![QuotaLimit { unit: MeterUnit::CostUsdMillis, window: Window::Day, limit: 500 }], // $0.50/day for this caller
+        }),
+    }),
+    .. // capability, payload, etc.
+};
+```
+
+Dollar limits (subject-side in tier config, or per-caller) hold the dearest
+candidate's worst case before dispatch and settle at actuals; they **refuse to
+engage** unless the store holds atomically (`enforces_hard_caps() == true` —
+checked at build by `Gateway::try_new_with_store`, per request with
+`InvalidConfig` otherwise). Verify your store with the conformance suite:
+`gateway::store_conformance::{usage_accounting, hard_caps, holds_expire}`
+(feature `conformance`).
+
+`ConstraintsConfig.require_auth = true` refuses auth-less requests
+(`InvalidRequest`) on every path — identity required, not a cap. Unpriced
+candidates are skipped under a dollar cap (`UnpricedUnderCostCap`); when nothing
+priced remains the call ends `AllGated` with `HumanAction::DeclarePricing`.
+
+## BYOK with `caller_only` (gh#240)
+
+Per-request caller credentials ride `InferenceRequest.credentials`
+(`{ "<router_id>": "<api_key>" }`); `credential_policy: CallerOnly` presents only
+caller keys (fail-closed `AllGated`/`ProvideCredential` when none resolves),
+while the default `OperatorFallback` uses the router's own key when no entry
+matches. Rows record `credential_source` — never the key.
 
 ## Tool calling
 

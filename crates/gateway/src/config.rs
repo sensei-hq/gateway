@@ -181,9 +181,9 @@ fn constraints_have_limits(constraints: &ConstraintsConfig) -> bool {
 /// closed at request time instead.
 pub(crate) fn validate_quota_store_pair(
     constraints: &ConstraintsConfig,
-    has_store: bool,
+    store: Option<&dyn crate::store::GatewayStore>,
 ) -> Result<(), GatewayError> {
-    if !has_store && constraints_have_limits(constraints) {
+    if store.is_none() && constraints_have_limits(constraints) {
         return Err(GatewayError::InvalidConfig(
             "quota constraints are configured but no GatewayStore will be attached — a hard \
              limit with nothing to enforce it against fails open silently; attach a store \
@@ -191,7 +191,35 @@ pub(crate) fn validate_quota_store_pair(
                 .to_string(),
         ));
     }
+    // gh#241 S12: a DOLLAR limit also needs a store that holds — the
+    // soft check read-then-compares, so concurrent calls jointly
+    // overshoot it. Refused here at the checked build site; the
+    // request-time twin is `preflight_limits`.
+    if let Some(store) = store
+        && !store.enforces_hard_caps()
+        && constraints_have_dollar_limits(constraints)
+    {
+        return Err(GatewayError::InvalidConfig(
+            "a dollar (CostUsdMillis) quota limit requires a store that holds \
+             reservations atomically — this GatewayStore does not; attach a holding \
+             store or remove the dollar limits"
+                .to_string(),
+        ));
+    }
     Ok(())
+}
+
+/// Whether any configured limit is dollar-denominated (gh#241 S12).
+fn constraints_have_dollar_limits(constraints: &ConstraintsConfig) -> bool {
+    fn tier_has_dollar(tier: &TierConstraints) -> bool {
+        let any_dollar = |ls: &[crate::types::config::QuotaLimit]| {
+            ls.iter()
+                .any(|l| l.unit == crate::types::config::MeterUnit::CostUsdMillis)
+        };
+        any_dollar(&tier.quota) || tier.per_capability.values().any(|v| any_dollar(v))
+    }
+    constraints.tiers.values().any(tier_has_dollar)
+        || constraints.default.as_ref().is_some_and(tier_has_dollar)
 }
 
 /// Fluent builder for constructing and validating a [`GatewayConfig`].
@@ -335,6 +363,7 @@ mod tests {
                 },
             )]),
             default: None,
+            require_auth: false,
         };
         let config = GatewayBuilder::new()
             .add_router("ollama", ollama_router())

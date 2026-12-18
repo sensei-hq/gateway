@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::capability::Capability;
 use super::config::{FallbackTrigger, MeterUnit, Window};
 use super::cost::{Attribution, Cost, TokenUsage};
+use uuid::Uuid;
 
 /// A caller-actionable remedy attached to a terminal `AllGated` when no candidate
 /// has a timed retry (every candidate is health-locked terminally, over budget, or
@@ -28,6 +29,10 @@ pub enum HumanAction {
     /// The request requires a caller credential and none was supplied for a
     /// candidate's router (gh#240).
     ProvideCredential,
+    /// Every candidate is unpriced under a dollar cap (gh#241 S14): no
+    /// waiting prices a model; the operator must declare pricing (or a
+    /// zero price, for a genuinely free model) for the serving model.
+    DeclarePricing,
 }
 
 /// The remedy as a sentence an operator can act on, because a `Debug`-rendered
@@ -47,6 +52,9 @@ impl std::fmt::Display for HumanAction {
                 "route to a model with a larger context window, or send less"
             }
             HumanAction::ProvideCredential => "supply the caller's provider credential",
+            HumanAction::DeclarePricing => {
+                "declare pricing for the serving model (a zero price for a genuinely free model)"
+            }
         })
     }
 }
@@ -90,12 +98,16 @@ pub enum GatewayError {
 
     /// A subject's subscription quota is exhausted for this unit/window. A hard
     /// stop (per-subject, not per-provider), so it does not trigger fallback.
-    #[error("quota exceeded: {used} of {limit} {unit:?} used in this {window:?}")]
+    #[error("{}", quota_exceeded_message(*unit, *window, *limit, *used, *subject, *requested))]
     QuotaExceeded {
         unit: MeterUnit,
         window: Window,
         limit: u64,
         used: u64,
+        /// The subject whose quota refused (gh#241 S11).
+        subject: Uuid,
+        /// What this call asked for in `unit` (its pre-call delta).
+        requested: u64,
     },
 
     #[error("timeout after {duration_ms}ms for model '{model}' on adapter '{adapter}'")]
@@ -266,6 +278,21 @@ pub enum GatewayError {
         attribution: Option<Box<Attribution>>,
     },
 
+    /// A multi-leg workflow (consensus, purpose — gh#241 S18) stopped
+    /// mid-flight: `source` is the failure that ended it, and
+    /// `served_attributions` names every leg that was already paid for and
+    /// served, so the caller can reconcile instead of discovering paid legs
+    /// one ledger row at a time. Never constructed with an empty served
+    /// list — with nothing served the workflow returns `source` bare — and
+    /// a caller refusal (`QuotaExceeded` / `InvalidRequest`) is the only
+    /// source kind that aborts a consensus debate; other leg failures stay
+    /// per-leg results.
+    #[error("workflow aborted after {} served leg(s): {source}", served_attributions.len())]
+    WorkflowAborted {
+        source: Box<GatewayError>,
+        served_attributions: Vec<Attribution>,
+    },
+
     /// A model in the resolved chain is still provisioning (pulling / loading)
     /// and no ready fallback candidate exists. Terminal for this request — the
     /// caller retries once the supervisor reports the model ready. Never
@@ -432,18 +459,43 @@ pub struct BilledFailure<'a> {
     pub cost: Option<&'a Cost>,
 }
 
+/// The two `QuotaExceeded` sentences (gh#241 S11): who refused and
+/// what was asked, or — when the ask alone exceeds the limit — that
+/// it can never fit (in which form the subject id is not printed).
+fn quota_exceeded_message(
+    unit: MeterUnit,
+    window: Window,
+    limit: u64,
+    used: u64,
+    subject: Uuid,
+    requested: u64,
+) -> String {
+    let effective_limit = if unit == MeterUnit::CostUsdMillis {
+        limit.saturating_mul(1_000)
+    } else {
+        limit
+    };
+    if requested > effective_limit {
+        format!(
+            "quota exceeded: a single request of {requested} {unit:?} can never fit              the {limit} {unit:?} limit for this {window:?}"
+        )
+    } else {
+        format!(
+            "quota exceeded for subject {subject}: requested {requested} {unit:?}              in this {window:?} (used {used} of {limit} {unit:?})"
+        )
+    }
+}
+
 impl GatewayError {
-    /// Could trying again later plausibly succeed?
+    /// Could trying again later plausibly succeed? The single-candidate
+    /// variants answer from their own shape. `AllAttemptsFailed` is an
+    /// AGGREGATE and cannot: it is raised both when a 5xx exhausted the
+    /// chain (worth retrying) and when a terminal limit stopped the walk
+    /// (never worth retrying). It used to answer `false` for both — safe,
+    /// but it is why a transient provider fault killed an orchestrator run
+    /// permanently. It now defers to the `retryable` flag the gateway
+    /// populates from its own per-attempt classification (SP-OPS-1.3).
     ///
-    /// The single-candidate variants answer from their own shape. `AllAttemptsFailed` is
-    /// an AGGREGATE and cannot: it is raised both when a 5xx exhausted the chain (worth
-    /// retrying) and when a terminal limit stopped the walk (never worth retrying). It
-    /// used to answer `false` for both — safe, but it is why a transient provider fault
-    /// killed an orchestrator run permanently. It now defers to the `retryable` flag the
-    /// gateway populates from its own per-attempt classification (SP-OPS-1.3).
-    /// The failed call's attribution, when an attempt was made and a
-    /// failed call was built (gh#241 S7). `None` means no attempt was
-    /// made and no ledger row exists for this error.
     /// `Some` when this error describes a call the provider billed.
     /// A consumer that reserves or commits spend outside
     /// `GatewayStore` calls this in EVERY `Err` arm, wildcard arms
@@ -451,6 +503,10 @@ impl GatewayError {
     /// its reservation.
     pub fn billed(&self) -> Option<BilledFailure<'_>> {
         match self {
+            // A workflow abort bills exactly what its ending failure bills
+            // (gh#241 S18): the served legs were already charged at their
+            // own rows; this names the failure that ended the workflow.
+            GatewayError::WorkflowAborted { source, .. } => source.billed(),
             Self::StructuredOutputInvalid(rejection) => Some(BilledFailure {
                 adapter: &rejection.adapter,
                 model: &rejection.model,
@@ -462,6 +518,9 @@ impl GatewayError {
         }
     }
 
+    /// The failed call's attribution, when an attempt was made and a
+    /// failed call was built (gh#241 S7). `None` means no attempt was
+    /// made and no ledger row exists for this error.
     pub fn attribution(&self) -> Option<&Attribution> {
         match self {
             Self::AllAttemptsFailed { attribution, .. } | Self::AllGated { attribution, .. } => {
@@ -474,6 +533,10 @@ impl GatewayError {
 
     pub fn is_retryable(&self) -> bool {
         match self {
+            // A workflow abort retries exactly when its ending failure
+            // would have (gh#241 S18): a quota refusal never, a provider
+            // fault yes.
+            GatewayError::WorkflowAborted { source, .. } => source.is_retryable(),
             GatewayError::AllAttemptsFailed { retryable, .. } => *retryable,
             other => matches!(
                 other,
@@ -534,6 +597,9 @@ impl GatewayError {
             | GatewayError::NotConfigured
             | GatewayError::InvalidConfig(_)
             | GatewayError::InvalidRequest { .. }
+            // A workflow abort is a whole-workflow outcome, not a
+            // candidate fault to elect fallback on (gh#241 S18).
+            | GatewayError::WorkflowAborted { .. }
             | GatewayError::Network(_)
             | GatewayError::Serialization(_) => false,
             // Handled by the early return above (D5); unreachable here, and `true` to stay correct.
@@ -1279,6 +1345,41 @@ mod tests {
                 skipped: Vec::new(),
             }
             .should_trigger_fallback(&all_triggers)
+        );
+    }
+
+    #[test]
+    fn quota_exceeded_display_names_the_request() {
+        let subject = Uuid::new_v4();
+        let err = GatewayError::QuotaExceeded {
+            unit: MeterUnit::Requests,
+            window: Window::Day,
+            limit: 100,
+            used: 100,
+            subject,
+            requested: 5,
+        };
+        let text = err.to_string();
+        assert!(text.contains("5"), "names what was asked: {text}");
+        assert!(text.contains(&subject.to_string()), "names who: {text}");
+    }
+
+    #[test]
+    fn a_request_larger_than_the_limit_says_it_can_never_fit() {
+        let subject = Uuid::new_v4();
+        let err = GatewayError::QuotaExceeded {
+            unit: MeterUnit::Requests,
+            window: Window::Day,
+            limit: 100,
+            used: 0,
+            subject,
+            requested: 500,
+        };
+        let text = err.to_string();
+        assert!(text.contains("can never fit"), "says so plainly: {text}");
+        assert!(
+            !text.contains(&subject.to_string()),
+            "the subject id is not printed: {text}"
         );
     }
 }

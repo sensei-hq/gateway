@@ -180,6 +180,7 @@ Which errors can vs. cannot advance the walk:
 | `ModelNotReady`         | **never** | A still-provisioning model, not a provider fault. |
 | `AllGated`              | **never** | Raised before the walk: every candidate was gated (cooldown, breaker, lockout, budget, window). |
 | `InvalidConfig`         | **never** | A configuration error; no candidate can fix it. |
+| `WorkflowAborted`       | **never** | A whole-workflow outcome (gh#241 S18): a consensus/purpose run stopped mid-flight, naming the source failure and every leg already paid for. Not a candidate fault to elect fallback on; its retryability delegates to the source. |
 
 Two guards to keep in mind:
 
