@@ -46,6 +46,12 @@ pub enum SkipReason {
     UnpricedModel {
         budget: f64,
     },
+    /// Withheld under a dollar cap (gh#241 S14): the candidate has no
+    /// pricing, so no hold can be computed for it and a dollar-capped
+    /// call must not start on it. Terminal like `UnpricedModel`, but
+    /// the remedy is narrower: declare the model's pricing (a zero
+    /// price for a genuinely free model), not a bigger budget.
+    UnpricedUnderCostCap,
     /// The candidate's context window cannot hold this request's estimated input.
     ///
     /// Carries both numbers because the remedy depends on the gap: a request slightly
@@ -73,6 +79,9 @@ pub enum SkipReason {
         reason: crate::gates::lockout::LockReason,
         until: Option<Instant>,
     },
+    /// `CredentialPolicy::CallerOnly` and the request carries no credential
+    /// for this router (gh#240).
+    CallerCredentialRequired,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -98,6 +107,12 @@ impl std::fmt::Display for SkipReason {
                     "model has no pricing; cannot prove it fits budget {budget:.4}"
                 )
             }
+            SkipReason::UnpricedUnderCostCap => {
+                write!(
+                    f,
+                    "model has no pricing; cannot be held against a dollar cap"
+                )
+            }
             SkipReason::OverContextWindow { estimated, window } => {
                 write!(
                     f,
@@ -108,6 +123,12 @@ impl std::fmt::Display for SkipReason {
             SkipReason::CircuitOpen { .. } => write!(f, "circuit breaker open"),
             SkipReason::Cooling { .. } => write!(f, "router cooling down"),
             SkipReason::LockedOut { reason, .. } => write!(f, "model locked out ({reason:?})"),
+            SkipReason::CallerCredentialRequired => {
+                write!(
+                    f,
+                    "request requires a caller credential; none supplied for this router"
+                )
+            }
         }
     }
 }
@@ -131,6 +152,7 @@ impl SkipReason {
             SkipReason::OverBudget { .. } | SkipReason::UnpricedModel { .. } => {
                 GateStatus::Terminal(HumanAction::RaiseBudget)
             }
+            SkipReason::UnpricedUnderCostCap => GateStatus::Terminal(HumanAction::DeclarePricing),
             // Terminal, not Timed: no deadline passes that makes a model's window
             // bigger. And not Structural either — the candidate is well configured, it
             // is this REQUEST that does not fit it. Structural skips contribute nothing
@@ -159,6 +181,13 @@ impl SkipReason {
             SkipReason::OverContextWindow { .. } => {
                 GateStatus::Terminal(HumanAction::UseLargerContextWindow)
             }
+            // Terminal, not Structural: under `CallerOnly` a candidate without
+            // a caller credential can never become servable by waiting, and
+            // the remedy (supply the credential) is the caller's to give
+            // (gh#240).
+            SkipReason::CallerCredentialRequired => {
+                GateStatus::Terminal(HumanAction::ProvideCredential)
+            }
             SkipReason::ModelNotFound
             | SkipReason::RouterNotFound
             | SkipReason::RouterDisabled
@@ -181,6 +210,19 @@ mod tests {
     /// `NoCandidates` rather than a pause — is pinned at the whole-service level
     /// in `selection.rs`'s `excluding_every_candidate_is_terminal_not_pausable`,
     /// not here.
+    #[test]
+    fn a_missing_caller_credential_is_terminal_and_names_the_remedy() {
+        let reason = SkipReason::CallerCredentialRequired;
+        assert_eq!(
+            reason.gate_status(),
+            GateStatus::Terminal(HumanAction::ProvideCredential)
+        );
+        assert_eq!(
+            reason.to_string(),
+            "request requires a caller credential; none supplied for this router"
+        );
+    }
+
     #[test]
     fn a_policy_exclusion_is_classified_structural_and_renders_its_reason() {
         assert!(matches!(

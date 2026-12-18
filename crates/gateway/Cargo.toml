@@ -1,6 +1,6 @@
 [package]
 name = "sensei-gateway"
-version = "0.15.0"
+version = "0.17.0"
 edition = "2024"
 description = "LLM inference routing engine — fallback chains, circuit breaker, budget management"
 license = "MIT"
@@ -24,6 +24,14 @@ local-kokoro = ["local", "local-engine/kokoro"]
 # any `metrics` recorder (e.g. Prometheus); OTel export is via `tracing`
 # spans (set up an OpenTelemetry subscriber — no extra feature needed).
 metrics = ["dep:metrics"]
+# Store conformance suite (gh#241 S20): `store_conformance` module +
+# the `store_conformance` integration test, absent from default builds.
+conformance = []
+
+[[test]]
+name = "store_conformance"
+path = "tests/store_conformance.rs"
+required-features = ["conformance"]
 
 [dependencies]
 # Ergonomic `stream! { ... yield ev; ... }` macro used by
@@ -35,6 +43,10 @@ chrono = { version = "0.4", features = ["serde"] }
 cloud-providers = { package = "sensei-cloud-providers", path = "../cloud-providers", optional = true }
 futures = "0.3"
 kernel = { package = "sensei-kernel", path = "../kernel" }
+# gh#239 S4: JSON Schema validation of structured replies. Defaults
+# off so no HTTP/file retrieval is compiled into normal builds; the
+# gateway installs a deny-all retriever regardless (see structured.rs).
+jsonschema = { version = "0.48", default-features = false }
 local-engine = { package = "sensei-local-engine", path = "../local-engine", optional = true }
 pin-project-lite = "0.2"
 serde = { version = "1", features = ["derive"] }
@@ -43,8 +55,18 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 metrics = { version = "0.24", optional = true }
+tiktoken = "=5.1.0"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+# gh#239 S4: test builds enable jsonschema's resolvers so the
+# external-refusal tests run against the worst-case feature graph an
+# embedding consumer could produce. Resolver 2 keeps these out of
+# normal builds.
+jsonschema = { version = "0.48", default-features = false, features = ["resolve-http", "resolve-file", "tls-aws-lc-rs"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 wiremock = "0.6"
+# Tests build real reqwest errors (a refused connection carrying a secret
+# in its URL) for the gh#240 sanitize Network case; the gateway itself
+# never calls reqwest directly.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }

@@ -1,8 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::Utc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -10,37 +9,55 @@ use crate::adapters::AdapterRegistry;
 use crate::circuit_breaker::CircuitBreakerManager;
 use crate::dispatch::{
     from_chat_response, from_decision_response, from_embed_response, from_image_response,
-    from_stt_response, from_tts_response, from_video_response, to_chat_request,
-    to_decision_request, to_embed_request, to_image_request, to_stt_request, to_tts_request,
-    to_video_request,
+    from_rerank_response, from_stt_response, from_tts_response, from_video_response,
+    to_chat_request, to_decision_request, to_embed_request, to_image_request, to_rerank_request,
+    to_stt_request, to_tts_request, to_video_request,
 };
 use crate::pruning::{Availability, ChainWarning};
-use crate::selection::{ModelSelectionService, SelectionCriteria};
-use crate::store::{CallStatus, GatewayStore, InferenceCall, StoredTrace, UsageTotals};
+use crate::selection::{CallerCredentialScope, ModelSelectionService, SelectionCriteria};
+use crate::store::{
+    CallStatus, GatewayStore, InferenceCall, Reservation, StoredTrace, UsageTotals,
+};
 use crate::types::capability::Capability;
-use crate::types::config::{GatewayConfig, QuotaLimit, Window};
+use crate::types::config::{FallbackChainConfig, GatewayConfig, MeterUnit, QuotaLimit};
 use crate::types::cost::{Cost, TokenUsage};
 use crate::types::error::GatewayError;
 use crate::types::request::{InferenceRequest, InferenceResponse, StreamEvent};
 use crate::types::trace::AttemptStatus;
+#[allow(unused_imports)] // glob-imported by engine children and their tests
+use chrono::Utc;
 
+mod attribution;
 mod consensus;
+mod credential;
 mod dispatch;
 mod execute;
 pub(crate) mod exhaustion;
 pub mod observe;
 mod panel;
+pub mod redact;
 mod stream;
-mod util;
+pub(crate) mod util;
 /// The window estimator, re-exported out of the crate for the orchestrator's budget
 /// clamp. Its own doc carries why the surface is worth it: the clamp bounds `max_tokens`
 /// by [`Gateway::min_serving_context_window`] on this figure, and a SECOND estimator
 /// computing "the same" number was a live defect for a day. One function, two callers.
 pub use util::estimate_input_tokens_pessimistic;
-use util::{
-    call_estimate, estimate_input_tokens, request_input_text, stream_error_code, usage_value,
-    window_start,
-};
+use util::{call_estimate, estimate_input_tokens, request_input_text, stream_error_code};
+
+/// A shareable snapshot of all three health stores (breaker, cooldown,
+/// lockout), exported from one `Gateway` and applied to another (gh#197).
+///
+/// Applying REPLACES each store's contents with the snapshot's per-store
+/// contents. With no sharing wired (`export_health_snapshot` /
+/// `apply_health_snapshot` never called) behavior is exactly today's
+/// per-process state.
+#[derive(Debug, Clone)]
+pub struct GatewayHealthSnapshot {
+    pub breaker: crate::circuit_breaker::BreakerSnapshot,
+    pub cooldown: crate::gates::cooldown::CooldownSnapshot,
+    pub lockout: crate::gates::lockout::LockoutSnapshot,
+}
 
 /// Core gateway orchestrator.
 ///
@@ -51,7 +68,10 @@ pub struct Gateway {
     pub(crate) adapters: AdapterRegistry,
     circuit_breaker: CircuitBreakerManager,
     /// Optional persistence for recorded calls (burn-rate / quota). `None` ⇒
-    /// nothing is recorded and behaviour is exactly as before the AUTH track.
+    /// nothing is recorded and behaviour is exactly as before the AUTH track
+    /// — except that quota limits configured WITHOUT a store now fail closed
+    /// (construction refuses them on the checked paths, requests refuse them
+    /// on the unchecked one; gh#198) instead of never engaging.
     store: Option<Arc<dyn GatewayStore>>,
     /// Optional readiness probe (the local engine's provisioning supervisor).
     /// Consulted only at chain exhaustion to degrade a still-provisioning model
@@ -76,6 +96,18 @@ pub struct Gateway {
     /// [`crate::gates::lockout::ModelLockoutSink`] in `recorders` (see
     /// [`Gateway::new`]) so a registered observer sees every lock the sink writes.
     lockout_observers: crate::gates::lockout::LockoutBroadcaster,
+    /// Best-effort breaker observers the sink fires into (gh#197, mirroring
+    /// the lockout observers above). Registered via
+    /// [`Gateway::with_breaker_observer`] and shared — one Arc-backed
+    /// registry — with the breaker sink in `recorders` so a registered
+    /// observer sees every breaker state change the sink writes.
+    breaker_observers: crate::circuit_breaker::BreakerBroadcaster,
+    /// Best-effort cooldown observers the sink fires into (gh#197, mirroring
+    /// the lockout observers). Registered via
+    /// [`Gateway::with_cooldown_observer`] and shared — one Arc-backed
+    /// registry — with the cooldown sink in `recorders` so a registered
+    /// observer sees every cooldown the sink writes.
+    cooldown_observers: crate::gates::cooldown::CooldownBroadcaster,
     /// Rolling per-endpoint performance window: read side wired into selection
     /// from Task 7, write side is the `PerformanceRecorder` in `recorders` —
     /// both share this one store, exactly as `cooldown` and `model_lockout` do.
@@ -85,6 +117,11 @@ pub struct Gateway {
     /// the store write in `record_trace` is unchanged. Sink/reporting
     /// surface for dashboards and alerts — see `ExecutionObserver`.
     trace_observers: Vec<std::sync::Arc<dyn crate::engine::observe::ExecutionObserver>>,
+    /// Chunk-level stream redactor (gh#208): applied to each yielded chunk's
+    /// content at dispatch on the streaming path. `None` ⇒ chunks pass
+    /// through verbatim (identity — today's behaviour for every unwired
+    /// gateway). See [`crate::engine::redact`] for the chunk-boundary limit.
+    stream_redactor: Option<std::sync::Arc<dyn crate::engine::redact::StreamRedactor>>,
     /// Randomness for weighted routing, handed to every selection via
     /// [`Self::selection_service`].
     ///
@@ -108,6 +145,10 @@ pub struct Gateway {
     resilience_min_samples: u32,
 }
 
+/// The subject's limit set and the caller's, as resolved by
+/// `Gateway::effective_limits` (gh#241 S16).
+type LimitSets = (Vec<QuotaLimit>, Vec<QuotaLimit>);
+
 impl Gateway {
     pub fn new(
         config: GatewayConfig,
@@ -125,6 +166,12 @@ impl Gateway {
         // the SAME registry — so a registered observer sees every lock the
         // sink writes (§5c: the gateway announces, the caller persists).
         let lockout_observers = crate::gates::lockout::LockoutBroadcaster::new();
+        // Empty breaker/cooldown registries (gh#197, mirroring the lockout
+        // registry above): no-ops until `with_*_observer` registers one, and
+        // shared with the matching sinks so a registered observer sees every
+        // state change the sink writes.
+        let breaker_observers = crate::circuit_breaker::BreakerBroadcaster::new();
+        let cooldown_observers = crate::gates::cooldown::CooldownBroadcaster::new();
         let resilience = crate::resilience::ResilienceConfig::default();
         // Built here so the sink's write handle (in `recorders`) and this
         // read-side field share the SAME Arc-backed store, mirroring
@@ -141,14 +188,16 @@ impl Gateway {
         // the sink locked). The default config reproduces today's constants
         // (30s cooldown, 60s/1h/6h lockout) — `with_resilience` rebuilds this
         // from a tuned config while preserving the same shared handles.
-        let recorders = build_recorders(
-            &circuit_breaker,
-            &cooldown,
-            &model_lockout,
-            &lockout_observers,
-            &performance,
-            &resilience,
-        );
+        let recorders = build_recorders(RecorderDeps {
+            breaker: &circuit_breaker,
+            cooldown: &cooldown,
+            model_lockout: &model_lockout,
+            lockout_observers: &lockout_observers,
+            breaker_observers: &breaker_observers,
+            cooldown_observers: &cooldown_observers,
+            performance: &performance,
+            resilience: &resilience,
+        });
         Self {
             config: Arc::new(RwLock::new(config)),
             adapters,
@@ -159,14 +208,86 @@ impl Gateway {
             cooldown,
             model_lockout,
             lockout_observers,
+            breaker_observers,
+            cooldown_observers,
             performance,
             rng: Arc::new(crate::random::SplitMix64::from_entropy()),
             resilience_min_samples: resilience.min_samples,
             trace_observers: Vec::new(),
+            stream_redactor: None,
         }
     }
 
     /// Builds the [`ModelSelectionService`] used by BOTH `execute` and
+    /// The [`SelectionCriteria`] for `request` — the ONE construction site for
+    /// the three selection entry points (`execute`, stream setup,
+    /// [`Self::selected_pricing`]). Was three hand-mirrored builders; a criteria
+    /// field added to two and not the third is a silent routing difference
+    /// between entry points, and the engine tests pin parity between the first
+    /// two already. The probe is the reason the third exists: it must judge the
+    /// request exactly as `execute` would, or its answer prices a selection
+    /// that was never going to happen.
+    pub fn selection_criteria_for(request: &InferenceRequest) -> SelectionCriteria {
+        // TWO size estimates over one payload, for two gates that want opposite
+        // biases: `input_tokens` is the cost figure the `BudgetGate` prices
+        // from, and `input_tokens_pessimistic` is the window figure the
+        // `ContextWindowGate` judges fit by. They must not be swapped — the cost
+        // one omits tool schemas and divides by 4, so feeding it to the window
+        // gate admits exactly the requests that gate exists to catch, and it
+        // compiles. Pinned by
+        // `tests::the_engine_selects_on_the_pessimistic_estimate_not_the_cost_one`.
+        let input_tokens = estimate_input_tokens(&request.payload);
+        let input_tokens_pessimistic = estimate_input_tokens_pessimistic(&request.payload);
+        // The request's output cap feeds the budget estimate (gh#107): price
+        // the output the caller will actually buy, not the model ceiling.
+        let max_output_tokens = match &request.payload {
+            crate::types::request::Payload::Chat { max_tokens, .. } => *max_tokens,
+            _ => None,
+        };
+        // Feature needs for the capability gate (gh#97/#103): schema-constrained,
+        // tool-bearing, or image-bearing requests only admit models that honor them.
+        let (needs_structured_output, needs_tool_calling, needs_vision) = match &request.payload {
+            crate::types::request::Payload::Chat {
+                messages,
+                response_format,
+                tools,
+                ..
+            } => {
+                use crate::types::request::MediaAttachment;
+                let has_image = messages.iter().any(|m| {
+                    m.attachments
+                        .iter()
+                        .any(|a| matches!(a, MediaAttachment::Image { .. }))
+                });
+                (response_format.is_some(), !tools.is_empty(), has_image)
+            }
+            _ => (false, false, false),
+        };
+        SelectionCriteria {
+            capability: request.capability.clone(),
+            model: request.model.clone(),
+            router: request.router.clone(),
+            chain: request.chain.clone(),
+            budget: request.budget,
+            input_tokens: Some(input_tokens),
+            input_tokens_pessimistic: Some(input_tokens_pessimistic),
+            max_output_tokens,
+            needs_structured_output,
+            needs_tool_calling,
+            needs_vision,
+            // One of the TWO sites (with `stream.rs`) where a caller's routing
+            // preferences enter selection. `None` here made the whole of
+            // SP-ROUTE-1 inert with a green suite — `only`/`ignore` never
+            // reached the `RoutingPolicyGate` and no `sort` selected anything.
+            // Pinned by `tests::a_requests_routing_preferences_reach_selection`.
+            preferences: request.routing.clone(),
+            caller_credentials: CallerCredentialScope {
+                routers: request.credentials.keys().cloned().collect(),
+                policy: request.credential_policy,
+            },
+        }
+    }
+
     /// `execute_stream` — the single construction site, so Task 9/10's
     /// performance + entropy wiring lands in exactly one place instead of two
     /// copies drifting apart, and so a test can inspect the service this
@@ -194,7 +315,9 @@ impl Gateway {
 
     /// Attach a [`GatewayStore`] so each terminal call is persisted (enabling
     /// burn-rate/spend queries and, on the AUTH track, quota enforcement).
-    /// Builder-style; without it the gateway records nothing.
+    /// Builder-style; without it the gateway records nothing. The CHECKED
+    /// counterpart of this split (config validation + the quota/store tie)
+    /// is [`Gateway::try_new_with_store`].
     /// Register an [`observe::ExecutionObserver`] notified on every recorded
     /// `ExecutionTrace` (gh#106). Builder-style; empty by default.
     pub fn with_execution_observer(
@@ -210,6 +333,18 @@ impl Gateway {
         self
     }
 
+    /// Wire a chunk-level stream redactor (gh#208): each chunk's content on
+    /// the streaming path passes through it at dispatch, immediately before
+    /// the event is yielded. Builder-style; without it chunks pass through
+    /// verbatim. See [`crate::engine::redact::StreamRedactor`].
+    pub fn with_stream_redactor(
+        mut self,
+        redactor: Arc<dyn crate::engine::redact::StreamRedactor>,
+    ) -> Self {
+        self.stream_redactor = Some(redactor);
+        self
+    }
+
     /// Register a best-effort lockout observer (the caller persists what the
     /// gateway announces). Builder-style; the core never persists (§5c). The
     /// observer is fired on every lock the [`crate::gates::lockout::ModelLockoutSink`]
@@ -219,6 +354,31 @@ impl Gateway {
         observer: Arc<dyn crate::gates::lockout::SelectionObserver>,
     ) -> Self {
         self.lockout_observers.register(observer);
+        self
+    }
+
+    /// Register a best-effort breaker observer (gh#197, mirroring
+    /// [`Self::with_observer`]). Builder-style; the core never persists. The
+    /// observer is fired on every breaker state change the breaker sink
+    /// writes, since both share one Arc-backed registry (see
+    /// [`Gateway::new`]).
+    pub fn with_breaker_observer(
+        self,
+        observer: Arc<dyn crate::circuit_breaker::BreakerObserver>,
+    ) -> Self {
+        self.breaker_observers.register(observer);
+        self
+    }
+
+    /// Register a best-effort cooldown observer (gh#197, mirroring
+    /// [`Self::with_observer`]). Builder-style; the core never persists. The
+    /// observer is fired on every cooldown the cooldown sink writes, since
+    /// both share one Arc-backed registry (see [`Gateway::new`]).
+    pub fn with_cooldown_observer(
+        self,
+        observer: Arc<dyn crate::gates::cooldown::CooldownObserver>,
+    ) -> Self {
+        self.cooldown_observers.register(observer);
         self
     }
 
@@ -243,14 +403,16 @@ impl Gateway {
             resilience.perf_samples,
             resilience.perf_window,
         );
-        self.recorders = build_recorders(
-            &self.circuit_breaker,
-            &self.cooldown,
-            &self.model_lockout,
-            &self.lockout_observers,
-            &self.performance,
-            &resilience,
-        );
+        self.recorders = build_recorders(RecorderDeps {
+            breaker: &self.circuit_breaker,
+            cooldown: &self.cooldown,
+            model_lockout: &self.model_lockout,
+            lockout_observers: &self.lockout_observers,
+            breaker_observers: &self.breaker_observers,
+            cooldown_observers: &self.cooldown_observers,
+            performance: &self.performance,
+            resilience: &resilience,
+        });
         // Read per request rather than baked into a sink, so unlike the store
         // above this is a plain replacement with no rebuild.
         self.resilience_min_samples = resilience.min_samples;
@@ -272,6 +434,97 @@ impl Gateway {
     /// Clear a lockout (caller-driven suspend release / manual override).
     pub fn clear_lockout(&self, endpoint: &str) {
         self.model_lockout.clear(endpoint);
+    }
+
+    /// Re-seed a persisted breaker state on this instance (caller → gateway,
+    /// gh#197, the breaker analogue of [`Self::apply_lockout`]).
+    /// Tenant scoping is the caller's — this touches only this instance's
+    /// in-memory store; the gateway itself persists nothing.
+    pub fn apply_breaker_state(&self, endpoint: &str, state: crate::circuit_breaker::BreakerState) {
+        self.circuit_breaker.set_breaker_state(endpoint, state);
+    }
+
+    /// Remove a single endpoint's breaker state, resetting it to the default
+    /// `Closed` (gh#197, the breaker analogue of [`Self::clear_lockout`]).
+    pub fn clear_breaker_state(&self, endpoint: &str) {
+        self.circuit_breaker.reset(endpoint);
+    }
+
+    /// Re-seed a persisted connection cooldown on this instance (caller →
+    /// gateway, gh#197, the cooldown analogue of [`Self::apply_lockout`]).
+    /// Tenant scoping is the caller's — this touches only this instance's
+    /// in-memory store; the gateway itself persists nothing.
+    pub fn apply_cooldown(&self, router: &str, until: Instant) {
+        self.cooldown.start(router, until);
+    }
+
+    /// Clear a cooldown (caller-driven release / manual override, the
+    /// cooldown analogue of [`Self::clear_lockout`]).
+    pub fn clear_cooldown(&self, router: &str) {
+        self.cooldown.clear(router);
+    }
+
+    /// Export a snapshot of the breaker state (gh#197). Apply it to a fresh
+    /// instance via [`Self::apply_breaker_snapshot`] to share health state
+    /// across `Gateway` instances.
+    pub fn export_breaker_snapshot(&self) -> crate::circuit_breaker::BreakerSnapshot {
+        self.circuit_breaker.export_snapshot()
+    }
+
+    /// Replace this instance's breaker state with `snapshot`'s contents
+    /// (gh#197). Pure write of the existing map; the circuit logic is
+    /// untouched.
+    pub fn apply_breaker_snapshot(&self, snapshot: crate::circuit_breaker::BreakerSnapshot) {
+        self.circuit_breaker.apply_snapshot(snapshot);
+    }
+
+    /// Export a snapshot of the cooldown state (gh#197). Apply it to a fresh
+    /// instance via [`Self::apply_cooldown_snapshot`] to share health state
+    /// across `Gateway` instances.
+    pub fn export_cooldown_snapshot(&self) -> crate::gates::cooldown::CooldownSnapshot {
+        self.cooldown.export_snapshot()
+    }
+
+    /// Replace this instance's cooldown state with `snapshot`'s contents
+    /// (gh#197). Pure write of the existing map; cooldown behavior is
+    /// untouched.
+    pub fn apply_cooldown_snapshot(&self, snapshot: crate::gates::cooldown::CooldownSnapshot) {
+        self.cooldown.apply_snapshot(snapshot);
+    }
+
+    /// Export a snapshot of the lockout state (gh#197). Apply it to a fresh
+    /// instance via [`Self::apply_lockout_snapshot`] to share health state
+    /// across `Gateway` instances.
+    pub fn export_lockout_snapshot(&self) -> crate::gates::lockout::LockoutSnapshot {
+        self.model_lockout.export_snapshot()
+    }
+
+    /// Replace this instance's lockout state with `snapshot`'s contents
+    /// (gh#197). Pure write of the existing map; lockout thresholds, policy,
+    /// and escalation logic are untouched.
+    pub fn apply_lockout_snapshot(&self, snapshot: crate::gates::lockout::LockoutSnapshot) {
+        self.model_lockout.apply_snapshot(snapshot);
+    }
+
+    /// Export a snapshot of all three health stores (breaker, cooldown,
+    /// lockout) in one call (gh#197). Apply it to a fresh instance via
+    /// [`Self::apply_health_snapshot`] to share health state across `Gateway`
+    /// instances in a single round trip.
+    pub fn export_health_snapshot(&self) -> GatewayHealthSnapshot {
+        GatewayHealthSnapshot {
+            breaker: self.export_breaker_snapshot(),
+            cooldown: self.export_cooldown_snapshot(),
+            lockout: self.export_lockout_snapshot(),
+        }
+    }
+
+    /// Replace this instance's breaker, cooldown, and lockout state with
+    /// `snapshot`'s contents (gh#197). Pure writes of the existing maps; no
+    /// gate logic is changed.
+    pub fn apply_health_snapshot(&self, snapshot: GatewayHealthSnapshot) {
+        self.apply_breaker_snapshot(snapshot.breaker);
+        self.apply_cooldown_snapshot(snapshot.cooldown);
+        self.apply_lockout_snapshot(snapshot.lockout);
     }
 
     /// The smallest `context_window` among a chain's models (read-only; folds the
@@ -532,6 +785,10 @@ impl Gateway {
     /// The axes are maximised independently, so the composite may be dearer than any
     /// single entry; that only biases the clamp toward asking for less.
     ///
+    /// AG-8 #155: the orchestrator's money clamp no longer calls this — it
+    /// probes [`Self::selected_pricing`] and prices at the serving model. Kept
+    /// (public API, conservative bound for callers that want one).
+    ///
     /// **`None` when ANY resolvable entry has `pricing: None`**, as well as for an
     /// unknown chain or one with no resolvable models. `pricing: None` means "free" to
     /// routing (it sorts first under `sort: price`), but to a money cap it means
@@ -565,10 +822,43 @@ impl Gateway {
                         (Some(a), Some(b)) => Some(a.max(b)),
                         (a, b) => a.or(b),
                     },
+                    cache_write_per_1k: match (w.cache_write_per_1k, p.cache_write_per_1k) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    },
                 },
             });
         }
         worst
+    }
+
+    /// AG-8 #155: the price of the model that would serve `request` — the
+    /// selected candidate's own
+    /// [`ModelPricing`](kernel::types::config::ModelPricing), as opposed to
+    /// [`Self::worst_case_pricing`]'s chain-wide maximum. Lets a pre-selection
+    /// clamp convert a budget at the price the call will actually pay.
+    ///
+    /// Runs the same admission + strategy `execute` runs
+    /// ([`Self::selection_criteria_for`]) on the request AS GIVEN — so the
+    /// caller probes BEFORE clamping, on the unclamped request. Two honest
+    /// races, both bounded: health/cooldown state read here can change between
+    /// the probe and the real dispatch (the pick moves and the price goes with
+    /// it), and a failover that lands on a dearer entry overshoots the clamp by
+    /// the price spread. A composite worst case cannot move either way; this
+    /// trades that absolute bound for the tighter one.
+    ///
+    /// **`None` when the selection would serve an unpriced model** (same
+    /// fail-closed shape as [`Self::worst_case_pricing`]: `pricing: None` is
+    /// unmeasured spend) and when nothing would serve at all (unknown chain,
+    /// no candidates — the call itself will report why).
+    pub async fn selected_pricing(
+        &self,
+        request: &InferenceRequest,
+    ) -> Option<kernel::types::config::ModelPricing> {
+        let config = self.config.read().await;
+        let criteria = Self::selection_criteria_for(request);
+        let result = self.selection_service(&config).select(&criteria);
+        result.selected.and_then(|s| s.model_config.pricing)
     }
 
     /// Attach a readiness probe (the local engine's provisioning supervisor).
@@ -602,11 +892,15 @@ impl Gateway {
     /// The call is taken by REFERENCE so the caller can keep it: `execute` writes
     /// the call's trace after its walk, and the trace names this row
     /// ([`Self::record_trace`]).
-    async fn record_call(&self, call: &InferenceCall) {
-        if let Some(store) = &self.store
-            && let Err(e) = store.insert_inference_call(call).await
-        {
-            tracing::warn!(error = %e, "failed to record inference call (metering is best-effort)");
+    /// Persist one ledger row; `true` when the store accepted it
+    /// (gh#241 S13) — the caller settles the reservation from this:
+    /// accepted → commit, refused → leave the hold to expire. No
+    /// store attached counts as accepted (no reservation exists then
+    /// either, so nothing is left dangling).
+    async fn record_call(&self, call: &InferenceCall) -> bool {
+        match &self.store {
+            None => true,
+            Some(store) => store.insert_inference_call(call).await.is_ok(),
         }
     }
 
@@ -634,6 +928,80 @@ impl Gateway {
             } else {
                 metrics::counter!("gateway.calls.failed").increment(1);
             }
+            // Labelled series (gh#204) — emitted from the trace, beside the
+            // unlabelled counters above. Labels carry no secrets (router/model
+            // ids only) and are bounded by the gateway config, so cardinality
+            // is one series per configured endpoint.
+            for attempt in &trace.trace.attempts {
+                let status = match attempt.status {
+                    AttemptStatus::Success => "success",
+                    AttemptStatus::Failed => "failed",
+                };
+                metrics::counter!(
+                    "gateway.attempts",
+                    "router" => attempt.adapter.clone(),
+                    "model" => attempt.model.clone(),
+                    "status" => status
+                )
+                .increment(1);
+                metrics::histogram!(
+                    "gateway.attempt_latency_ms",
+                    "router" => attempt.adapter.clone(),
+                    "model" => attempt.model.clone(),
+                    "status" => status
+                )
+                .record(attempt.duration_ms as f64);
+                if let Some(usage) = &attempt.tokens {
+                    metrics::counter!(
+                        "gateway.tokens_total",
+                        "router" => attempt.adapter.clone(),
+                        "model" => attempt.model.clone(),
+                        "kind" => "input"
+                    )
+                    .increment(u64::from(usage.input_tokens));
+                    metrics::counter!(
+                        "gateway.tokens_total",
+                        "router" => attempt.adapter.clone(),
+                        "model" => attempt.model.clone(),
+                        "kind" => "output"
+                    )
+                    .increment(u64::from(usage.output_tokens));
+                    metrics::counter!(
+                        "gateway.tokens_total",
+                        "router" => attempt.adapter.clone(),
+                        "model" => attempt.model.clone(),
+                        "kind" => "total"
+                    )
+                    .increment(u64::from(usage.total_tokens));
+                }
+                // Dollars are fractional but `metrics` counters are u64, so
+                // cost counts micro-dollars (`cost * 1e6`, rounded).
+                if let Some(cost) = attempt.cost {
+                    metrics::counter!(
+                        "gateway.cost_micro_usd_total",
+                        "router" => attempt.adapter.clone(),
+                        "model" => attempt.model.clone()
+                    )
+                    .increment((cost * 1_000_000.0).round() as u64);
+                }
+                if attempt.fallback_triggered {
+                    metrics::counter!(
+                        "gateway.fallbacks",
+                        "router" => attempt.adapter.clone(),
+                        "model" => attempt.model.clone()
+                    )
+                    .increment(1);
+                }
+            }
+            for skipped in &trace.trace.skipped {
+                metrics::counter!(
+                    "gateway.gates.decisions",
+                    "gate" => Self::gate_label(&skipped.reason),
+                    "router" => skipped.router.clone(),
+                    "model" => skipped.model.clone()
+                )
+                .increment(1);
+            }
         }
         if let Some(store) = &self.store
             && let Err(e) = store.insert_execution_trace(&trace).await
@@ -642,72 +1010,279 @@ impl Gateway {
         }
     }
 
-    /// Pre-flight subscription-quota check (AUTH). Refuses the call with
-    /// [`GatewayError::QuotaExceeded`] before any provider is contacted when the
-    /// request's subject has exhausted an applicable configured limit.
+    /// Map a rendered skip reason back to the gate that refused the
+    /// candidate (gh#204). The rendered strings are `SkipReason`'s
+    /// `Display` forms (`skip_reason.rs`), so this matches on their stable
+    /// prefixes; every structural skip (misconfig / wrong capability /
+    /// caller policy) folds into `structural`.
+    #[cfg(feature = "metrics")]
+    fn gate_label(reason: &str) -> &'static str {
+        if reason.starts_with("circuit breaker") {
+            "circuit_breaker"
+        } else if reason.starts_with("router cooling") {
+            "cooldown"
+        } else if reason.starts_with("model locked out") {
+            "lockout"
+        } else if reason.starts_with("over budget") || reason.starts_with("model has no pricing") {
+            "budget"
+        } else if reason.starts_with("estimated ") {
+            "context_window"
+        } else {
+            "structural"
+        }
+    }
+
+    /// Pre-flight subscription-quota reservation (AUTH, gh#198). Resolves the
+    /// request's tier constraints into effective limits and atomically holds
+    /// this call's pre-call deltas against every one of them via
+    /// [`GatewayStore::reserve`], refusing the call with
+    /// [`GatewayError::QuotaExceeded`] BEFORE any provider is contacted when
+    /// a limit would be crossed. The caller ends the returned reservation
+    /// with `commit` (its row recorded) or `release` (nothing recorded).
     ///
-    /// No-op (`Ok`) when there is no store, no `request.auth`, or no matching
-    /// tier constraints — so unauthenticated callers and unconfigured tiers
-    /// behave exactly as before. Soft/advisory under concurrency (D3): usage is
-    /// read then checked, so concurrent calls can overshoot by ~the in-flight
-    /// count. `OutputTokens`/`CostUsdMillis` have no pre-call estimate, so those
-    /// caps engage once the recorded usage already crosses the line.
-    async fn check_quota(
+    /// No-op (`Ok(None)`) when there is no `request.auth`, no matching tier
+    /// constraints, or no limits — so unauthenticated callers and
+    /// unconfigured tiers behave exactly as before (quota is per-subject;
+    /// a subject-less request has nothing to charge). FAILS CLOSED instead
+    /// of passing silently when limits ARE configured but no store is
+    /// attached: such a gateway can never enforce its own declared hard
+    /// limits, and the checked constructors refuse to build it
+    /// ([`Gateway::try_new_with_store`]) — the unchecked `Gateway::new`
+    /// path reaches here instead, and must fail loudly rather than serve
+    /// unenforced (gh#198). `OutputTokens`/`CostUsdMillis` have no pre-call
+    /// estimate (delta 0), so those caps engage once the recorded usage
+    /// already crosses the line — unchanged from the soft check.
+    async fn reserve_quota(
         &self,
         config: &GatewayConfig,
         request: &InferenceRequest,
         input_tokens: u32,
-    ) -> Result<(), GatewayError> {
-        let Some(store) = &self.store else {
-            return Ok(());
-        };
+        attemptable: &[crate::selection::SelectedModel],
+    ) -> Result<Vec<Reservation>, GatewayError> {
         let Some(auth) = &request.auth else {
-            return Ok(());
+            return Ok(Vec::new());
+        };
+        let Some((subject_limits, caller_limits)) = self.preflight_limits(config, request)? else {
+            return Ok(Vec::new());
+        };
+        let store = self.store.as_ref().expect("preflight_limits checked");
+
+        // The dollar hold (gh#241 S14): when a dollar limit is in
+        // effect — subject OR caller — this call reserves the DEAREST
+        // attemptable candidate's hold before dispatch — the walk may
+        // land on any of them. Computed only when a dollar limit
+        // applies, so non-dollar paths pay nothing. Settlement (S13)
+        // frees the unused part when the row lands at actuals.
+        let any_dollar = subject_limits
+            .iter()
+            .chain(caller_limits.iter())
+            .any(|l| l.unit == MeterUnit::CostUsdMillis);
+        let hold_micros = if any_dollar {
+            let max_output = match &request.payload {
+                crate::types::request::Payload::Chat { max_tokens, .. } => *max_tokens,
+                _ => None,
+            };
+            util::hold_cost_micros(
+                attemptable,
+                util::estimate_input_tokens_pessimistic(&request.payload),
+                max_output,
+            )
+        } else {
+            0
         };
 
-        // Resolve the tier's constraints: the named tier, else the default.
-        let constraints = auth
-            .tier
-            .as_deref()
-            .and_then(|t| config.constraints.tiers.get(t))
-            .or(config.constraints.default.as_ref());
-        let Some(constraints) = constraints else {
-            return Ok(());
+        // One pre-call delta per limit; the store's `reserve` checks
+        // each set atomically (a hold for impls that override it, the
+        // soft read-then-check for those that don't). Subject set
+        // first, then the caller's set against the caller's own key
+        // (gh#241 S16): a caller refusal releases the subject hold
+        // taken moments before, so a refused call holds nothing.
+        let deltas_for = |limits: &[QuotaLimit]| {
+            limits
+                .iter()
+                .map(|l| {
+                    (
+                        l.unit,
+                        l.window,
+                        call_estimate(l.unit, input_tokens, hold_micros),
+                    )
+                })
+                .collect::<Vec<_>>()
         };
-
-        // Effective limits = tier-wide quota + this capability's overrides.
-        let mut limits: Vec<&QuotaLimit> = constraints.quota.iter().collect();
-        if let Some(extra) = constraints.per_capability.get(&request.capability) {
-            limits.extend(extra.iter());
+        let mut reservations = Vec::new();
+        if !subject_limits.is_empty() {
+            let deltas = deltas_for(&subject_limits);
+            reservations.push(
+                store
+                    .reserve(auth.subject_id, &deltas, &subject_limits)
+                    .await?,
+            );
         }
-        if limits.is_empty() {
-            return Ok(());
-        }
-
-        // One usage read per distinct window, reused across its limits.
-        let now = Utc::now();
-        let windows: HashSet<Window> = limits.iter().map(|l| l.window).collect();
-        let mut usage_by_window: HashMap<Window, UsageTotals> = HashMap::new();
-        for w in windows {
-            let usage = store
-                .get_usage_since(auth.subject_id, window_start(now, w))
-                .await?;
-            usage_by_window.insert(w, usage);
-        }
-
-        for limit in &limits {
-            let used = usage_value(&usage_by_window[&limit.window], limit.unit);
-            let this_call = call_estimate(limit.unit, input_tokens);
-            if used.saturating_add(this_call) > limit.limit {
-                return Err(GatewayError::QuotaExceeded {
-                    unit: limit.unit,
-                    window: limit.window,
-                    limit: limit.limit,
-                    used,
-                });
+        if !caller_limits.is_empty() {
+            let caller = auth.caller.as_ref().expect("caller limits imply a caller");
+            let deltas = deltas_for(&caller_limits);
+            match store.reserve(caller.id, &deltas, &caller_limits).await {
+                Ok(r) => reservations.push(r),
+                Err(e) => {
+                    for r in &reservations {
+                        release_quota(&self.store, &Some(r.clone())).await;
+                    }
+                    return Err(e);
+                }
             }
         }
-        Ok(())
+        Ok(reservations)
+    }
+
+    /// The limits that apply to `request` (gh#241 S12/S16): the
+    /// subject's set — the named tier's quota (else the default
+    /// tier's) plus this capability's overrides — and the caller's
+    /// own set when the auth carries per-caller caps. Pure — no
+    /// store, no refusal — so every consumer reads the same sets.
+    /// Either set is empty when it does not apply (no auth, no
+    /// matching tier, no caller).
+    fn effective_limits(config: &GatewayConfig, request: &InferenceRequest) -> LimitSets {
+        let caller_limits = request
+            .auth
+            .as_ref()
+            .and_then(|a| a.caller.as_ref())
+            .map(|c| c.limits.clone())
+            .unwrap_or_default();
+        let subject_limits = {
+            let Some(auth) = &request.auth else {
+                return (Vec::new(), caller_limits);
+            };
+            let constraints = auth
+                .tier
+                .as_deref()
+                .and_then(|t| config.constraints.tiers.get(t))
+                .or(config.constraints.default.as_ref());
+            let Some(constraints) = constraints else {
+                return (Vec::new(), caller_limits);
+            };
+            let mut limits: Vec<QuotaLimit> = constraints.quota.clone();
+            if let Some(extra) = constraints.per_capability.get(&request.capability) {
+                limits.extend(extra.iter().cloned());
+            }
+            limits
+        };
+        (subject_limits, caller_limits)
+    }
+
+    /// Withhold unpriced candidates under a dollar cap (gh#241 S14):
+    /// a candidate with no pricing has no computable hold, so a
+    /// dollar-capped call must not start on it — it moves to
+    /// `skipped` with `UnpricedUnderCostCap` (gated
+    /// `Terminal(DeclarePricing)`), priced candidates stay in order,
+    /// and the selection decision is left exactly as produced. No
+    /// dollar limit in effect → no-op: unpriced chains keep serving
+    /// under requests/token caps.
+    fn withhold_unpriced(
+        result: &mut crate::selection::SelectionResult,
+        config: &GatewayConfig,
+        request: &InferenceRequest,
+    ) {
+        let (subject_limits, caller_limits) = Self::effective_limits(config, request);
+        if !subject_limits
+            .iter()
+            .chain(caller_limits.iter())
+            .any(|l| l.unit == MeterUnit::CostUsdMillis)
+        {
+            return;
+        }
+        let mut withheld: Vec<crate::selection::SelectedModel> = Vec::new();
+        result.all_candidates.retain(|c| {
+            if c.model_config.pricing.is_none() {
+                withheld.push(c.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for c in withheld {
+            result.skipped.push(crate::selection::SkippedCandidate {
+                model: c.model.clone(),
+                router: c.router.clone(),
+                reason: crate::skip_reason::SkipReason::UnpricedUnderCostCap,
+            });
+        }
+    }
+
+    /// Whether `limits` may be enforced at all (gh#241 S12): `Ok(None)`
+    /// when nothing applies; `InvalidConfig` when limits apply but no
+    /// store is attached (the gh#198 fail-open), or when a DOLLAR limit
+    /// meets a store that does not hold reservations — the soft check
+    /// would let concurrent calls jointly overshoot it. No path reaches
+    /// `reserve` past this gate.
+    fn preflight_limits(
+        &self,
+        config: &GatewayConfig,
+        request: &InferenceRequest,
+    ) -> Result<Option<LimitSets>, GatewayError> {
+        let (subject_limits, caller_limits) = Self::effective_limits(config, request);
+        if subject_limits.is_empty() && caller_limits.is_empty() {
+            return Ok(None);
+        }
+        // Limits configured, nothing to enforce them against: fail closed.
+        // (Before gh#198 this returned `Ok` — a hard limit that silently
+        // never engaged, the #198 fail-open.)
+        let Some(store) = &self.store else {
+            return Err(GatewayError::InvalidConfig(
+                "quota constraints are configured but no GatewayStore is attached — attach one \
+                 (see Gateway::try_new_with_store) or remove the limits"
+                    .to_string(),
+            ));
+        };
+        // Caller caps need a holding store for ANY unit (gh#241 S16):
+        // settlement applies to both reservations, and a soft check
+        // would let a caller's concurrent calls jointly overshoot.
+        if !caller_limits.is_empty() && !store.enforces_hard_caps() {
+            return Err(GatewayError::InvalidConfig(
+                "per-caller quota limits require a store that holds reservations \
+                 atomically — this GatewayStore does not; attach a holding store or \
+                 remove the caller limits"
+                    .to_string(),
+            ));
+        }
+        if !store.enforces_hard_caps()
+            && subject_limits
+                .iter()
+                .any(|l| l.unit == MeterUnit::CostUsdMillis)
+        {
+            return Err(GatewayError::InvalidConfig(
+                "a dollar (CostUsdMillis) quota limit requires a store that holds \
+                 reservations atomically — this GatewayStore does not; attach a holding \
+                 store or remove the dollar limits"
+                    .to_string(),
+            ));
+        }
+        Ok(Some((subject_limits, caller_limits)))
+    }
+
+    /// Like [`Gateway::new`], but with a store: validate `config` first and
+    /// tie configured quota constraints to the store's presence.
+    ///
+    /// Returns [`GatewayError::InvalidConfig`] if the config fails the same
+    /// rules enforced by [`GatewayBuilder`](crate::config::GatewayBuilder)
+    /// (at least one router, non-empty router URLs, chain model references
+    /// resolve, model providers have a router) — OR if the config declares
+    /// quota limits but `store` is `None`. A gateway with hard limits and
+    /// nothing to enforce them against fails open silently (gh#198), so the
+    /// pairing is refused at the checked build site. `None` with NO quota
+    /// constraints stays legal (the common store-less configuration).
+    pub fn try_new_with_store(
+        config: GatewayConfig,
+        adapters: AdapterRegistry,
+        circuit_breaker: CircuitBreakerManager,
+        store: Option<Arc<dyn GatewayStore>>,
+    ) -> Result<Self, GatewayError> {
+        crate::config::validate_config(&config)?;
+        crate::config::validate_quota_store_pair(&config.constraints, store.as_deref())?;
+        let gateway = Self::new(config, adapters, circuit_breaker);
+        Ok(match store {
+            Some(store) => gateway.with_store(store),
+            None => gateway,
+        })
     }
 
     /// Like [`Gateway::new`], but validates `config` first.
@@ -716,6 +1291,9 @@ impl Gateway {
     /// rules enforced by [`GatewayBuilder`](crate::config::GatewayBuilder)
     /// (at least one router, non-empty router URLs, chain model references
     /// resolve, model providers have a router). `new` remains unchecked.
+    /// Note this does NOT see the store (attached later via
+    /// [`Gateway::with_store`]), so it cannot tie quotas to store presence —
+    /// use [`Gateway::try_new_with_store`] for that.
     pub fn try_new(
         config: GatewayConfig,
         adapters: AdapterRegistry,
@@ -744,6 +1322,15 @@ impl Gateway {
     /// Return a sorted list of all registered adapter ids.
     pub async fn list_adapters(&self) -> Vec<String> {
         self.adapters.list().await
+    }
+
+    /// The configured fallback chains (AG-8 #151), by chain id — a live clone
+    /// of `config.chains`, mirroring `list_models`/`list_adapters`: read under
+    /// the same lock, so a config swapped via `update_config` is what the next
+    /// call returns. Each chain carries its full config (capability, models,
+    /// fallback triggers), so enumeration and inspection go through one call.
+    pub async fn chains(&self) -> HashMap<String, FallbackChainConfig> {
+        self.config.read().await.chains.clone()
     }
 
     /// Flat list of all configured models, each entry router-qualified.
@@ -854,6 +1441,85 @@ impl Gateway {
     }
 }
 
+/// End a quota reservation after its call row was recorded (gh#198).
+/// Best-effort, like `record_call`: a store error is warned, never fails
+/// the user's inference — metering must not take down the hot path.
+///
+/// Free functions (not `Gateway` methods) because BOTH entry points end
+/// reservations and the streaming closure owns a cloned `store`, not a
+/// `&self`.
+pub(super) async fn commit_quota(
+    store: &Option<Arc<dyn GatewayStore>>,
+    reservation: &Option<Reservation>,
+    recorded: &InferenceCall,
+) {
+    let (Some(store), Some(r)) = (store, reservation) else {
+        return;
+    };
+    let actual = UsageTotals {
+        requests: 1,
+        input_tokens: recorded.input_tokens.unwrap_or(0) as u64,
+        output_tokens: recorded.output_tokens.unwrap_or(0) as u64,
+        total_tokens: recorded.input_tokens.unwrap_or(0) as u64
+            + recorded.output_tokens.unwrap_or(0) as u64,
+        cost_usd_micros: recorded
+            .charged_usd_micros
+            .unwrap_or_else(|| kernel::types::cost::usd_to_micros_ceil(recorded.cost_usd.max(0.0))),
+    };
+    if let Err(e) = store.commit(r, &actual).await {
+        tracing::warn!(error = %e, "failed to commit quota reservation (metering is best-effort)");
+    }
+}
+
+/// Settle a reservation from its row's write outcome (gh#241 S13):
+/// row accepted → `commit` (the row names the reservation, so for a
+/// holding store the insert already ended the hold and this commit
+/// is the no-op clause 4 promises); row built but the write failed
+/// or timed out → leave the hold (it ends when the row lands or the
+/// hold expires) and warn naming the reservation ids and call; no
+/// row built → `release`. The ONE settlement rule both entry points
+/// read through.
+pub(super) async fn settle_quota(
+    store: &Option<Arc<dyn GatewayStore>>,
+    reservations: &[Reservation],
+    row: Option<&InferenceCall>,
+    accepted: bool,
+) {
+    match (row, accepted) {
+        (Some(call), true) => {
+            for r in reservations {
+                commit_quota(store, &Some(r.clone()), call).await;
+            }
+        }
+        (Some(call), false) => {
+            tracing::warn!(
+                call_id = %call.id,
+                reservations = ?call.reservations,
+                "ledger row write failed or timed out; quota hold left to expire (gh#241 S13)"
+            );
+        }
+        (None, _) => {
+            for r in reservations {
+                release_quota(store, &Some(r.clone())).await;
+            }
+        }
+    }
+}
+
+/// End a quota reservation whose call recorded NOTHING (gh#198).
+/// Best-effort, like [`commit_quota`].
+pub(super) async fn release_quota(
+    store: &Option<Arc<dyn GatewayStore>>,
+    reservation: &Option<Reservation>,
+) {
+    let (Some(store), Some(r)) = (store, reservation) else {
+        return;
+    };
+    if let Err(e) = store.release(r).await {
+        tracing::warn!(error = %e, "failed to release quota reservation (metering is best-effort)");
+    }
+}
+
 /// Build the write-side health recorder pipeline from a [`ResilienceConfig`].
 ///
 /// The single sink-construction site, shared by [`Gateway::new`] (with
@@ -864,28 +1530,49 @@ impl Gateway {
 ///
 /// [`ResilienceConfig`]: crate::resilience::ResilienceConfig
 /// [`ResilienceConfig::default`]: crate::resilience::ResilienceConfig::default
-fn build_recorders(
-    breaker: &CircuitBreakerManager,
-    cooldown: &crate::gates::cooldown::ConnectionCooldownStore,
-    model_lockout: &crate::gates::lockout::ModelLockoutStore,
-    observers: &crate::gates::lockout::LockoutBroadcaster,
-    performance: &crate::gates::performance::PerformanceStore,
-    resilience: &crate::resilience::ResilienceConfig,
-) -> Vec<Arc<dyn crate::gates::HealthRecorder>> {
+///
+/// The shared Arc-backed handles the sinks are handed (cloned, never rebuilt)
+/// so a rebuilt recorder pipeline writes to the SAME stores the read-side
+/// gates read. Bundled into one struct so the call stays within the lint's
+/// argument limit after the gh#197 observer handles joined the list.
+struct RecorderDeps<'a> {
+    breaker: &'a CircuitBreakerManager,
+    cooldown: &'a crate::gates::cooldown::ConnectionCooldownStore,
+    model_lockout: &'a crate::gates::lockout::ModelLockoutStore,
+    lockout_observers: &'a crate::gates::lockout::LockoutBroadcaster,
+    breaker_observers: &'a crate::circuit_breaker::BreakerBroadcaster,
+    cooldown_observers: &'a crate::gates::cooldown::CooldownBroadcaster,
+    performance: &'a crate::gates::performance::PerformanceStore,
+    resilience: &'a crate::resilience::ResilienceConfig,
+}
+
+fn build_recorders(deps: RecorderDeps<'_>) -> Vec<Arc<dyn crate::gates::HealthRecorder>> {
+    let RecorderDeps {
+        breaker,
+        cooldown,
+        model_lockout,
+        lockout_observers,
+        breaker_observers,
+        cooldown_observers,
+        performance,
+        resilience,
+    } = deps;
     vec![
         Arc::new(crate::gates::circuit_breaker_gate::CircuitBreakerSink::new(
             breaker.clone(),
+            breaker_observers.clone(),
         )),
         Arc::new(crate::gates::cooldown::ConnectionCooldownSink::new(
             cooldown.clone(),
             resilience.cooldown_base,
             resilience.eviction_cap,
             resilience.jitter_fraction,
+            cooldown_observers.clone(),
         )),
         Arc::new(crate::gates::lockout::ModelLockoutSink::new(
             model_lockout.clone(),
             resilience.lockout.clone(),
-            observers.clone(),
+            lockout_observers.clone(),
             resilience.eviction_cap,
             resilience.jitter_fraction,
         )),
@@ -923,7 +1610,25 @@ pub(super) fn dispatch_outcome(
 mod tests;
 
 #[cfg(test)]
+mod caller_policy_tests;
+
+#[cfg(test)]
+mod credential_source_tests;
+
+#[cfg(test)]
+mod credential_tests;
+
+#[cfg(all(test, feature = "cloud"))]
+mod credential_wire_tests;
+
+#[cfg(test)]
 mod decision_tests;
+
+#[cfg(test)]
+mod reservation_tests;
+
+#[cfg(all(test, feature = "cloud"))]
+mod async_job_tests;
 
 #[cfg(test)]
 mod min_window_tests {
@@ -966,6 +1671,7 @@ mod min_window_tests {
         routers.insert(
             "r".into(),
             RouterConfig {
+                adapter: None,
                 url: "http://x".into(),
                 api_key_env: None,
                 api_key: None,
@@ -1058,6 +1764,7 @@ mod min_window_tests {
             output_per_1k,
             per_request,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         });
         m
     }
@@ -1118,6 +1825,93 @@ mod min_window_tests {
             (p.input_per_1k, p.output_per_1k, p.per_request),
             (0.0, 0.0, None)
         );
+    }
+
+    fn probe_request(chain: &str) -> kernel::types::request::InferenceRequest {
+        kernel::types::request::InferenceRequest {
+            capability: Capability::TextChat,
+            model: None,
+            router: None,
+            chain: Some(chain.into()),
+            payload: kernel::types::request::Payload::Chat {
+                messages: vec![kernel::types::request::Message::text(
+                    kernel::types::request::MessageRole::User,
+                    "hi",
+                )],
+                system: None,
+                max_tokens: None,
+                temperature: None,
+                tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
+                cacheable: false,
+                thinking: None,
+            },
+            budget: None,
+            auth: None,
+            panel: None,
+            consensus: None,
+            allow_fallback: true,
+            credentials: Default::default(),
+            credential_policy: Default::default(),
+            routing: None,
+            correlation_id: None,
+            timeout_ms: None,
+            session_id: None,
+            project_id: None,
+        }
+    }
+
+    /// AG-8 #155: the probe names the SERVING model, not the chain worst case.
+    /// Priority 1 serves by default, so its pricing answers even though the
+    /// other entry is dearer on the output axis.
+    #[tokio::test]
+    async fn selected_pricing_is_the_serving_models_pricing() {
+        let gw = Gateway::new(
+            two_model_chain(
+                priced(model("a", 8_000), 1.0, 2.0, None),
+                priced(model("b", 8_000), 0.5, 3.0, Some(0.01)),
+            ),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        );
+        let p = gw
+            .selected_pricing(&probe_request("c"))
+            .await
+            .expect("the serving model is priced");
+        assert_eq!(
+            (p.input_per_1k, p.output_per_1k, p.per_request),
+            (1.0, 2.0, None),
+            "priority 1 serves — its own pricing, not the worst case"
+        );
+    }
+
+    /// A selection that would serve an unpriced model has no bounded price:
+    /// `None`, same fail-closed shape as `worst_case_pricing`.
+    #[tokio::test]
+    async fn selected_pricing_of_an_unpriced_selection_is_none() {
+        let gw = Gateway::new(
+            two_model_chain(model("a", 8_000), priced(model("b", 8_000), 1.0, 2.0, None)),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        );
+        assert!(gw.selected_pricing(&probe_request("c")).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn selected_pricing_unknown_chain_is_none() {
+        let gw = Gateway::new(
+            two_model_chain(
+                priced(model("a", 8_000), 1.0, 2.0, None),
+                priced(model("b", 8_000), 0.5, 3.0, Some(0.01)),
+            ),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        );
+        assert!(gw.selected_pricing(&probe_request("nope")).await.is_none());
     }
 
     #[tokio::test]

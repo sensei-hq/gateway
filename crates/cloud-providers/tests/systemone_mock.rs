@@ -26,6 +26,7 @@ use common::{assert_authentication_error, router_config};
 
 fn keyless(url: &str) -> RouterConfig {
     RouterConfig {
+        adapter: None,
         url: url.to_string(),
         api_key: None,
         bearer_token: None,
@@ -159,7 +160,9 @@ async fn ollama_also_treats_a_truncated_answer_as_an_input_rejection() {
         .await
         .unwrap_err()
     {
-        GatewayError::InputRejected { adapter, message } => {
+        GatewayError::InputRejected {
+            adapter, message, ..
+        } => {
             assert_eq!(adapter, "ollama");
             assert!(
                 message.contains("the host truncated the input"),
@@ -171,7 +174,7 @@ async fn ollama_also_treats_a_truncated_answer_as_an_input_rejection() {
 }
 
 #[tokio::test]
-async fn ollama_omits_absent_optionals_and_sends_no_auth_and_defaults_to_nimble() {
+async fn ollama_omits_absent_optionals_and_sends_no_auth_with_a_pinned_model() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/systemone"))
@@ -192,9 +195,14 @@ async fn ollama_omits_absent_optionals_and_sends_no_auth_and_defaults_to_nimble(
         .mount(&server)
         .await;
 
+    // The model is pinned explicitly (gh#207: the adapter no longer
+    // defaults decision calls to `nimble`).
     OllamaAdapter::new()
         .unwrap()
-        .decide(&keyless(&server.uri()), &request(None, vec![], None))
+        .decide(
+            &keyless(&server.uri()),
+            &request(Some("nimble"), vec![], None),
+        )
         .await
         .expect("bare body accepted");
 }
@@ -719,7 +727,9 @@ async fn an_unrecognisable_image_fails_before_any_request() {
         .await
         .unwrap_err();
     match err {
-        GatewayError::InputRejected { adapter, message } => {
+        GatewayError::InputRejected {
+            adapter, message, ..
+        } => {
             assert_eq!(adapter, "llamacpp");
             assert!(
                 message.contains("image 2"),
@@ -889,7 +899,9 @@ async fn laya_refuses_images_before_any_request() {
         .await
         .unwrap_err();
     match err {
-        GatewayError::InputRejected { adapter, message } => {
+        GatewayError::InputRejected {
+            adapter, message, ..
+        } => {
             assert_eq!(adapter, "laya");
             assert!(message.contains("does not read images"), "{message}");
         }
@@ -993,7 +1005,9 @@ async fn a_truncated_laya_answer_is_an_input_rejection() {
         .await
         .unwrap_err();
     match err {
-        GatewayError::InputRejected { adapter, message } => {
+        GatewayError::InputRejected {
+            adapter, message, ..
+        } => {
             assert_eq!(adapter, "laya");
             assert!(message.contains("truncated"), "{message}");
             assert!(
@@ -1073,7 +1087,9 @@ async fn a_collapsed_options_answer_is_an_input_rejection() {
         .await
         .unwrap_err()
     {
-        GatewayError::InputRejected { adapter, message } => {
+        GatewayError::InputRejected {
+            adapter, message, ..
+        } => {
             assert_eq!(adapter, "laya");
             assert!(
                 message.contains("collapsed the options of question 'label' (3 distinct of 25)"),
@@ -1175,7 +1191,9 @@ async fn a_truncated_answer_reports_truncation_even_when_answers_are_missing() {
         .await
         .unwrap_err();
     match err {
-        GatewayError::InputRejected { adapter, message } => {
+        GatewayError::InputRejected {
+            adapter, message, ..
+        } => {
             assert_eq!(adapter, "laya");
             assert!(message.contains("truncated"), "{message}");
             assert!(!message.contains("has no answer"), "{message}");
@@ -1205,7 +1223,9 @@ async fn a_truncated_flag_without_detail_is_still_an_input_rejection() {
         .await
         .unwrap_err();
     match err {
-        GatewayError::InputRejected { adapter, message } => {
+        GatewayError::InputRejected {
+            adapter, message, ..
+        } => {
             assert_eq!(adapter, "laya");
             assert!(message.contains("no detail"), "{message}")
         }
@@ -1477,7 +1497,9 @@ fn assert_head_refusal(
     budget: usize,
 ) -> String {
     match err {
-        GatewayError::InputRejected { adapter, message } => {
+        GatewayError::InputRejected {
+            adapter, message, ..
+        } => {
             assert_eq!(adapter, "laya");
             assert!(
                 message.contains(&format!("question '{question}'")),
@@ -1578,7 +1600,9 @@ async fn laya_counts_a_choices_options_against_the_head_budget() {
         .await
         .unwrap_err()
     {
-        GatewayError::InputRejected { adapter, message } => {
+        GatewayError::InputRejected {
+            adapter, message, ..
+        } => {
             assert_eq!(adapter, "laya");
             assert!(
                 message.contains("the options of question 'team' need"),
@@ -1763,4 +1787,69 @@ async fn live_laya_answers_every_type_and_reports_truncation() {
         resp.answers["refund"],
         DecisionAnswer::Noul { noul } if (0.0..=1.0).contains(&noul)
     ));
+}
+
+/// gh#241 S3e: a truncated response is rejected, but the usage the
+/// host reported for it rides along on the rejection.
+#[tokio::test]
+async fn a_truncated_response_is_rejected_with_its_usage() {
+    let server = MockServer::start().await;
+    let mut body = ok_body("nimble:9b");
+    body["usage"] = json!({"input_tokens": 512, "output_tokens": 7, "truncated": true});
+    Mock::given(method("POST"))
+        .and(path("/v1/systemone"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+
+    let err = OllamaAdapter::new()
+        .unwrap()
+        .decide(
+            &keyless(&server.uri()),
+            &request(Some("nimble:9b"), vec![], None),
+        )
+        .await
+        .unwrap_err();
+    match err {
+        GatewayError::InputRejected { usage, .. } => {
+            let usage = usage.expect("truncated response keeps its usage");
+            assert_eq!(
+                (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+                (512, 7, 519)
+            );
+        }
+        other => panic!("expected a truncation InputRejected, got {other:?}"),
+    }
+}
+
+/// gh#241 S3e: a collapsed-options response likewise keeps its usage.
+#[tokio::test]
+async fn a_collapsed_options_response_is_rejected_with_its_usage() {
+    let server = MockServer::start().await;
+    let mut body = ok_body("laya-rl-agent");
+    body["usage"] = json!({"input_tokens":234,"output_tokens":0,"state_tokens":1,"state_tokens_dropped":0,"truncated":false,"truncated_questions":[],"options":{"label":{"total":25,"distinct":3,"tokens_per_option":9}}});
+    Mock::given(method("POST"))
+        .and(path("/v1/systemone"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+
+    let err = SystemOneAdapter::with_id("laya")
+        .unwrap()
+        .decide(
+            &keyless(&server.uri()),
+            &request(Some("english"), vec![], None),
+        )
+        .await
+        .unwrap_err();
+    match err {
+        GatewayError::InputRejected { usage, .. } => {
+            let usage = usage.expect("collapsed response keeps its usage");
+            assert_eq!(
+                (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+                (234, 0, 234)
+            );
+        }
+        other => panic!("expected the collapsed-options InputRejected, got {other:?}"),
+    }
 }

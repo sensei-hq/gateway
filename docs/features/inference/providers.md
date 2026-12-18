@@ -84,9 +84,18 @@ else const …*: the router's `url` is used whenever it is set.
 
 ## Notes on notable behaviour
 
+### Usage reporting (gh#241)
+
+Usage completeness is per-adapter-contract; the engine costs whatever is
+reported (see [capabilities & adapters](capabilities-and-adapters.md#usage-reporting-and-costing-gh241)
+for the table). Headlines: Gemini output tokens include thinking; Anthropic
+reports cache reads/writes beside input tokens (and streamed input tokens ride
+`message_start`); OpenRouter-shaped hosts put usage top-level, not inside
+`choices[0]`.
+
 ### System One decision routers (`systemone.rs`)
 
-`SystemOneAdapter` (`crates/cloud-providers/src/systemone.rs`) is a generic,
+`SystemOneAdapter` (`crates/cloud-providers/src/systemone/mod.rs`) is a generic,
 id-configurable, decision-only adapter for any bearer-auth host of
 `POST {base}/v1/systemone`. Built with `SystemOneAdapter::with_id(id)` or
 `from_config_with_id(id, config)`. The ids `openrouter` and `typesafe` default their

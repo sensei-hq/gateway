@@ -42,9 +42,11 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
-    /// The raw, EXPOSED (plaintext) injected secret values, for the executor's per-call
-    /// exact-value scrub (Task 3). Named to self-document the exposure at the call site,
-    /// matching the [`Secret::expose`](orchestrator_core::Secret::expose) convention.
+    /// The raw, EXPOSED injected credential values exactly as the tool saw them, for the
+    /// executor's per-call exact-value scrub (Task 3). Named to self-document the exposure
+    /// at the call site, matching the [`Secret::expose`](orchestrator_core::Secret::expose)
+    /// convention. Under AG-8 #161 tokenization these are the per-call tokens (the
+    /// executor restores them to the real secrets first and scrubs those).
     pub fn exposed_secret_values(&self) -> Vec<&str> {
         self.credentials
             .values()
@@ -297,8 +299,8 @@ impl ReconcileRegistry {
     }
 }
 
-/// Demo credential broker: an in-memory `ref → secret` map (SP-4). A real broker (future)
-/// wraps `vault::Vault`.
+/// Demo credential broker: an in-memory `ref → secret` map (SP-4). See
+/// [`VaultCredentialBroker`] for the real vault-backed one.
 pub struct StaticCredentialBroker(std::collections::HashMap<String, String>);
 
 impl StaticCredentialBroker {
@@ -314,6 +316,40 @@ impl orchestrator_core::CredentialBroker for StaticCredentialBroker {
         cred_ref: &str,
     ) -> Result<Option<orchestrator_core::Secret>, OrchestratorError> {
         Ok(self.0.get(cred_ref).map(orchestrator_core::Secret::new))
+    }
+}
+
+/// The real credential broker (AG-8 #160): a single-tenant broker over the
+/// sensei-vault `Vault`. A tool's declared `cred_ref` names a ROUTER within
+/// the broker's tenant (the vault matches keys by router name); a ref that
+/// names no router in the tenant resolves to a miss, `Ok(None)` — which the
+/// executor turns into a loud node failure, never a silent missing
+/// credential. A vault backend failure is `Err` (loud), never a miss.
+pub struct VaultCredentialBroker<K, S> {
+    vault: vault::Vault<K, S>,
+    tenant: uuid::Uuid,
+}
+
+impl<K, S> VaultCredentialBroker<K, S> {
+    pub fn new(vault: vault::Vault<K, S>, tenant: uuid::Uuid) -> Self {
+        Self { vault, tenant }
+    }
+}
+
+#[async_trait::async_trait]
+impl<K: vault::KekProvider, S: vault::VaultStore> orchestrator_core::CredentialBroker
+    for VaultCredentialBroker<K, S>
+{
+    async fn resolve(
+        &self,
+        cred_ref: &str,
+    ) -> Result<Option<orchestrator_core::Secret>, OrchestratorError> {
+        let mut keys = self
+            .vault
+            .resolve_tenant_keys(self.tenant)
+            .await
+            .map_err(|e| OrchestratorError::Store(e.to_string()))?;
+        Ok(keys.remove(cred_ref).map(orchestrator_core::Secret::new))
     }
 }
 
@@ -1596,6 +1632,7 @@ mod planner_tool_tests {
             confirm_tools: Vec::new(),
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
             name: name.into(),
             area: "research".into(),
             kind: "reasoning".into(),

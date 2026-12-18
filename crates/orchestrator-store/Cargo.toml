@@ -1,6 +1,6 @@
 [package]
 name = "sensei-orchestrator-store"
-version = "0.15.0"
+version = "0.17.0"
 edition = "2024"
 description = "In-memory stores and the registry-directory reader for the sensei orchestrator (persistence lives in torii)"
 license = "MIT"
@@ -13,6 +13,9 @@ orchestrator-core = { package = "sensei-orchestrator-core", path = "../orchestra
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 serde_json = "1"
+# AG-8 #164: the wake-hint channel (`tokio::sync::broadcast` + its `Mutex`) is
+# production code now, not a test-only dep.
+tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]
 orchestrator-testkit = { package = "sensei-orchestrator-testkit", path = "../orchestrator-testkit" }

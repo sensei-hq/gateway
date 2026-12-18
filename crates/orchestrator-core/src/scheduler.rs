@@ -9,9 +9,20 @@ use crate::ids::RunId;
 use chrono::{DateTime, Duration, Utc};
 
 /// A scheduled run's lifecycle status.
+///
+/// `#[non_exhaustive]` (gateway#200): statuses are added as the engine grows (`Rejected`,
+/// then `Pending`), and each one needs a matching value in an external store's schema. A
+/// store derives its lists from [`RunStatus::ALL`] and [`RunStatus::is_terminal`] rather than
+/// naming the variants, and the conformance suite (`orchestrator_testkit::scheduler`) fails a
+/// store that cannot hold one of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum RunStatus {
+    /// AG-8 #162: queued by a detached submit — never driven yet, due to be
+    /// claimed (and flipped to `Waking`) once its `next_wake` arrives. A
+    /// never-driven row: the first claim is a FULL run, not a resume.
+    Pending,
     /// In-flight — either `submit`'s initial drive or a claimed wake; lease-protected.
     Waking,
     /// Awaiting a wake at `next_wake` (a NULL `next_wake` ⇒ needs `force_wake`).
@@ -19,32 +30,55 @@ pub enum RunStatus {
     Completed,
     Failed,
     Cancelled,
+    /// Terminal: the run was REJECTED before a drive — e.g. the config-version
+    /// fence refused to resume it (`OrchestratorError::VersionFenceMismatch`).
+    /// Distinct from `Failed` (a drive that ran and errored): a rejected run
+    /// never executed, so retrying it as-is cannot succeed either — but unlike
+    /// `Failed` the operator's signal is "your config moved", not "your run
+    /// broke".
+    Rejected,
 }
 
 impl RunStatus {
+    /// Every status, in lifecycle order. The source for a store's status list (a database
+    /// enum, a CHECK constraint, a terminal-status allowlist via [`Self::is_terminal`]).
+    pub const ALL: &'static [RunStatus] = &[
+        RunStatus::Pending,
+        RunStatus::Waking,
+        RunStatus::Paused,
+        RunStatus::Completed,
+        RunStatus::Failed,
+        RunStatus::Cancelled,
+        RunStatus::Rejected,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
+            RunStatus::Pending => "pending",
             RunStatus::Waking => "waking",
             RunStatus::Paused => "paused",
             RunStatus::Completed => "completed",
             RunStatus::Failed => "failed",
             RunStatus::Cancelled => "cancelled",
+            RunStatus::Rejected => "rejected",
         }
     }
     pub fn from_db_str(s: &str) -> Option<Self> {
         Some(match s {
+            "pending" => RunStatus::Pending,
             "waking" => RunStatus::Waking,
             "paused" => RunStatus::Paused,
             "completed" => RunStatus::Completed,
             "failed" => RunStatus::Failed,
             "cancelled" => RunStatus::Cancelled,
+            "rejected" => RunStatus::Rejected,
             _ => return None,
         })
     }
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+            RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled | RunStatus::Rejected
         )
     }
 }
@@ -75,10 +109,10 @@ pub struct WakeAttempt {
 
 /// An exclusive hold on one run's drive (SP-OPS-1.4).
 ///
-/// The lease alone could not provide this. `claimed_at` is stamped once at claim and never
-/// renewed, and `tick` claims a batch — stamping every row at ONE instant — then drives them
-/// serially, so the tail of a slow batch is past its 60s lease before it is even started and a
-/// second worker reclaims and drives it CONCURRENTLY. The scheduler's own header called a
+/// The lease alone could not provide this. `claimed_at` is stamped at claim and (AG-8 #165)
+/// renewed at third-lease cadence while the claimant drives, but `tick` claims a batch —
+/// stamping every row at ONE instant for a sweep whose tail starts minutes later — and a
+/// second worker reclaims and drives that tail CONCURRENTLY. The scheduler's own header called a
 /// double-drive harmless, which is true of a *sequential* re-drive (the first drive's effects are
 /// journaled, so the memo fences them) and false of a concurrent one: both drives load the journal
 /// before either writes, so the memo has nothing to fence with and a plain `ModelCall` is
@@ -105,11 +139,44 @@ impl RunLock for UncontendedRunLock {
     }
 }
 
+/// A subscription to wake hints (AG-8 #164) — the event-driven counterpart of polling
+/// [`SchedulerStore::claim_due`].
+///
+/// A hint is **lossy and spurious-tolerant**: it means only "something may have become
+/// claimable — re-check", never "this specific run is due". Hints may arrive for work another
+/// worker already claimed, may be coalesced (a lagging subscriber sees one hint for a flood),
+/// and are never delivered for a wake that is merely a deadline passing (time does not emit —
+/// the poll interval owns that half). A driver MUST treat every hint as a trigger to run
+/// `tick()` and MUST keep its poll-interval fallback for stores whose hints are absent or
+/// incomplete; correctness never depends on a hint arriving.
+#[async_trait::async_trait]
+pub trait WakeReceiver: Send + Sync {
+    /// Wait for the next hint. Returns once a hint has been observed; a hint generated while
+    /// the caller was not waiting is buffered (or coalesced) and returned by the next call.
+    async fn changed(&self) -> Result<(), OrchestratorError>;
+}
+
+/// The receiver a store that does not override
+/// [`SchedulerStore::subscribe`] hands out: it never signals, so a
+/// hint-driven driver on such a store degrades to its poll interval — same behaviour as before
+/// #164, never a hang.
+pub struct NeverWake;
+
+#[async_trait::async_trait]
+impl WakeReceiver for NeverWake {
+    async fn changed(&self) -> Result<(), OrchestratorError> {
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+}
+
 /// A durable store of the scheduler's wake set — one row per submitted run holding its ORIGINAL graph
 /// (so any process can re-drive `Executor::start(run, graph)` at the deadline) + its schedule/status.
 ///
-/// The status transitions are: `enqueue` → `waking`; a paused drive → `record_paused` (`paused`); a
-/// terminal drive → `record_terminal` (`completed`|`failed`); `cancel` → `cancelled`. `record_paused`/
+/// The status transitions are: `enqueue` → `waking`; `enqueue_pending` → `pending`
+/// (AG-8 #162 — claimed to `waking` when its `next_wake` arrives); a paused drive →
+/// `record_paused` (`paused`); a terminal drive → `record_terminal`
+/// (`completed`|`failed`); `cancel` → `cancelled`. `record_paused`/
 /// `record_terminal` are CONDITIONAL on the row being `waking`, so a concurrent `cancel` wins and a
 /// cancelled row is never resurrected.
 #[async_trait::async_trait]
@@ -136,6 +203,59 @@ pub trait SchedulerStore: Send + Sync {
         graph: &Graph,
         now: DateTime<Utc>,
     ) -> Result<(), OrchestratorError>;
+
+    /// AG-8 #162: insert a NEW run `pending` (queued, never driven) — the detached-submit
+    /// mirror of [`enqueue`](Self::enqueue) (same loudness, same graph storage, due at the
+    /// enqueue `now`). Defaulted so a pre-existing backend keeps compiling: without an
+    /// override it falls back to `enqueue` (the row lands `waking` instead of `pending` —
+    /// still never inline-driven by `submit_detached` — and is claimed as a stale `waking`
+    /// once its lease ages; the status reads `waking` rather than `pending` until the
+    /// backend learns the state).
+    ///
+    /// The fallback keeps a backend compiling, not conforming: `orchestrator_testkit::scheduler`
+    /// requires a detached enqueue to read back `pending` (gateway#200).
+    async fn enqueue_pending(
+        &self,
+        run: RunId,
+        graph: &Graph,
+        now: DateTime<Utc>,
+    ) -> Result<(), OrchestratorError> {
+        self.enqueue(run, graph, now).await
+    }
+
+    /// AG-8 #164: subscribe to wake hints — subscribe BEFORE the first `tick()`, so a hint
+    /// generated between that tick and the wait is observed, not lost. A hint only ever means
+    /// "re-check" (see [`WakeReceiver`]): signal on every transition that makes a row
+    /// claimable (`enqueue_pending`, `record_paused` with a deadline, `record_wake_failed`,
+    /// `force_wake`).
+    ///
+    /// Defaulted to a receiver that never signals, so a third-party backend keeps compiling and
+    /// behaves exactly as before #164 (pure polling). The in-memory store overrides it with a
+    /// broadcast channel; torii's `PgSchedulerStore` must override it with `LISTEN`/`NOTIFY`
+    /// (notify on every commit that inserts or updates a wake row) — until it does, a
+    /// hint-driven driver on Postgres degrades to its poll interval, which is live but slower
+    /// than a push.
+    fn subscribe(&self) -> Box<dyn WakeReceiver> {
+        Box::new(NeverWake)
+    }
+
+    /// AG-8 #165: renew the lease of a `waking` row — stamp `claimed_at = now`, so a live but
+    /// SLOW drive is not mistaken for a dead one and reclaimed mid-drive by another worker's
+    /// [`claim_due`](Self::claim_due). The driver renews at third-lease cadence for the whole
+    /// claimed batch; this method is a single conditional bump, conditional on `waking` — unknown or
+    /// non-`waking` rows are a no-op (`Ok`, never an error), like every other conditional
+    /// transition. A row whose drive finished (paused/terminal) is never touched.
+    ///
+    /// Defaulted to a no-op, so a third-party backend keeps compiling. Without an override a
+    /// drive longer than the lease risks exactly the hazard this closes: the row ages past the
+    /// lease, another worker claims it as stale, and if that worker takes the run's
+    /// [`RunLock`] before the original driver does (a slow batch tail), both
+    /// drive it — a concurrent double-spend past every cap. The in-memory store overrides it;
+    /// torii's `PgSchedulerStore` must (`UPDATE ... SET claimed_at = $now WHERE run = $run
+    /// AND status = 'waking'`).
+    async fn renew_lease(&self, _run: RunId, _now: DateTime<Utc>) -> Result<(), OrchestratorError> {
+        Ok(())
+    }
 
     /// A drive PAUSED: `waking` → `paused` with `next_wake` (`None` ⇒ NULL, no timer). Conditional on
     /// the current status being `waking`; a no-op (not an error) otherwise.
@@ -237,7 +357,7 @@ pub trait SchedulerStore: Send + Sync {
     /// methods cannot be confused for one another.
     async fn count_terminal_before(&self, before: DateTime<Utc>) -> Result<u64, OrchestratorError>;
 
-    /// Delete TERMINAL rows (`completed`/`failed`/`cancelled`) whose `updated_at` is strictly older
+    /// Delete TERMINAL rows (`completed`/`failed`/`cancelled`/`rejected`) whose `updated_at` is strictly older
     /// than `before`, returning the count actually deleted.
     ///
     /// **NEVER touches a non-terminal row**, at any age. A `paused` run has no age at which it
@@ -251,4 +371,54 @@ pub trait SchedulerStore: Send + Sync {
     /// "0 deleted" while the table keeps growing is worse than one that fails to compile: the
     /// operator concludes retention is working. Every implementor must make this choice explicitly.
     async fn prune_terminal(&self, before: DateTime<Utc>) -> Result<u64, OrchestratorError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_roundtrips_and_is_terminal() {
+        assert_eq!(RunStatus::Rejected.as_str(), "rejected");
+        assert_eq!(
+            RunStatus::from_db_str("rejected"),
+            Some(RunStatus::Rejected)
+        );
+        assert!(RunStatus::Rejected.is_terminal());
+        assert_eq!(RunStatus::from_db_str("bogus"), None);
+    }
+
+    /// gateway#200: `ALL` is what an external store derives its status list from, so it
+    /// must name every variant exactly once. The exhaustive match is the tripwire: adding a
+    /// variant stops this test compiling until the variant is listed here, and the
+    /// assertion below then fails until it is in `ALL` too.
+    #[test]
+    fn all_names_every_status_once_and_each_roundtrips() {
+        fn every() -> Vec<RunStatus> {
+            fn _listed(s: RunStatus) {
+                match s {
+                    RunStatus::Pending
+                    | RunStatus::Waking
+                    | RunStatus::Paused
+                    | RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Cancelled
+                    | RunStatus::Rejected => {}
+                }
+            }
+            vec![
+                RunStatus::Pending,
+                RunStatus::Waking,
+                RunStatus::Paused,
+                RunStatus::Completed,
+                RunStatus::Failed,
+                RunStatus::Cancelled,
+                RunStatus::Rejected,
+            ]
+        }
+        assert_eq!(RunStatus::ALL.to_vec(), every());
+        for s in RunStatus::ALL {
+            assert_eq!(RunStatus::from_db_str(s.as_str()), Some(*s));
+        }
+    }
 }

@@ -45,6 +45,7 @@ One of:
 - `Payload::Chat` → `{type, messages, system?, max_tokens?, temperature?,
   tools[], response_format?, tool_choice?, top_p?, stop[], seed?}`
 - `Payload::Embed` → `{type, texts[]}`
+- `Payload::Rerank` → `{type, query, documents[], top_n?}` (gh#208)
 - `Payload::Stt` → `{type, audio_b64, language?, format}`
 - `Payload::Tts` → `{type, text, voice?, speed?, output_format}`
 - `Payload::ImageGenerate` → `{type, prompt, size?, quality?, style?, n}`
@@ -52,14 +53,21 @@ One of:
 - `Payload::Decision` → `{type, state, questions[]}`
 
 Plus routing: `capability`, `model?`, `router?`, `chain?`, `budget?`,
-`allow_fallback`, `credentials{}`, `routing?`.
+`allow_fallback`, `credentials{}`, `routing?`, `session_id?`, `project_id?`
+(gh#208 — ledger-row attribution; absent ⇒ unattributed).
 
 ### Response (`InferenceResponse`, JSON)
 
 `{success, content?, tool_calls[], usage?, estimated_cost?, actual_cost?,
-model?, degraded, routing?}` — exported below as `wire_types.rs` structs
-that serialize through the SAME `#[serde]` impls as `InferenceRequest` /
-`InferenceResponse`, so the JSON is byte-identical by construction.
+attribution?, attempts[], finish_reason?, model?, routing?, reranked?}` —
+`attribution` (gh#241) is the call's itemized bill (`call_id`, `cost_basis`,
+`charged_usd_micros`, `credential_source`, priced `cost` when known; the
+ledger row's id is the debit idempotency key) and `attempts` the per-attempt
+trace. `reranked` carries the best-first
+ranked indices + scores for a `TextRerank` call (gh#208) — exported below as
+`wire_types.rs` structs that serialize through the SAME `#[serde]` impls as
+`InferenceRequest` / `InferenceResponse`, so the JSON is byte-identical by
+construction.
 
 ### Streaming (`StreamEvent`, JSON, one per line)
 

@@ -2,11 +2,11 @@
 //! (`generate_video()` / `generate_image()`) using wiremock.
 //!
 //! `ReplicateAdapter` implements its own two-phase flow (create prediction
-//! via POST `/predictions`, then poll GET `/predictions/{id}`) and — unlike
-//! adapters that route through `base::http_json` — does NOT special-case
-//! 401/403/429. Every non-success HTTP status on the create call therefore
-//! surfaces as `GatewayError::ProviderError { status: Some(..) }`. The tests
-//! below assert that actual behavior.
+//! via POST `/predictions`, then poll GET `/predictions/{id}`). A non-success
+//! HTTP status on either leg is mapped like every other adapter's: 401 is
+//! `Authentication`, 429 is `RateLimit`, and any other code is a
+//! `ProviderError` carrying the status. A prediction that ends "failed" or
+//! "canceled" is not an HTTP failure and carries no status.
 //!
 //! Poll responses always return a *terminal* state ("succeeded" / "failed" /
 //! "canceled") on the first poll so the 3-second `JobConfig::default()` poll
@@ -21,11 +21,10 @@ use kernel::adapters::capability::{ImageModel, VideoModel};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[macro_use]
 mod common;
 use common::{
-    assert_authentication_error, assert_provider_error_status, router_config,
-    router_config_missing_key,
+    STATUS_TABLE, StatusTable, assert_authentication_error, router_config,
+    router_config_missing_key, status_response,
 };
 
 // ---------------------------------------------------------------------------
@@ -131,8 +130,8 @@ async fn replicate_video_succeeds_with_string_output() {
 
     let adapter = ReplicateAdapter::new().unwrap();
     let config = router_config(&server.uri());
-    // No model on the request -> DEFAULT_MODEL is used.
-    let request = video_request(None);
+    // Explicit model (gh#207: the adapter no longer supplies one).
+    let request = video_request(Some("tencent/hunyuan-video"));
 
     let response = adapter.generate_video(&config, &request).await.unwrap();
     let videos = response.videos;
@@ -173,8 +172,8 @@ async fn replicate_image_succeeds() {
 
     let adapter = ReplicateAdapter::new().unwrap();
     let config = router_config(&server.uri());
-    // No model -> image branch default "black-forest-labs/flux-schnell".
-    let request = image_request(None);
+    // Explicit model (gh#207: the adapter no longer supplies one).
+    let request = image_request(Some("black-forest-labs/flux-schnell"));
 
     let response = adapter.generate_image(&config, &request).await.unwrap();
     let images = response.images;
@@ -190,31 +189,81 @@ async fn replicate_image_succeeds() {
 }
 
 // ---------------------------------------------------------------------------
-// Create-call HTTP error mapping — all become ProviderError with the status.
-// (ReplicateAdapter does its own status handling; it does NOT map 401/403/429
-//  to Authentication/RateLimit the way base::http_json does.)
+// HTTP status mapping, create and poll, for both capabilities.
 // ---------------------------------------------------------------------------
 
-// Replicate maps every non-success create status through ProviderError { status }
-// (the JSON `{"detail": …}` error envelope doesn't change the mapped variant).
-http_error_tests! {
-    call: |config| async move {
-        ReplicateAdapter::new().unwrap()
-            .generate_video(&config, &video_request(Some("tencent/hunyuan-video")))
-            .await
-    },
-    method: "POST",
-    path: "/predictions",
-    cases: {
-        replicate_create_401_is_provider_error => (401, "{\"detail\":\"invalid token\"}", common::ErrKind::Provider(Some(401))),
-        replicate_create_403_is_provider_error => (403, "{\"detail\":\"forbidden\"}", common::ErrKind::Provider(Some(403))),
-        replicate_create_429_is_provider_error => (429, "{\"detail\":\"rate limited\"}", common::ErrKind::Provider(Some(429))),
-        replicate_create_500_is_provider_error => (500, "{\"detail\":\"internal error\"}", common::ErrKind::Provider(Some(500))),
+const VIDEO_MODEL: &str = "tencent/hunyuan-video";
+const IMAGE_MODEL: &str = "black-forest-labs/flux-schnell";
+
+#[tokio::test]
+async fn replicate_submit_maps_status_like_every_other_adapter() {
+    let mut table = StatusTable::new("replicate");
+    for status in STATUS_TABLE {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/predictions"))
+            .respond_with(status_response(status))
+            .mount(&server)
+            .await;
+
+        let adapter = ReplicateAdapter::new().unwrap();
+        let config = router_config(&server.uri());
+        table.row(
+            "video submit",
+            status,
+            adapter
+                .generate_video(&config, &video_request(Some(VIDEO_MODEL)))
+                .await,
+        );
+        table.row(
+            "image submit",
+            status,
+            adapter
+                .generate_image(&config, &image_request(Some(IMAGE_MODEL)))
+                .await,
+        );
     }
+    table.finish();
+}
+
+#[tokio::test]
+async fn replicate_poll_maps_status_like_submit() {
+    let mut table = StatusTable::new("replicate");
+    for status in STATUS_TABLE {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/predictions"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(create_body("pred-poll-1")))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/predictions/pred-poll-1"))
+            .respond_with(status_response(status))
+            .mount(&server)
+            .await;
+
+        let adapter = ReplicateAdapter::new().unwrap();
+        let config = router_config(&server.uri());
+        table.row(
+            "video poll",
+            status,
+            adapter
+                .generate_video(&config, &video_request(Some(VIDEO_MODEL)))
+                .await,
+        );
+        table.row(
+            "image poll",
+            status,
+            adapter
+                .generate_image(&config, &image_request(Some(IMAGE_MODEL)))
+                .await,
+        );
+    }
+    table.finish();
 }
 
 // ---------------------------------------------------------------------------
-// Poll-call errors
+// A prediction that ends in a failure state
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -249,7 +298,7 @@ async fn replicate_poll_failed_state_is_provider_error() {
         GatewayError::ProviderError {
             status, message, ..
         } => {
-            assert_eq!(status, None, "poll-side failures carry no status");
+            assert_eq!(status, None, "a failed prediction carries no HTTP status");
             assert_eq!(message, "model crashed");
         }
         other => panic!("expected ProviderError, got: {other:?}"),
@@ -295,36 +344,8 @@ async fn replicate_poll_canceled_state_is_provider_error() {
     }
 }
 
-#[tokio::test]
-async fn replicate_poll_http_error_is_provider_error() {
-    let server = MockServer::start().await;
-
-    Mock::given(method("POST"))
-        .and(path("/predictions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(create_body("pred-poll-500")))
-        .mount(&server)
-        .await;
-
-    // The poll GET itself returns a non-success status.
-    Mock::given(method("GET"))
-        .and(path("/predictions/pred-poll-500"))
-        .respond_with(
-            ResponseTemplate::new(500).set_body_json(serde_json::json!({"detail": "boom"})),
-        )
-        .mount(&server)
-        .await;
-
-    let adapter = ReplicateAdapter::new().unwrap();
-    let config = router_config(&server.uri());
-    let request = video_request(Some("tencent/hunyuan-video"));
-
-    let err = adapter.generate_video(&config, &request).await.unwrap_err();
-    // Poll-side HTTP failures are mapped with status: None.
-    assert_provider_error_status(&err, None);
-}
-
 // ---------------------------------------------------------------------------
-// Missing API key -> Authentication (require_api_key is the only Auth path).
+// Missing API key -> Authentication, before any request is sent.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]

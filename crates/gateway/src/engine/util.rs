@@ -1,10 +1,176 @@
 use chrono::{DateTime, Utc};
 
 use crate::store::UsageTotals;
-use crate::types::config::{MeterUnit, Window};
+use crate::types::capability::Capability;
+use crate::types::config::{GatewayConfig, MeterUnit, Window};
 use crate::types::decision::{DecisionContent, DecisionQuestion, DecisionQuestions};
 use crate::types::error::GatewayError;
-use crate::types::request::{MediaAttachment, Payload, RoutingPreferences};
+use crate::types::request::{InferenceRequest, MediaAttachment, Payload, RoutingPreferences};
+
+/// Judge a request before any candidate is looked at.
+///
+/// Every check that can refuse a request without selecting, pricing or calling
+/// anything runs here, in one fixed order, and the first failure is the error
+/// the caller gets. A request wrong in several ways therefore reports the same
+/// fault whichever entry point it came through:
+///
+/// 1. the decision payload is well formed ([`validate_decision_payload`]);
+/// 2. the payload is the kind the capability takes ([`validate_payload_kind`]);
+/// 3. routing carries one ordering ([`validate_routing`]);
+/// 4. a chain request names no model of its own ([`validate_model_pin`]);
+/// 5. every per-request credential value naming a configured router is a
+///    usable header value ([`validate_credentials`], gh#240).
+///
+/// `execute` and `execute_stream` each call this once, and it is the only way
+/// to run these checks: they are private to this module, so a check added here
+/// reaches both entry points and none can be added to one alone. Selection
+/// cannot do this work, since it has no way to return an error.
+///
+/// This judges one call. A panel and a consensus do not pass the request they
+/// are handed through it: they build a request for every leg and each leg comes
+/// through `execute`, so a fault the legs share is reported once per leg (a
+/// panel returns it inside each slot), and a field the workflow overwrites,
+/// such as `chain` and `model` on a panel, is never judged. A check that has to
+/// refuse a workflow as a whole, before any leg is built, does not belong here:
+/// it is a call of its own at the top of `execute_panel` or of the consensus.
+/// None exists yet.
+///
+/// Where a new check goes is settled for the 0.17.0 work (gh#239, gh#240,
+/// gh#241): caller identity ahead of everything, so that an anonymous caller's
+/// payload is never compiled or priced; then the checks above; then the
+/// output contract and limits. `config` is the snapshot the call runs on,
+/// for the checks that depend on what is configured; of the five above only
+/// `validate_credentials` reads it.
+pub(super) fn preflight(
+    config: &GatewayConfig,
+    request: &InferenceRequest,
+) -> Result<(), GatewayError> {
+    validate_decision_payload(&request.payload)?;
+    validate_payload_kind(request)?;
+    validate_routing(request.routing.as_ref())?;
+    validate_auth(&config.constraints, request)?;
+    validate_model_pin(request)?;
+    validate_credentials(request, config)?;
+    Ok(())
+}
+
+/// Refuse a per-request credential value the wire cannot carry (gh#240).
+///
+/// For every entry naming a configured router, the value — after stripping a
+/// leading `oauth:` — must be non-empty, carry no leading or trailing
+/// whitespace, and consist only of printable ASCII bytes (`0x20..=0x7E`).
+/// That is a strict subset of what an HTTP header value may hold, so a
+/// caller value can never surface as a reqwest builder error mid-walk
+/// (which reads as a `Network` fault and cools the router for everyone).
+/// Values are rejected, never trimmed: silently altering a secret hides a
+/// consumer bug. Entries naming no configured router are ignored — a
+/// consumer passes a tenant's whole map.
+pub(super) fn validate_credentials(
+    request: &InferenceRequest,
+    config: &GatewayConfig,
+) -> Result<(), GatewayError> {
+    for (router, value) in &request.credentials {
+        if !config.routers.contains_key(router) {
+            continue;
+        }
+        let value = value
+            .strip_prefix(crate::types::credential::OAUTH_PREFIX)
+            .unwrap_or(value);
+        let unusable = value.is_empty()
+            || value.trim() != value
+            || !value.bytes().all(|b| (0x20..=0x7E).contains(&b));
+        if unusable {
+            return Err(GatewayError::InvalidRequest {
+                message: format!("credentials['{router}'] is not a usable credential value"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a structurally malformed decision payload.
+///
+/// A decision call whose `state` or `questions` break
+/// [`validate_decision`](crate::types::decision::validate_decision) fails
+/// identically on every candidate, so it is rejected once, before selection,
+/// rather than walked down the chain (gh#72 D2). Every other payload passes.
+///
+/// `execute_stream` cannot serve a decision at all, but it refuses a malformed
+/// one all the same: a stream that opens only to end in an error says nothing
+/// about what the caller got wrong.
+fn validate_decision_payload(payload: &Payload) -> Result<(), GatewayError> {
+    if let Payload::Decision {
+        state, questions, ..
+    } = payload
+    {
+        crate::types::decision::validate_decision(state, questions)
+            .map_err(|message| GatewayError::InvalidRequest { message })?;
+    }
+    Ok(())
+}
+
+/// Refuse a payload of the wrong kind for the request's capability.
+///
+/// A capability's adapters are handed one kind of payload, and dispatch cannot
+/// build their request from any other. Left to the walk, the mismatch fails
+/// inside every candidate's attempt as a provider error: it reads as the
+/// providers' fault, it is retried down the chain, and the circuit breaker
+/// counts it against each endpoint, so one caller repeating a malformed request
+/// could open the breakers of a whole chain for everyone else. It is the
+/// caller's mistake and no candidate can serve it, so it is refused here, where
+/// nothing has been selected and nothing is blamed.
+///
+/// A deprecated capability has no payload of its own and passes: dispatch
+/// reports it as `Unsupported`.
+fn validate_payload_kind(request: &InferenceRequest) -> Result<(), GatewayError> {
+    let Some(expected) = payload_kind_for(&request.capability) else {
+        return Ok(());
+    };
+    let got = payload_kind(&request.payload);
+    if got != expected {
+        return Err(GatewayError::InvalidRequest {
+            message: format!(
+                "capability {:?} takes a `{expected}` payload, but the request carries a \
+                 `{got}` payload",
+                request.capability
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The kind of payload `engine::dispatch` converts for `capability`, by its
+/// wire name, or `None` for a capability with no payload and no dispatch route.
+///
+/// Exhaustive (no `_`), like the dispatch match it mirrors, so a new
+/// `Capability` variant has to be given its payload here to compile.
+fn payload_kind_for(capability: &Capability) -> Option<&'static str> {
+    match capability {
+        Capability::TextChat | Capability::TextComplete => Some("chat"),
+        Capability::TextEmbed => Some("embed"),
+        Capability::TextRerank => Some("rerank"),
+        Capability::AudioTranscribe => Some("stt"),
+        Capability::AudioGenerate => Some("tts"),
+        Capability::ImageGenerate => Some("image_generate"),
+        Capability::VideoGenerate => Some("video_generate"),
+        Capability::Decision => Some("decision"),
+        Capability::TextModerate | Capability::ImageEdit | Capability::ImageAnalyze => None,
+    }
+}
+
+/// A payload's kind by its wire name (the `type` tag it serializes under).
+fn payload_kind(payload: &Payload) -> &'static str {
+    match payload {
+        Payload::Chat { .. } => "chat",
+        Payload::Embed { .. } => "embed",
+        Payload::Rerank { .. } => "rerank",
+        Payload::Stt { .. } => "stt",
+        Payload::Tts { .. } => "tts",
+        Payload::ImageGenerate { .. } => "image_generate",
+        Payload::VideoGenerate { .. } => "video_generate",
+        Payload::Decision { .. } => "decision",
+    }
+}
 
 /// Refuse a request that carries TWO orderings.
 ///
@@ -14,16 +180,56 @@ use crate::types::request::{MediaAttachment, Payload, RoutingPreferences};
 /// caller did not ask for, and the one thing a caller can then no longer do is
 /// tell which of its own instructions ran.
 ///
-/// Checked at BOTH entry points (`execute`, `execute_stream`) rather than in
-/// selection, which cannot return an error: rejecting the pair on one path only
-/// would be the same defect as a preference reaching one entry point and not the
-/// other.
-pub(super) fn validate_routing(routing: Option<&RoutingPreferences>) -> Result<(), GatewayError> {
+/// Rejecting the pair on one entry point only would be the same defect as a
+/// preference reaching one entry point and not the other, which is why this runs
+/// in [`preflight`].
+/// Refuse an anonymous request when identity is required
+/// (gh#241 S17): with `require_auth` set, no code path reaches a
+/// provider without an `AuthContext`. The flag requires identity,
+/// not a cap — an identified call with no limits still serves.
+pub(crate) fn validate_auth(
+    constraints: &crate::types::config::ConstraintsConfig,
+    request: &InferenceRequest,
+) -> Result<(), GatewayError> {
+    if constraints.require_auth && request.auth.is_none() {
+        return Err(GatewayError::InvalidRequest {
+            message: "authentication required: request carries no auth context                       (require_auth is enabled)"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_routing(routing: Option<&RoutingPreferences>) -> Result<(), GatewayError> {
     let both = routing.is_some_and(|p| p.order.is_some() && p.ranking.is_some());
     if both {
         return Err(GatewayError::InvalidRequest {
             message: "routing carries both `order` (authored) and `ranking` \
                       (measured); send exactly one ordering"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Refuse a request that names a `chain` and a `model` and no `router`.
+///
+/// Such a request walks the chain: the walk selects, prices and records one of
+/// the chain's own candidates, so the `model` beside it could only be sent to
+/// the provider as a model nobody priced or attributed (gh#241 I0). It is
+/// refused whole. To narrow a chain to some of its models use
+/// `routing.only.models`.
+///
+/// With a `router` the same pair is a direct request. Selection resolves
+/// `router` + `model` and never reads the chain, so the model priced is already
+/// the model sent and there is nothing to refuse.
+fn validate_model_pin(request: &InferenceRequest) -> Result<(), GatewayError> {
+    if request.router.is_none() && request.chain.is_some() && request.model.is_some() {
+        return Err(GatewayError::InvalidRequest {
+            message: "request carries both `chain` and `model` and no `router`; a chain \
+                      selects its own model, so send the chain alone (use \
+                      `routing.only.models` to restrict it), or `router` + `model` for a \
+                      direct call"
                 .to_string(),
         });
     }
@@ -45,6 +251,7 @@ pub(super) fn stream_error_code(err: &GatewayError) -> String {
             .map(|s| s.to_string())
             .unwrap_or_else(|| "provider_error".to_string()),
         GatewayError::InputRejected { .. } => "input_rejected".to_string(),
+        GatewayError::StructuredOutputInvalid(_) => "structured_output_invalid".to_string(),
         GatewayError::ModelUnavailable { .. } => "model_unavailable".to_string(),
         GatewayError::Unsupported { .. } => "unsupported".to_string(),
         GatewayError::NoCandidates { .. } => "no_candidates".to_string(),
@@ -56,28 +263,55 @@ pub(super) fn stream_error_code(err: &GatewayError) -> String {
         GatewayError::InvalidRequest { .. } => "invalid_request".to_string(),
         GatewayError::Network(_) => "network".to_string(),
         GatewayError::Serialization(_) => "serialization".to_string(),
+        // The stream names the failure that ended the workflow (gh#241 S18).
+        GatewayError::WorkflowAborted { source, .. } => stream_error_code(source),
     }
 }
 
 /// Rolling-window start for a [`Window`]: `now − period`. Week = 7 days,
 /// Month ≈ 30 days (rolling, not calendar-aligned — see the AUTH design D2).
-pub(super) fn window_start(now: DateTime<Utc>, w: Window) -> DateTime<Utc> {
-    let period = match w {
+///
+/// `pub(crate)`, not `pub(super)`: the [`crate::store::GatewayStore`] quota
+/// reservation default (gh#198) computes window starts in `store.rs`. One
+/// derivation of the period table — a second would drift, which is how a
+/// "same" number quietly becomes two.
+/// How long a window lasts (gh#241 S13): the one place window
+/// lengths are spelled, read by both `window_start` and the hold
+/// expiry rule (`held_at + min(ttl, window)`).
+pub(crate) fn window_period(w: Window) -> chrono::Duration {
+    match w {
         Window::Day => chrono::Duration::days(1),
         Window::Week => chrono::Duration::days(7),
         Window::Month => chrono::Duration::days(30),
-    };
-    now - period
+    }
+}
+
+pub(crate) fn window_start(now: DateTime<Utc>, w: Window) -> DateTime<Utc> {
+    now - window_period(w)
 }
 
 /// Read a subject's aggregated usage for a given meter unit.
-pub(super) fn usage_value(u: &UsageTotals, unit: MeterUnit) -> u64 {
+///
+/// `pub(crate)` for the same reason as [`window_start`]: the store's
+/// reservation default reads usage through this one function.
+/// A limit expressed in the units [`usage_value`] counts (gh#241
+/// S10): configured dollar limits are milli-USD (the `CostUsdMillis`
+/// spelling), usage counts micro-USD, so comparisons convert here —
+/// the ONE conversion site both reserve paths read through.
+pub(crate) fn limit_value(limit: &crate::types::config::QuotaLimit) -> u64 {
+    match limit.unit {
+        MeterUnit::CostUsdMillis => limit.limit.saturating_mul(1_000),
+        _ => limit.limit,
+    }
+}
+
+pub(crate) fn usage_value(u: &UsageTotals, unit: MeterUnit) -> u64 {
     match unit {
         MeterUnit::Requests => u.requests,
         MeterUnit::InputTokens => u.input_tokens,
         MeterUnit::OutputTokens => u.output_tokens,
         MeterUnit::TotalTokens => u.total_tokens,
-        MeterUnit::CostUsdMillis => u.cost_usd_millis,
+        MeterUnit::CostUsdMillis => u.cost_usd_micros,
     }
 }
 
@@ -85,20 +319,58 @@ pub(super) fn usage_value(u: &UsageTotals, unit: MeterUnit) -> u64 {
 /// input/total tokens use the request estimate; output tokens and dollars are
 /// unknown before the call (0), so those caps are enforced against usage already
 /// on record (a deliberate soft guard — see the AUTH design D3).
-pub(super) fn call_estimate(unit: MeterUnit, input_tokens: u32) -> u64 {
+///
+/// `pub(crate)` for the same reason as [`window_start`]: the engine's quota
+/// reservation (gh#198) builds its deltas from this one function.
+pub(crate) fn call_estimate(unit: MeterUnit, input_tokens: u32, hold_micros: u64) -> u64 {
     match unit {
         MeterUnit::Requests => 1,
         MeterUnit::InputTokens | MeterUnit::TotalTokens => input_tokens as u64,
-        MeterUnit::OutputTokens | MeterUnit::CostUsdMillis => 0,
+        MeterUnit::OutputTokens => 0,
+        // gh#241 S14: the dollar delta IS the hold (micro-USD of the
+        // dearest attemptable candidate, computed in reserve_quota).
+        MeterUnit::CostUsdMillis => hold_micros,
     }
+}
+
+/// The pre-dispatch hold for a dollar cap, in micro-USD (gh#241
+/// S14): the dearest attemptable candidate's `hold_usd` — a walk may
+/// land on any of them, so the reservation must cover the worst.
+/// Unpriced candidates contribute nothing (under a dollar cap they
+/// are withheld before this runs; elsewhere no dollar limit reads
+/// the figure). No candidates, or none priced, holds nothing.
+pub(crate) fn hold_cost_micros(
+    candidates: &[crate::selection::SelectedModel],
+    input_tokens_pessimistic: u32,
+    max_output_tokens: Option<u32>,
+) -> u64 {
+    candidates
+        .iter()
+        .filter_map(|c| hold_usd(c, input_tokens_pessimistic, max_output_tokens))
+        .map(kernel::types::cost::usd_to_micros_ceil)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Count `text` in cl100k BPE tokens (AG-8 #153: a real tokenizer, not a
+/// chars heuristic). Exact for GPT-family models; for other families cl100k
+/// is the single consistent encoding (the model family label is a free
+/// regional tag, not a tokenizer key — see `ModelConfig.family`). The
+/// encoding is resolved once per call from `tiktoken`'s static cache.
+fn count_tokens(text: &str) -> usize {
+    tiktoken::get_encoding("cl100k_base")
+        .map(|bpe| bpe.encode(text).len())
+        .unwrap_or(0)
 }
 
 /// Estimate input token count from the request payload.
 ///
-/// Rough heuristic: 1 token ~ 4 characters. Tool schemas and attachments
-/// are counted too (gh#107): tool definitions ride every request, and image
-/// bytes are billed as vision tokens — ignoring either under-prices a
-/// tool-heavy or image request against the budget.
+/// Tool schemas and attachments are counted too (gh#107): tool definitions
+/// ride every request, and image bytes are billed as vision tokens —
+/// ignoring either under-prices a tool-heavy or image request against the
+/// budget. Coverage is deliberate per piece (messages+system+schemas, not
+/// tool calls); the window estimator counts a LARGER set (tool calls too),
+/// so window >= cost structurally. See `estimate_input_tokens_pessimistic`.
 pub(super) fn estimate_input_tokens(payload: &Payload) -> u32 {
     match payload {
         Payload::Chat {
@@ -107,41 +379,54 @@ pub(super) fn estimate_input_tokens(payload: &Payload) -> u32 {
             tools,
             ..
         } => {
-            let msg_chars: usize = messages.iter().map(|m| m.as_text().len()).sum();
-            let sys_chars: usize = system.as_ref().map(|s| s.len()).unwrap_or(0);
-            let tool_chars: usize = tools
+            let msg_tokens: usize = messages.iter().map(|m| count_tokens(m.as_text())).sum();
+            let sys_tokens: usize = system.as_ref().map(|s| count_tokens(s)).unwrap_or(0);
+            let tool_tokens: usize = tools
                 .iter()
                 .map(|t| {
-                    t.name.len()
-                        + t.description.as_ref().map(|d| d.len()).unwrap_or(0)
-                        + t.input_schema.to_string().len()
+                    count_tokens(&t.name)
+                        + t.description.as_ref().map(|d| count_tokens(d)).unwrap_or(0)
+                        + count_tokens(&t.input_schema.to_string())
                 })
                 .sum();
             let attachment_tokens: usize = messages
                 .iter()
                 .map(|m| m.attachments.len() * MAX_TOKENS_PER_ATTACHMENT as usize)
                 .sum();
-            ((msg_chars + sys_chars + tool_chars) / 4) as u32 + attachment_tokens as u32
+            u32::try_from(msg_tokens + sys_tokens + tool_tokens + attachment_tokens)
+                .unwrap_or(u32::MAX)
         }
         Payload::Embed { texts } => {
-            let total_chars: usize = texts.iter().map(|t| t.len()).sum();
-            (total_chars / 4) as u32
+            let total: usize = texts.iter().map(|t| count_tokens(t)).sum();
+            u32::try_from(total).unwrap_or(u32::MAX)
+        }
+        // Rerank: the provider scores every document with the query in one
+        // request — the whole request is the costed input (gh#208).
+        Payload::Rerank {
+            query, documents, ..
+        } => {
+            let total: usize =
+                count_tokens(query) + documents.iter().map(|t| count_tokens(t)).sum::<usize>();
+            u32::try_from(total).unwrap_or(u32::MAX)
         }
         // STT has no meaningful text input to estimate.
         Payload::Stt { .. } => 0,
-        // For TTS, rough heuristic on text length.
-        Payload::Tts { text, .. } => (text.len() / 4) as u32,
+        Payload::Tts { text, .. } => u32::try_from(count_tokens(text)).unwrap_or(u32::MAX),
         // Image generation: estimate based on prompt length.
-        Payload::ImageGenerate { prompt, .. } => (prompt.len() / 4) as u32,
+        Payload::ImageGenerate { prompt, .. } => {
+            u32::try_from(count_tokens(prompt)).unwrap_or(u32::MAX)
+        }
         // Video generation: estimate based on prompt length.
-        Payload::VideoGenerate { prompt, .. } => (prompt.len() / 4) as u32,
+        Payload::VideoGenerate { prompt, .. } => {
+            u32::try_from(count_tokens(prompt)).unwrap_or(u32::MAX)
+        }
         // Billed per question: the provider scores each question in its own
         // prompt, and every prompt carries the whole set ("shared context is
         // counted again when the model scores questions separately").
         Payload::Decision {
             state, questions, ..
         } => {
-            let per_prompt = u32::try_from(decision_chars(state, questions) / 4)
+            let per_prompt = u32::try_from(decision_tokens(state, questions))
                 .unwrap_or(u32::MAX)
                 .saturating_add(decision_prompt_overhead(questions.len()));
             u32::try_from(questions.len())
@@ -165,52 +450,54 @@ fn decision_prompt_overhead(questions: usize) -> u32 {
         .saturating_add(PREAMBLE)
 }
 
-/// Characters a decision call puts in front of the model in ONE prompt: the
+/// Tokens a decision call puts in front of the model in ONE prompt: the
 /// shared state plus EVERY question — its name, instructions and criteria —
 /// since each scoring prompt carries the whole question set (gh#72).
-fn decision_chars(state: &DecisionContent, questions: &DecisionQuestions) -> usize {
-    fn content_chars(c: &DecisionContent) -> usize {
+fn decision_tokens(state: &DecisionContent, questions: &DecisionQuestions) -> usize {
+    fn content_tokens(c: &DecisionContent) -> usize {
         match c {
-            serde_json::Value::String(s) => s.len(),
-            other => other.to_string().len(),
+            serde_json::Value::String(s) => count_tokens(s),
+            other => count_tokens(&other.to_string()),
         }
     }
-    let question_chars: usize = questions
+    let question_tokens: usize = questions
         .iter()
         .map(|(name, q)| {
-            name.len()
+            count_tokens(name)
                 + match q {
                     DecisionQuestion::Choice {
                         instructions,
                         criteria,
                     } => {
-                        content_chars(instructions)
+                        content_tokens(instructions)
                             + criteria
                                 .iter()
-                                .map(|(k, v)| k.len() + v.as_ref().map_or(0, String::len))
+                                .map(|(k, v)| {
+                                    count_tokens(k) + v.as_ref().map_or(0, |s| count_tokens(s))
+                                })
                                 .sum::<usize>()
                     }
                     DecisionQuestion::Noul {
                         instructions,
                         criteria,
                     } => {
-                        content_chars(instructions)
+                        content_tokens(instructions)
                             + criteria.as_ref().map_or(0, |c| {
-                                c.r#false.as_ref().map_or(0, String::len)
-                                    + c.r#true.as_ref().map_or(0, String::len)
+                                c.r#false.as_ref().map_or(0, |s| count_tokens(s))
+                                    + c.r#true.as_ref().map_or(0, |s| count_tokens(s))
                             })
                     }
                     DecisionQuestion::Score {
                         instructions,
                         criteria,
                     } => {
-                        content_chars(instructions)
-                            + criteria.iter().map(String::len).sum::<usize>()
+                        content_tokens(instructions)
+                            + criteria.iter().map(|s| count_tokens(s)).sum::<usize>()
                     }
                 }
         })
         .sum();
-    content_chars(state) + question_chars
+    content_tokens(state) + question_tokens
 }
 
 /// What one [`MediaAttachment`] is charged against a candidate's context window.
@@ -460,8 +747,32 @@ pub const MAX_TOKENS_PER_ATTACHMENT: u32 = 4784;
 /// `est + max_tokens <= context_window(model dispatched to)` — with `est` measured by
 /// THIS function on the request that actually went out. Both were red before the
 /// unification, in the two different ways a subset relation fails.
+/// One candidate's hold figure in USD (gh#241 §2.9): the pessimistic
+/// input estimate at the input rate, plus the output allowance
+/// (`max_output_tokens`, else the model's) at the output rate, plus
+/// the fee. `None` for an unpriced candidate.
+pub(crate) fn hold_usd(
+    c: &crate::selection::SelectedModel,
+    input_tokens_pessimistic: u32,
+    max_output_tokens: Option<u32>,
+) -> Option<f64> {
+    let pricing = c.model_config.pricing.as_ref()?;
+    let output_allowance = max_output_tokens.unwrap_or(c.model_config.max_output_tokens);
+    Some(
+        // The input allowance prices at the DEARER of the input and
+        // cache-write rates (§2.9): every input token might be a
+        // cache write. `cache_write_per_1k` absent bills at input.
+        (input_tokens_pessimistic as f64 / 1000.0)
+            * pricing
+                .input_per_1k
+                .max(pricing.cache_write_per_1k.unwrap_or(pricing.input_per_1k))
+            + (output_allowance as f64 / 1000.0) * pricing.output_per_1k
+            + pricing.per_request.unwrap_or(0.0),
+    )
+}
+
 pub fn estimate_input_tokens_pessimistic(payload: &Payload) -> u32 {
-    let chars: usize = match payload {
+    let text_tokens: usize = match payload {
         Payload::Chat {
             messages,
             system,
@@ -475,35 +786,40 @@ pub fn estimate_input_tokens_pessimistic(payload: &Payload) -> u32 {
             // clamp's deleted `executor/dispatch.rs::est_input_tokens` counted the same
             // two parts of a call (`name` + `arguments`) for the same reason; the clamp
             // now reaches this line instead of mirroring it.
-            let msg_chars: usize = messages
+            let msg_tokens: usize = messages
                 .iter()
                 .map(|m| {
-                    m.as_text().len()
+                    count_tokens(m.as_text())
                         + m.tool_calls
                             .iter()
-                            .map(|c| c.name.len() + c.arguments.len())
+                            .map(|c| count_tokens(&c.name) + count_tokens(&c.arguments))
                             .sum::<usize>()
                 })
                 .sum();
-            let sys_chars: usize = system.as_ref().map(|s| s.len()).unwrap_or(0);
+            let sys_tokens: usize = system.as_ref().map(|s| count_tokens(s)).unwrap_or(0);
             // `to_string()` on the schema is the closest cheap stand-in for what the
             // adapter actually puts on the wire: providers all receive the JSON Schema
             // document verbatim (see `ToolDefinition`), so its serialized length is the
             // thing occupying the window, not the struct's in-memory size.
-            let tool_chars: usize = tools
+            let tool_tokens: usize = tools
                 .iter()
                 .map(|t| {
-                    t.name.len()
-                        + t.description.as_ref().map(|d| d.len()).unwrap_or(0)
-                        + t.input_schema.to_string().len()
+                    count_tokens(&t.name)
+                        + t.description.as_ref().map(|d| count_tokens(d)).unwrap_or(0)
+                        + count_tokens(&t.input_schema.to_string())
                 })
                 .sum();
-            msg_chars + sys_chars + tool_chars
+            msg_tokens + sys_tokens + tool_tokens
         }
         // The LARGEST input, not their sum: the window bounds one array element. See the
         // arm-by-arm section above — `estimate_input_tokens` sums the same texts, and
         // that is right for COST and wrong for the window.
-        Payload::Embed { texts } => texts.iter().map(|t| t.len()).max().unwrap_or(0),
+        Payload::Embed { texts } => texts.iter().map(|t| count_tokens(t)).max().unwrap_or(0),
+        // Unlike embed, a rerank scores EVERY document with the query in ONE
+        // request, so the whole request sits in one window: sum (gh#208).
+        Payload::Rerank {
+            query, documents, ..
+        } => count_tokens(query) + documents.iter().map(|t| count_tokens(t)).sum::<usize>(),
         // The four payload kinds a `context_window` does not bound. Written out rather
         // than left to a `_ => 0` catch-all so that adding a seventh `Payload` variant is
         // a compile error here, and whoever adds it has to answer the window question for
@@ -516,11 +832,11 @@ pub fn estimate_input_tokens_pessimistic(payload: &Payload) -> u32 {
         // bounds — the short-context constraint of gh#72 is enforced right here.
         Payload::Decision {
             state, questions, ..
-        } => decision_chars(state, questions),
+        } => decision_tokens(state, questions),
     };
-    // SP-7a.1: media is priced in TOKENS, so it is added AFTER the divide below — running a
-    // published per-image token figure back through the `/3` bytes heuristic would
-    // silently charge a third of the ceiling.
+    // SP-7a.1: media is priced in TOKENS, so it is added after the text count
+    // below — a published per-image token figure is not text and must not be
+    // charged at the text rate.
     //
     // An exhaustive match, not `attachments.len() * K`: adding an `Audio` or `Document`
     // variant must fail to compile here rather than inherit a silent 0. Pricing a new
@@ -549,11 +865,10 @@ pub fn estimate_input_tokens_pessimistic(payload: &Payload) -> u32 {
             // which payloads happen to have a media field.
             _ => 0,
         };
-    // Saturate rather than wrap. `estimate_input_tokens` uses `as u32`, which is harmless
-    // there because an overflowed cost estimate only mis-prices; here a wrap would turn a
-    // 4-GiB payload into a tiny number and ADMIT it, which is precisely the failure this
-    // estimate exists to prevent. `u32::MAX` skips every candidate instead, loudly.
-    u32::try_from(chars.div_ceil(3))
+    // Saturate rather than wrap: a wrap would turn a 4-GiB payload into a
+    // tiny number and ADMIT it, which is precisely the failure this estimate
+    // exists to prevent. `u32::MAX` skips every candidate instead, loudly.
+    u32::try_from(text_tokens)
         .unwrap_or(u32::MAX)
         .saturating_add(attachment_tokens)
 }
@@ -573,6 +888,16 @@ pub(super) fn request_input_text(payload: &Payload) -> Option<String> {
         Payload::ImageGenerate { prompt, .. } | Payload::VideoGenerate { prompt, .. } => {
             prompt.clone()
         }
+        Payload::Rerank {
+            query, documents, ..
+        } => {
+            let mut text = query.clone();
+            if !documents.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&documents.join("\n"));
+            }
+            text
+        }
         Payload::Embed { .. } | Payload::Stt { .. } | Payload::Decision { .. } => return None,
     };
     (!text.trim().is_empty()).then_some(text)
@@ -583,10 +908,163 @@ mod tests {
     use super::*;
     use crate::skip_reason::SkipReason;
     use crate::types::request::{Message, MessageContent, MessageRole, ToolCall, ToolDefinition};
+    use std::collections::HashMap;
+
+    /// One payload of every kind.
+    fn a_payload_of_every_kind() -> Vec<Payload> {
+        vec![
+            chat(Vec::new()),
+            Payload::Embed {
+                texts: vec!["hello".into()],
+            },
+            Payload::Rerank {
+                query: "hello".into(),
+                documents: vec!["a".into(), "b".into()],
+                top_n: None,
+            },
+            Payload::Stt {
+                audio: vec![0, 1, 2],
+                language: None,
+                format: "wav".into(),
+            },
+            Payload::Tts {
+                text: "hello".into(),
+                voice: None,
+                speed: None,
+                output_format: crate::types::request::AudioFormat::Mp3,
+            },
+            Payload::ImageGenerate {
+                prompt: "a cat".into(),
+                size: None,
+                quality: None,
+                style: None,
+                n: 1,
+            },
+            Payload::VideoGenerate {
+                prompt: "a cat".into(),
+                duration_secs: None,
+                resolution: None,
+            },
+            Payload::Decision {
+                state: serde_json::json!("a ticket"),
+                questions: DecisionQuestions::from([(
+                    "refund".to_string(),
+                    DecisionQuestion::Noul {
+                        instructions: serde_json::json!("Is this a refund request?"),
+                        criteria: None,
+                    },
+                )]),
+                images: Vec::new(),
+                keep_alive: None,
+            },
+        ]
+    }
+
+    /// The name a payload goes by on the wire: its serde tag.
+    fn wire_kind(payload: &Payload) -> String {
+        serde_json::to_value(payload).expect("a payload serializes")["type"]
+            .as_str()
+            .expect("a payload is tagged by `type`")
+            .to_string()
+    }
+
+    fn request_for(capability: Capability, payload: Payload) -> InferenceRequest {
+        let mut request = crate::engine::tests::chat_request();
+        request.capability = capability;
+        request.payload = payload;
+        request
+    }
+
+    /// Each capability that dispatches takes exactly one kind of payload, the
+    /// one `engine::dispatch` converts for it, and refuses every other kind as
+    /// the caller's mistake, naming both kinds by their wire names.
+    #[test]
+    fn a_capability_takes_its_own_kind_of_payload_and_no_other() {
+        let takes = [
+            (Capability::TextChat, "chat"),
+            (Capability::TextComplete, "chat"),
+            (Capability::TextEmbed, "embed"),
+            (Capability::TextRerank, "rerank"),
+            (Capability::AudioTranscribe, "stt"),
+            (Capability::AudioGenerate, "tts"),
+            (Capability::ImageGenerate, "image_generate"),
+            (Capability::VideoGenerate, "video_generate"),
+            (Capability::Decision, "decision"),
+        ];
+        for (capability, expected) in takes {
+            for payload in a_payload_of_every_kind() {
+                let got = wire_kind(&payload);
+                let result = validate_payload_kind(&request_for(capability.clone(), payload));
+                if got == expected {
+                    assert!(
+                        result.is_ok(),
+                        "{capability:?} must take a `{got}` payload: {result:?}"
+                    );
+                    continue;
+                }
+                match result {
+                    Err(GatewayError::InvalidRequest { message }) => assert!(
+                        message.contains(&format!("`{expected}`"))
+                            && message.contains(&format!("`{got}`")),
+                        "{capability:?} with a `{got}` payload must name both kinds: {message}"
+                    ),
+                    other => panic!(
+                        "{capability:?} must refuse a `{got}` payload as InvalidRequest, \
+                         got {other:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// A deprecated capability has no payload of its own and no dispatch route.
+    /// The check has nothing to compare, so it lets every payload through to
+    /// dispatch, which reports the capability as `Unsupported`.
+    #[test]
+    fn a_capability_with_no_payload_of_its_own_is_left_to_dispatch() {
+        for capability in [
+            Capability::TextModerate,
+            Capability::ImageEdit,
+            Capability::ImageAnalyze,
+        ] {
+            for payload in a_payload_of_every_kind() {
+                let result = validate_payload_kind(&request_for(capability.clone(), payload));
+                assert!(result.is_ok(), "{capability:?}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn structured_output_invalid_has_a_stable_stream_code() {
+        let err = GatewayError::StructuredOutputInvalid(Box::new(
+            kernel::types::error::StructuredOutputRejection::new(
+                "anthropic".into(),
+                "claude".into(),
+                "claude".into(),
+                kernel::types::error::StructuredOutputFailure::Empty,
+                None,
+                Box::new(kernel::types::cost::Attribution {
+                    call_id: uuid::Uuid::new_v4(),
+                    router: "anthropic".into(),
+                    model: "claude".into(),
+                    api_model_id: "claude".into(),
+                    usage: None,
+                    cost: None,
+                    cost_basis: kernel::types::cost::CostBasis::Unpriced,
+                    cost_estimated: None,
+                    charged_usd_micros: 0,
+                    credential_source: None,
+                }),
+                Vec::new(),
+            ),
+        ));
+        assert_eq!(stream_error_code(&err), "structured_output_invalid");
+    }
 
     #[test]
     fn stream_error_code_names_input_rejected() {
         let err = GatewayError::InputRejected {
+            usage: None,
             adapter: "a".into(),
             message: "m".into(),
         };
@@ -608,6 +1086,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         }
     }
 
@@ -626,6 +1106,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         }
     }
 
@@ -894,8 +1376,71 @@ mod tests {
         }
     }
 
+    fn config_with_router_r() -> GatewayConfig {
+        GatewayConfig {
+            routers: std::collections::HashMap::from([("r".to_string(), router())]),
+            ..Default::default()
+        }
+    }
+
+    fn request_with_credential(router: &str, value: &str) -> InferenceRequest {
+        let mut request = crate::engine::tests::chat_request();
+        request
+            .credentials
+            .insert(router.to_string(), value.to_string());
+        request
+    }
+
+    #[test]
+    fn validate_credentials_rejects_unusable_values() {
+        let config = config_with_router_r();
+        for value in [
+            "",
+            "   ",
+            " key",
+            "key ",
+            "key\n",
+            "ke\ry",
+            "ke\0y",
+            "key\u{7f}",
+            "kéy",
+            "oauth:",
+            "oauth:  ",
+            "oauth:key\n",
+            "oauth:kéy",
+        ] {
+            let request = request_with_credential("r", value);
+            match validate_credentials(&request, &config) {
+                Err(GatewayError::InvalidRequest { message }) => assert_eq!(
+                    message, "credentials['r'] is not a usable credential value",
+                    "value {value:?} is refused naming the router only"
+                ),
+                other => panic!("value {value:?} must be refused, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn validate_credentials_ignores_entries_for_unconfigured_routers() {
+        let config = config_with_router_r();
+        let request = request_with_credential("someone-elses-router", "not\nusable");
+        assert!(
+            validate_credentials(&request, &config).is_ok(),
+            "an entry naming no configured router is ignored and not validated"
+        );
+
+        for value in ["sk-abc", "oauth:tok", "a b"] {
+            let request = request_with_credential("r", value);
+            assert!(
+                validate_credentials(&request, &config).is_ok(),
+                "value {value:?} is usable"
+            );
+        }
+    }
+
     fn router() -> crate::types::config::RouterConfig {
         crate::types::config::RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -913,6 +1458,7 @@ mod tests {
         let rc = router();
         let cfg = crate::types::config::GatewayConfig::default();
         let health = NeverOpen;
+        let caller_credentials = crate::selection::CallerCredentialScope::default();
         crate::gates::context_window::ContextWindowGate.evaluate(
             &crate::gates::CandidateView {
                 model: "some-model",
@@ -939,6 +1485,7 @@ mod tests {
                 router_health: &NeverCooling,
                 model_lockout: &NeverLocked,
                 preferences: None,
+                caller_credentials: &caller_credentials,
             },
         )
     }
@@ -955,9 +1502,9 @@ mod tests {
     /// can carry this over an 8 k window is the schemas.
     #[test]
     fn tool_schemas_alone_push_a_request_over_a_small_candidates_window() {
-        // 80 tools at ~410 bytes of serialized schema each: ~35 KB of JSON in all,
-        // 11531 tokens at /3 — over an 8 k window and well under a 128 k one.
-        let tools: Vec<ToolDefinition> = (0..80)
+        // 95 tools at ~410 bytes of serialized schema each: ~39 KB of JSON in
+        // all, ~8.9k cl100k tokens — over an 8 k window and well under a 128 k one.
+        let tools: Vec<ToolDefinition> = (0..95)
             .map(|i| ToolDefinition {
                 name: format!("tool_{i}"),
                 description: Some("does a thing".into()),
@@ -983,6 +1530,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         let prose_bytes = "write the file".len() + "you are a helpful assistant".len();
         assert!(
@@ -1065,15 +1614,17 @@ mod tests {
     /// separates the two.
     #[test]
     fn a_single_oversized_embed_input_is_gated_by_the_window_like_a_chat() {
+        // 100k repeated x's tokenize to ~12.5k cl100k tokens: over an 8 k
+        // window, under a 128 k one. (A run of one byte merges ~8 per token.)
         let payload = Payload::Embed {
-            texts: vec!["x".repeat(30_000), "y".repeat(30_000)],
+            texts: vec!["x".repeat(100_000), "y".repeat(100_000)],
         };
         assert!(
             matches!(
                 gate_verdict_for(&payload, 8_192),
                 crate::gates::GateVerdict::Skip(SkipReason::OverContextWindow { .. })
             ),
-            "one 30 KB text is 10k tokens on its own and does not fit an 8192-token \
+            "one 100 KB text is ~12.5k tokens on its own and does not fit an 8192-token \
              embedding model"
         );
         assert!(
@@ -1092,8 +1643,9 @@ mod tests {
     /// `texts` verbatim and every embeddings API applies its max-input-tokens limit per
     /// array ELEMENT (the aggregate per-request limit is a separate figure, orders of
     /// magnitude larger). So summing the batch and comparing that to the window refuses
-    /// a perfectly serviceable request — 100 RAG chunks of 300 bytes here, each ~100
-    /// tokens against an 8192-token model, ~1.2% of the window apiece.
+    /// a perfectly serviceable request — 100 RAG chunks of 300 repeated characters
+    /// here, each 38 cl100k tokens against an 8192-token model, under 1% of the
+    /// window apiece.
     ///
     /// This is the case the sibling test below CANNOT see: its two texts EACH exceed the
     /// window, so it passes under either rule. This one passes only under the per-item
@@ -1104,10 +1656,10 @@ mod tests {
             texts: vec!["x".repeat(300); 100],
         };
         assert_eq!(
-            estimate_input_tokens_pessimistic(&payload),
-            100,
-            "the figure the window bounds is the LARGEST single input (300 bytes ⇒ 100 \
-             tokens), not the batch total (30 000 bytes ⇒ 10 000 tokens)"
+            estimate_input_tokens_pessimistic(&payload) as usize,
+            count_tokens(&"x".repeat(300)),
+            "the figure the window bounds is the LARGEST single input (300 repeated \
+             characters ⇒ 38 tokens), not the batch total (100 of them)"
         );
         assert!(
             matches!(
@@ -1258,15 +1810,15 @@ mod tests {
             texts: vec!["some text to embed".into(), "and another".into()],
         };
         assert_eq!(
-            estimate_input_tokens_pessimistic(&embed),
-            6,
-            "the largest of the two texts is 18 bytes ⇒ 6 tokens; the SUM would be 29 \
-             bytes ⇒ 10, and that is the figure the provider does not apply"
+            estimate_input_tokens_pessimistic(&embed) as usize,
+            count_tokens("some text to embed"),
+            "the largest of the two texts, in real tokens — not the SUM (both \
+             texts), and that sum is the figure the provider does not apply"
         );
         assert_eq!(
-            estimate_input_tokens(&embed),
-            7,
-            "while the COST estimate does sum them (29/4) — the two functions measure \
+            estimate_input_tokens(&embed) as usize,
+            count_tokens("some text to embed") + count_tokens("and another"),
+            "while the COST estimate DOES sum them — the two functions measure \
              different quantities here, deliberately, and this pins that they do"
         );
 
@@ -1343,6 +1895,9 @@ mod tests {
              term from a name term: schema {schema_bytes} vs name+description \
              {name_and_description}"
         );
+        let want = count_tokens(&tool.name)
+            + tool.description.as_deref().map_or(0, count_tokens)
+            + count_tokens(&tool.input_schema.to_string());
 
         let payload = Payload::Chat {
             messages: Vec::new(),
@@ -1355,10 +1910,12 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         assert_eq!(
-            estimate_input_tokens_pessimistic(&payload),
-            (name_and_description + schema_bytes).div_ceil(3) as u32,
+            estimate_input_tokens_pessimistic(&payload) as usize,
+            want,
             "a tool definition contributes its name, its description AND its serialized \
              schema — the schema is what the provider receives verbatim and what \
              occupies the window"
@@ -1397,10 +1954,12 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         assert_eq!(
-            estimate_input_tokens_pessimistic(&payload),
-            system.len().div_ceil(3) as u32,
+            estimate_input_tokens_pessimistic(&payload) as usize,
+            count_tokens(system),
             "a payload whose only content is a system prompt estimates at that prompt's \
              own size — the system half of what the provider is sent is not free"
         );
@@ -1419,47 +1978,27 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         assert_eq!(
-            estimate_input_tokens_pessimistic(&both),
-            (system.len() + user.len()).div_ceil(3) as u32,
-            "the system prompt and the messages are SUMMED, and the sum is rounded once"
+            estimate_input_tokens_pessimistic(&both) as usize,
+            count_tokens(system) + count_tokens(user),
+            "the system prompt and the messages are SUMMED"
         );
     }
 
-    /// The unit is `ceil(UTF-8 BYTES / 3)`, and both halves of that are load-bearing.
-    ///
-    /// `/3` rather than the prose `/4` is half the margin this estimate is built on, and
-    /// `div_ceil` rather than `/` is what keeps a short payload from estimating zero.
-    /// Neither is visible to a test that only compares two estimates to each other —
-    /// reverting the divisor to 4 leaves every ordering intact — so one absolute figure
-    /// pins both.
-    ///
-    /// BYTES rather than characters is deliberate too, and it is the unit the budget
-    /// clamp inherited when the two estimators became one function. Its predecessor,
-    /// `agent::prompt::est_tokens_pessimistic`, counted `chars().count()`; bytes ≥ chars
-    /// always, so the difference is more margin, and it is largest exactly where a
-    /// chars-per-token heuristic is weakest: CJK text is 3 bytes per character and
-    /// tokenizes near 1 token per character, so the byte count lands close to the truth
-    /// where the character count was a third of it. The CJK case below is that claim.
-    ///
-    /// The EMPTY payload is asserted here too, and it is the boundary the clamp cares
-    /// about most: `allowance = remaining − est`, so rounding up — right for every
-    /// non-empty input — must not charge a token for a system prompt that is not there.
-    /// A `div_ceil` over a length that had been nudged (a `+1`, a `max(1)`) passes both
-    /// figures above and fails this one. It carries what
-    /// `agent::prompt::the_pessimistic_estimate_of_nothing_is_zero` used to.
+    /// AG-8 #153: the window estimate counts REAL BPE tokens (cl100k), not a
+    /// bytes heuristic. "0123456789" is 4 cl100k tokens — the old /3 figure
+    /// happened to agree on ASCII digits; the CJK case does not.
     #[test]
-    fn the_estimate_is_ceil_of_utf8_bytes_over_three() {
+    fn the_estimate_counts_real_bpe_tokens() {
         assert_eq!(
-            estimate_input_tokens_pessimistic(&chat_of(Vec::new())),
-            0,
-            "a payload with nothing in it costs nothing"
-        );
-        assert_eq!(
-            estimate_input_tokens_pessimistic(&chat_of(vec![Message::text(MessageRole::User, "")])),
-            0,
-            "and neither does an empty message body"
+            estimate_input_tokens_pessimistic(&chat_of(vec![Message::text(
+                MessageRole::User,
+                "hi"
+            )])),
+            1
         );
         assert_eq!(
             estimate_input_tokens_pessimistic(&chat_of(vec![Message::text(
@@ -1467,23 +2006,41 @@ mod tests {
                 "0123456789"
             )])),
             4,
-            "10 bytes is 3.33 tokens at /3, and it must round UP: /4 would give 2 and a \
-             truncating /3 would give 3"
+            "cl100k counts 4"
         );
-        // 9 CJK characters, 27 UTF-8 bytes.
-        let cjk = "日本語日本語日本語";
-        assert_eq!(cjk.chars().count(), 9);
-        assert_eq!(cjk.len(), 27);
+        // 9 CJK characters tokenize at more than one token per character under
+        // cl100k — the real count is LARGER than the old 27-bytes/3 figure.
         assert_eq!(
             estimate_input_tokens_pessimistic(&chat_of(vec![Message::text(
                 MessageRole::User,
-                cjk
+                "日本語日本語日本語"
             )])),
-            9,
-            "the numerator is bytes: 27/3. Counting characters instead would say 3, \
-             which under-counts text that tokenizes at roughly one token per character"
+            12
+        );
+        assert_eq!(
+            estimate_input_tokens_pessimistic(&chat_of(vec![Message::text(MessageRole::User, "")])),
+            0,
+            "empty still costs nothing"
         );
     }
+
+    /// AG-8 #153: the cost estimate tokenizes too (same pieces, real count) —
+    /// "hello world" is 2 cl100k tokens, not 2.75 chars/4 truncated.
+    #[test]
+    fn the_cost_estimate_counts_real_bpe_tokens() {
+        assert_eq!(
+            estimate_input_tokens(&chat_of(vec![Message::text(
+                MessageRole::User,
+                "hello world"
+            )])),
+            2
+        );
+        assert_eq!(estimate_input_tokens(&chat_of(Vec::new())), 0);
+    }
+
+    // (The old `/3` ceiling test is deleted: with a real tokenizer there is
+    // no divisor and no rounding — the count is exact, and the empty case is
+    // pinned by `the_estimate_counts_real_bpe_tokens`.)
 
     /// AC10, the Stt half — an audio payload estimates ZERO however long the clip is,
     /// so it can never be skipped by the window gate.
@@ -1529,9 +2086,9 @@ mod tests {
             "x".repeat(3_000)
         );
         let payload = chat_of(vec![assistant_tool_call("fs_write", &arguments)]);
-        let expected = ("fs_write".len() + arguments.len()).div_ceil(3) as u32;
+        let expected = count_tokens("fs_write") + count_tokens(&arguments);
         assert_eq!(
-            estimate_input_tokens_pessimistic(&payload),
+            estimate_input_tokens_pessimistic(&payload) as usize,
             expected,
             "an assistant turn's tool call must be counted in full — name AND arguments \
              — because that is what goes on the wire; its text content is empty, so \
@@ -1557,7 +2114,7 @@ mod tests {
             speed: None,
             output_format: crate::types::request::AudioFormat::Mp3,
         };
-        let expected = ("Hello world, this is a test!".len() / 4) as u32;
+        let expected = count_tokens("Hello world, this is a test!") as u32;
         assert_eq!(estimate_input_tokens(&payload), expected);
     }
 
@@ -1570,7 +2127,7 @@ mod tests {
             style: None,
             n: 1,
         };
-        let expected = ("A beautiful sunset over mountains".len() / 4) as u32;
+        let expected = count_tokens("A beautiful sunset over mountains") as u32;
         assert_eq!(estimate_input_tokens(&payload), expected);
     }
 
@@ -1581,7 +2138,122 @@ mod tests {
             duration_secs: Some(10),
             resolution: Some("1080p".to_string()),
         };
-        let expected = ("A timelapse of a blooming flower".len() / 4) as u32;
+        let expected = count_tokens("A timelapse of a blooming flower") as u32;
         assert_eq!(estimate_input_tokens(&payload), expected);
+    }
+
+    // gh#241 S14: the pre-dispatch hold.
+    fn hold_candidate(
+        id: &str,
+        input_per_1k: f64,
+        output_per_1k: f64,
+        max_output_tokens: u32,
+    ) -> crate::selection::SelectedModel {
+        use crate::types::config::{ModelConfig, ModelPricing, RouterConfig};
+        crate::selection::SelectedModel {
+            model: id.to_string(),
+            router: "r".to_string(),
+            router_config: RouterConfig {
+                adapter: None,
+                url: "http://localhost".to_string(),
+                api_key_env: None,
+                api_key: None,
+                bearer_token: None,
+                enabled: true,
+                timeout_ms: None,
+                headers: HashMap::new(),
+            },
+            model_config: ModelConfig {
+                id: id.to_string(),
+                api_model_id: None,
+                provider: "r".to_string(),
+                family: None,
+                capabilities: vec![Capability::TextChat],
+                context_window: 8192,
+                max_output_tokens,
+                pricing: Some(ModelPricing {
+                    input_per_1k,
+                    output_per_1k,
+                    per_request: None,
+                    cached_input_per_1k: None,
+                    cache_write_per_1k: None,
+                }),
+                catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
+            },
+            api_model_id: id.to_string(),
+            priority: 1,
+            cost_estimate: None,
+            plane: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_hold_is_the_dearest_attemptable_candidate() {
+        let cheap = hold_candidate("cheap", 0.001, 0.001, 100);
+        let dear = hold_candidate("dear", 0.01, 0.02, 1000);
+        let both = hold_cost_micros(&[cheap.clone(), dear.clone()], 1000, None);
+        let dear_only = hold_cost_micros(&[dear], 1000, None);
+        let cheap_only = hold_cost_micros(&[cheap], 1000, None);
+        assert_eq!(both, dear_only, "the hold prices the dearest attemptable");
+        assert!(both > cheap_only);
+    }
+
+    #[test]
+    fn only_the_primary_is_held_when_fallback_is_off() {
+        // The engine passes a one-candidate slice when fallback is off;
+        // the hold must then price only that candidate (its caller-side
+        // pin is the engine test of the same name in reservation_tests).
+        let cheap = hold_candidate("cheap", 0.001, 0.001, 100);
+        let dear = hold_candidate("dear", 0.01, 0.02, 1000);
+        let primary_only = hold_cost_micros(std::slice::from_ref(&cheap), 1000, None);
+        let all = hold_cost_micros(&[cheap, dear], 1000, None);
+        assert!(primary_only < all);
+    }
+
+    #[test]
+    fn the_hold_counts_tool_calls_in_the_history() {
+        let mut heavy = Message::text(MessageRole::Assistant, "");
+        heavy.tool_calls = vec![ToolCall {
+            id: "call_1".to_string(),
+            name: "search".to_string(),
+            arguments: "x".repeat(1200),
+        }];
+        let payload = Payload::Chat {
+            messages: vec![heavy],
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        };
+        let plain = estimate_input_tokens(&payload);
+        let pessimistic = estimate_input_tokens_pessimistic(&payload);
+        assert!(
+            pessimistic > plain,
+            "tool-call arguments count pessimistically ({pessimistic} > {plain})"
+        );
+        let candidate = hold_candidate("m", 0.001, 0.001, 100);
+        let hold_plain = hold_usd(&candidate, plain, None).expect("priced");
+        let hold_pessimistic = hold_usd(&candidate, pessimistic, None).expect("priced");
+        assert!(hold_pessimistic > hold_plain);
+    }
+
+    #[test]
+    fn the_hold_prices_max_tokens_when_set_and_the_model_ceiling_when_not() {
+        let candidate = hold_candidate("m", 0.001, 0.01, 1024);
+        let capped = hold_usd(&candidate, 100, Some(10)).unwrap();
+        let uncapped = hold_usd(&candidate, 100, None).unwrap();
+        let at_ceiling = hold_usd(&candidate, 100, Some(1024)).unwrap();
+        assert!(capped < uncapped, "an explicit cap lowers the hold");
+        assert_eq!(uncapped, at_ceiling, "unset means the model ceiling");
     }
 }

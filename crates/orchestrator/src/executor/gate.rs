@@ -212,7 +212,10 @@ impl Executor {
             // back by `gate_precheck` above and never gets here again). Fired BEFORE the
             // `Fail` arm's `NodeFailed`, so an observer sees the decision, then what it
             // caused. Every string goes through the same redactor as the node output.
-            if let Some(h) = self.claim_decided_hook(run, &node.id, fold).await {
+            if let Some(h) = self
+                .claim_decided_hook(run, &node.id, fold.decision_seq(&node.id), fold)
+                .await
+            {
                 let option = self.redact_text(decision.option.clone());
                 let actor = self.redact_text(decision.actor.clone());
                 let note = decision.note.clone().map(|n| self.redact_text(n));

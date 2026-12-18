@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::capability::Capability;
-use super::cost::{Cost, CostEstimate, TokenUsage};
+use super::cost::{Attribution, Cost, CostEstimate, TokenUsage};
+use super::credential::CredentialPolicy;
+use super::io::FinishReason;
 use super::trace::{Attempt, RoutingDecision};
 
 // ---------------------------------------------------------------------------
@@ -291,6 +293,35 @@ pub enum ToolChoice {
 }
 
 /// Machine-readable output constraint for a chat turn (gh#97).
+/// Reasoning effort knob for providers with an effort enum (gh#203):
+/// OpenAI's `reasoning_effort` (`"low"` / `"medium"` / `"high"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
+/// Provider reasoning/thinking request for a chat turn (gh#203).
+///
+/// One mode per request: the caller names the API style, and each
+/// adapter wires the mode its provider speaks (Anthropic extended
+/// thinking uses `Budget`; OpenAI uses `Effort`; Gemini `thinkingBudget`
+/// uses `Budget`). An adapter that cannot honour the requested mode, or
+/// a request's [`Payload::Chat::cacheable`] where it has no equivalent,
+/// is parsed without effect but recorded on the response's `degraded`
+/// flag — never silently dropped (see [`super::io::ChatResponse`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ThinkingConfig {
+    /// Token budget for a thinking block (Anthropic `budget_tokens`,
+    /// Gemini `thinkingBudget`).
+    Budget { budget_tokens: u32 },
+    /// Discrete effort level (OpenAI `reasoning_effort`).
+    Effort { effort: ReasoningEffort },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseFormat {
@@ -338,9 +369,30 @@ pub enum Payload {
         /// Deterministic seed (gh#97). `None` ⇒ provider default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seed: Option<u64>,
+        /// Ask the provider to cache this request's prompt prefix (gh#203).
+        /// Anthropic wires `cache_control` on the first message; providers
+        /// that cache automatically (OpenAI) or have no equivalent record
+        /// the loss on the response's `degraded` flag instead of caching.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cacheable: bool,
+        /// Enable provider reasoning/thinking for this turn (gh#203).
+        /// Each adapter wires the mode its provider speaks; an unhonoured
+        /// mode is recorded on the response's `degraded` flag.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking: Option<ThinkingConfig>,
     },
     Embed {
         texts: Vec<String>,
+    },
+    /// Text reranking (gh#208): score candidate documents against a query
+    /// and return them best-first. The adapter answers with ranked input
+    /// indices + scores (see [`super::io::RerankResponse`]); `top_n` caps
+    /// the returned ranking when set.
+    Rerank {
+        query: String,
+        documents: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        top_n: Option<usize>,
     },
     Stt {
         /// Raw audio bytes, base64-encoded for serde.
@@ -422,6 +474,21 @@ pub struct AuthContext {
     /// Subscription tier label; selects the configured `TierConstraints`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
+    /// Per-caller caps (gh#241 S16): when set, usage also folds under
+    /// `caller.id` and `caller.limits` are reserved against it
+    /// alongside — never instead of — the subject's tier quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerCaps>,
+}
+
+/// A consumer's per-caller metering key and caps (gh#241 S16).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallerCaps {
+    /// The caller's own key: rows fold under it as well as under the
+    /// subject's, and `limits` are checked against it.
+    pub id: Uuid,
+    /// This caller's own limits, in the same units/windows as tier quota.
+    pub limits: Vec<super::config::QuotaLimit>,
 }
 
 /// serde default for [`InferenceRequest::allow_fallback`]: an absent field
@@ -660,7 +727,7 @@ pub struct CandidateRef {
     pub model: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct InferenceRequest {
     pub capability: Capability,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -692,13 +759,24 @@ pub struct InferenceRequest {
     /// `true` (absent ⇒ walk the chain, preserving prior behaviour).
     #[serde(default = "default_true")]
     pub allow_fallback: bool,
-    /// Per-call provider credential overrides (router → api_key), opaque to the
-    /// engine. When an entry matches the dispatched router, it is injected as
-    /// that call's `RouterConfig.api_key` (preferred over config/env). The
-    /// tenant-aware consumer resolves the caller's key and fills this per
-    /// request, so the engine stays tenant-agnostic. Redacted in `Debug`.
+    /// Per-call provider credentials (router id → key), opaque to the engine.
+    /// An entry for the dispatched router replaces that router's own credential
+    /// for that attempt, unary or streamed: it lands in `RouterConfig.bearer_token`
+    /// on a bearer-marked router, else in `RouterConfig.api_key`, and the config
+    /// the adapter is called with for that attempt has the router's other key
+    /// slots (`api_key`, `api_key_env`) empty. The tenant-aware consumer resolves
+    /// the caller's key and fills this per request, so the engine stays
+    /// tenant-agnostic. Redacted in `Debug`.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub credentials: HashMap<String, String>,
+    /// What to do for a candidate whose router has no entry in `credentials`
+    /// (gh#240). The default keeps the pre-gh#240 behaviour: the router's own
+    /// credential serves the attempt.
+    #[serde(
+        default,
+        skip_serializing_if = "CredentialPolicy::is_operator_fallback"
+    )]
+    pub credential_policy: CredentialPolicy,
     /// Per-request provider-routing preferences (SP-ROUTE-1). `None` ⇒ the
     /// default strategy; the wire format is byte-identical to before this slice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -720,6 +798,117 @@ pub struct InferenceRequest {
     /// router. Streaming attempts are not bounded by this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Attribution for the recorded inference-call ledger row (gh#208):
+    /// the session this call belongs to, when the caller groups calls into
+    /// one. The engine copies it onto every terminal row it records (success
+    /// or failure) and onto streamed rows, so
+    /// `GatewayStore::get_inference_calls_by_session` can return them. `None`
+    /// ⇒ unattributed; the row is recorded with `session_id: None` and the
+    /// session-keyed read never returns it. Absent on the wire ⇒ `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<Uuid>,
+    /// Attribution for the recorded ledger row (gh#208): the project this
+    /// call belongs to. Copied onto every terminal row like
+    /// [`Self::session_id`]; `None` ⇒ unattributed. Absent on the wire ⇒
+    /// `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<Uuid>,
+}
+
+impl InferenceRequest {
+    /// Inherit `request`'s per-caller credentials and credential policy
+    /// (gh#240 S8), and nothing else: compound paths (addressed consensus
+    /// legs) present the caller's credential, while `auth`, `budget`,
+    /// `session_id`, `project_id`, `correlation_id`, `timeout_ms` and
+    /// `routing` stay this request's own.
+    pub fn inherit_caller_credentials(&mut self, request: &InferenceRequest) {
+        self.credentials = request.credentials.clone();
+        self.credential_policy = request.credential_policy;
+    }
+}
+
+/// Manual `Serialize` (gh#240 S6): mirrors the derive's output exactly —
+/// same field order, same `skip_serializing_if` conditions — with one
+/// refusal: a request carrying per-request credentials cannot be serialized
+/// at all. Credentials are bearer secrets; serializing one would put the
+/// secret on a wire, a disk journal, or a metrics payload, and the refusal
+/// is structural (a custom serde error at the `credentials` arm), not a
+/// convention consumers must remember. Deserialization is unchanged, so a
+/// credential-free wire request still loads (`credentials` defaults empty).
+/// `WireRequest` wraps this type, so it refuses identically.
+impl Serialize for InferenceRequest {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::{Error as _, SerializeStruct as _};
+
+        let len = 3
+            + usize::from(self.model.is_some())
+            + usize::from(self.router.is_some())
+            + usize::from(self.chain.is_some())
+            + usize::from(self.budget.is_some())
+            + usize::from(self.auth.is_some())
+            + usize::from(self.panel.is_some())
+            + usize::from(self.consensus.is_some())
+            + usize::from(!self.credentials.is_empty())
+            + usize::from(!self.credential_policy.is_operator_fallback())
+            + usize::from(self.routing.is_some())
+            + usize::from(self.correlation_id.is_some())
+            + usize::from(self.timeout_ms.is_some())
+            + usize::from(self.session_id.is_some())
+            + usize::from(self.project_id.is_some());
+
+        let mut state = serializer.serialize_struct("InferenceRequest", len)?;
+        state.serialize_field("capability", &self.capability)?;
+        if self.model.is_some() {
+            state.serialize_field("model", &self.model)?;
+        }
+        if self.router.is_some() {
+            state.serialize_field("router", &self.router)?;
+        }
+        if self.chain.is_some() {
+            state.serialize_field("chain", &self.chain)?;
+        }
+        state.serialize_field("payload", &self.payload)?;
+        if self.budget.is_some() {
+            state.serialize_field("budget", &self.budget)?;
+        }
+        if self.auth.is_some() {
+            state.serialize_field("auth", &self.auth)?;
+        }
+        if self.panel.is_some() {
+            state.serialize_field("panel", &self.panel)?;
+        }
+        if self.consensus.is_some() {
+            state.serialize_field("consensus", &self.consensus)?;
+        }
+        state.serialize_field("allow_fallback", &self.allow_fallback)?;
+        if !self.credentials.is_empty() {
+            return Err(S::Error::custom(
+                "`credentials` is not serializable: InferenceRequest carries per-request credentials",
+            ));
+        }
+        if !self.credential_policy.is_operator_fallback() {
+            state.serialize_field("credential_policy", &self.credential_policy)?;
+        }
+        if self.routing.is_some() {
+            state.serialize_field("routing", &self.routing)?;
+        }
+        if self.correlation_id.is_some() {
+            state.serialize_field("correlation_id", &self.correlation_id)?;
+        }
+        if self.timeout_ms.is_some() {
+            state.serialize_field("timeout_ms", &self.timeout_ms)?;
+        }
+        if self.session_id.is_some() {
+            state.serialize_field("session_id", &self.session_id)?;
+        }
+        if self.project_id.is_some() {
+            state.serialize_field("project_id", &self.project_id)?;
+        }
+        state.end()
+    }
 }
 
 /// Custom `Debug` that never prints credential secret values — `credentials`
@@ -740,6 +929,8 @@ impl std::fmt::Debug for InferenceRequest {
             .field("routing", &self.routing)
             .field("correlation_id", &self.correlation_id)
             .field("timeout_ms", &self.timeout_ms)
+            .field("session_id", &self.session_id)
+            .field("project_id", &self.project_id)
             .field("allow_fallback", &self.allow_fallback)
             .field(
                 "credentials",
@@ -748,6 +939,7 @@ impl std::fmt::Debug for InferenceRequest {
                     .keys()
                     .collect::<std::collections::BTreeSet<_>>(),
             )
+            .field("credential_policy", &self.credential_policy)
             .finish()
     }
 }
@@ -775,6 +967,13 @@ pub struct InferenceResponse {
     /// Each answer's `confidence` is probability concentration, not correctness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decisions: Option<super::decision::DecisionAnswers>,
+    /// Reranked candidate documents, best first ([`Capability::TextRerank`],
+    /// gh#208). Each entry names the candidate by its input index with the
+    /// model's relevance score. `None` for every non-rerank capability;
+    /// absent from wire JSON written before the field existed (deserializes
+    /// defaulted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reranked: Option<Vec<super::io::RerankedDocument>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -789,6 +988,13 @@ pub struct InferenceResponse {
     pub estimated_cost: Option<CostEstimate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actual_cost: Option<Cost>,
+    /// Normalised finish reason for chat turns (gh#202): lets a non-streaming
+    /// caller tell a complete answer (`stop`) from a token-cap truncation
+    /// (`length`) or a policy stop (`content_filter`). `None` when the
+    /// provider reported no stop token, and absent from wire JSON written
+    /// before the field existed (deserializes defaulted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<FinishReason>,
     pub attempts: Vec<Attempt>,
     /// Why the candidates were tried in the order they were (SP-ROUTE-1 AC10).
     ///
@@ -812,9 +1018,22 @@ pub struct InferenceResponse {
     /// `default` is belt-and-braces — serde already resolves a missing
     /// `Option<T>` field to `None`.
     ///
+    /// Boxed on purpose (gh#208): `RoutingDecision` is 168 B, and an
+    /// `InferenceResponse` rides nested futures (executor drive → loop →
+    /// node → dispatch → gateway) on the current-thread runtime, where every
+    /// byte per response lands on the 2-MiB test-thread stack at thousands
+    /// of nested frames. `Box` keeps the decision off the stack; wire JSON
+    /// is identical.
+    ///
     /// [`ExecutionTrace`]: super::trace::ExecutionTrace
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routing: Option<RoutingDecision>,
+    pub routing: Option<Box<RoutingDecision>>,
+    /// `Some` on every `Ok` returned by `Gateway::execute` (gh#241
+    /// S6b). `None` only on values built outside the engine or
+    /// deserialized from JSON written before this field existed.
+    /// Boxed for the same stack-size reason as `routing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<Box<Attribution>>,
 }
 
 #[derive(Debug, Clone)]
@@ -904,8 +1123,11 @@ pub enum StreamEvent {
     },
     Done {
         model: String,
-        tokens: TokenUsage,
-        cost: f64,
+        /// The finished call's attribution (gh#241 S8): usage, priced
+        /// cost and basis, and the charge — replacing the ambiguous
+        /// zero-means-unknown `tokens`/`cost` scalars. Boxed to match
+        /// the `InferenceResponse::routing` precedent.
+        attribution: Box<Attribution>,
         /// Why these candidates came out in this order — the same
         /// [`RoutingDecision`] `execute` puts on [`InferenceResponse::routing`].
         /// `None` when no strategy ordered anything (a tier-1 direct request).
@@ -923,6 +1145,12 @@ pub enum StreamEvent {
         /// `None` for every other error (plain provider failure, mid-stream
         /// fault, terminal all-gated needing human action).
         resume_after: Option<chrono::DateTime<chrono::Utc>>,
+        /// The failed call's attribution (gh#241 S9), mirroring
+        /// [`GatewayError::attribution()`](crate::types::error::GatewayError::attribution):
+        /// `Some` exactly when a failed ledger row was built for this
+        /// call; `None` when no attempt was made (gate rejection,
+        /// no candidates) — never a fabricated zero.
+        attribution: Option<Box<Attribution>>,
     },
 }
 
@@ -948,6 +1176,8 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -955,9 +1185,12 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: HashMap::new(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
         req.credentials
             .insert("openai".to_string(), "sk-super-secret-value".to_string());
@@ -994,6 +1227,8 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -1001,12 +1236,15 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: HashMap::new(),
+            credential_policy: Default::default(),
             routing: Some(RoutingPreferences {
                 sort: Some(SortKey::Latency),
                 ..Default::default()
             }),
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
         let dbg = format!("{req:?}");
         for field in [
@@ -1023,6 +1261,7 @@ mod tests {
             "correlation_id",
             "allow_fallback",
             "credentials",
+            "credential_policy",
         ] {
             // Match on the `debug_struct` separator (`"field: "`), not the bare
             // name — a bare-name match is satisfied by an unrelated field whose
@@ -1038,6 +1277,158 @@ mod tests {
         assert!(
             dbg.contains("Latency"),
             "routing value must be visible: {dbg}"
+        );
+    }
+
+    #[test]
+    fn credential_policy_defaults_to_operator_fallback_and_is_absent_from_the_wire() {
+        let req = InferenceRequest {
+            capability: Capability::TextChat,
+            model: None,
+            router: None,
+            chain: None,
+            payload: Payload::Chat {
+                messages: Vec::new(),
+                system: None,
+                max_tokens: None,
+                temperature: None,
+                tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
+                cacheable: false,
+                thinking: None,
+            },
+            budget: None,
+            auth: None,
+            panel: None,
+            consensus: None,
+            allow_fallback: true,
+            credentials: HashMap::new(),
+            credential_policy: Default::default(),
+            routing: None,
+            correlation_id: None,
+            timeout_ms: None,
+            session_id: None,
+            project_id: None,
+        };
+        assert_eq!(req.credential_policy, CredentialPolicy::OperatorFallback);
+        let wire = serde_json::to_string(&req).unwrap();
+        assert!(
+            !wire.contains("credential_policy"),
+            "the default policy must not change the wire shape: {wire}"
+        );
+        let back: InferenceRequest = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back.credential_policy, CredentialPolicy::OperatorFallback);
+    }
+
+    fn pin_request() -> InferenceRequest {
+        InferenceRequest {
+            capability: Capability::TextChat,
+            model: Some("claude-sonnet".to_string()),
+            router: None,
+            chain: None,
+            payload: Payload::Chat {
+                messages: vec![Message::text(MessageRole::User, "Hello")],
+                system: Some("You are helpful.".to_string()),
+                max_tokens: Some(1024),
+                temperature: Some(0.7),
+                tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
+                cacheable: false,
+                thinking: None,
+            },
+            budget: Some(1.0),
+            auth: None,
+            panel: None,
+            consensus: None,
+            allow_fallback: true,
+            credentials: Default::default(),
+            credential_policy: Default::default(),
+            routing: None,
+            correlation_id: None,
+            timeout_ms: None,
+            session_id: None,
+            project_id: None,
+        }
+    }
+
+    #[test]
+    fn serializing_a_request_with_credentials_is_refused() {
+        let mut request = pin_request();
+        request
+            .credentials
+            .insert("openai".to_string(), "sk-live-secret-value".to_string());
+        let err = serde_json::to_string(&request).expect_err("credentials refuse serialization");
+        assert!(
+            err.to_string()
+                .contains("`credentials` is not serializable: InferenceRequest carries per-request credentials"),
+            "refusal names the reason: {err}"
+        );
+        assert!(
+            !err.to_string().contains("sk-live-secret-value"),
+            "the refusal never echoes the credential: {err}"
+        );
+    }
+
+    #[test]
+    fn serializing_a_request_without_credentials_is_unchanged() {
+        let wire = serde_json::to_string(&pin_request()).unwrap();
+        assert_eq!(
+            wire,
+            r#"{"capability":"text_chat","model":"claude-sonnet","payload":{"type":"chat","messages":[{"role":"user","content":{"type":"text","text":"Hello"}}],"system":"You are helpful.","max_tokens":1024,"temperature":0.7},"budget":1.0,"allow_fallback":true}"#,
+            "the manual Serialize impl mirrors the derive output byte for byte"
+        );
+    }
+
+    #[test]
+    fn inherit_caller_credentials_copies_credentials_and_policy_and_nothing_else() {
+        let mut source = pin_request();
+        source
+            .credentials
+            .insert("openai".to_string(), "sk-live-secret-value".to_string());
+        source.credential_policy = CredentialPolicy::CallerOnly;
+        source.budget = Some(9.0);
+        source.timeout_ms = Some(1234);
+        source.correlation_id = Some("corr-source".to_string());
+        source.session_id = Some(uuid::Uuid::new_v4());
+        source.project_id = Some(uuid::Uuid::new_v4());
+
+        let mut target = pin_request();
+        target.budget = Some(1.0);
+        target.timeout_ms = None;
+        target.correlation_id = Some("corr-target".to_string());
+        let (budget, correlation) = (target.budget, target.correlation_id.clone());
+
+        target.inherit_caller_credentials(&source);
+
+        assert_eq!(target.credentials, source.credentials);
+        assert_eq!(target.credential_policy, CredentialPolicy::CallerOnly);
+        // Nothing else is inherited.
+        assert_eq!(target.budget, budget);
+        assert_eq!(target.timeout_ms, None);
+        assert_eq!(target.correlation_id, correlation);
+        assert_eq!(target.session_id, None);
+        assert_eq!(target.project_id, None);
+        assert!(target.auth.is_none(), "auth is not inherited");
+        assert_eq!(target.routing, None);
+    }
+
+    #[test]
+    fn serializing_a_caller_only_request_without_credentials_is_unimpeded() {
+        let mut request = pin_request();
+        request.credential_policy = CredentialPolicy::CallerOnly;
+        let wire =
+            serde_json::to_string(&request).expect("no credentials: policy alone serializes");
+        assert!(
+            wire.contains(r#""credential_policy":"caller_only""#),
+            "the policy travels without credentials: {wire}"
         );
     }
 
@@ -1059,6 +1450,8 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: Some(1.0),
             auth: None,
@@ -1066,9 +1459,12 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1105,9 +1501,12 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1123,8 +1522,74 @@ mod tests {
     }
 
     #[test]
+    fn rerank_request_serde() {
+        let request = InferenceRequest {
+            capability: Capability::TextRerank,
+            model: None,
+            router: None,
+            chain: None,
+            payload: Payload::Rerank {
+                query: "cats".to_string(),
+                documents: vec!["dogs".to_string(), "cats".to_string()],
+                top_n: Some(1),
+            },
+            budget: None,
+            auth: None,
+            panel: None,
+            consensus: None,
+            allow_fallback: true,
+            credentials: Default::default(),
+            credential_policy: Default::default(),
+            routing: None,
+            correlation_id: None,
+            timeout_ms: None,
+            session_id: None,
+            project_id: None,
+        };
+
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains(r#""type":"rerank""#));
+
+        let deserialized: InferenceRequest = serde_json::from_str(&json).unwrap();
+        if let Payload::Rerank {
+            query,
+            documents,
+            top_n,
+        } = &deserialized.payload
+        {
+            assert_eq!(query, "cats");
+            assert_eq!(documents.len(), 2);
+            assert_eq!(*top_n, Some(1));
+        } else {
+            panic!("Expected Rerank payload");
+        }
+    }
+
+    #[test]
+    fn response_deserializes_without_finish_reason() {
+        // Wire JSON written before `finish_reason` existed must still
+        // deserialize, with the new field defaulted to `None`.
+        let json = r#"{"success":true,"content":"hi","attempts":[]}"#;
+        let deserialized: InferenceResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(deserialized.finish_reason, None);
+    }
+
+    #[test]
+    fn response_round_trips_finish_reason() {
+        let json = r#"{"success":true,"content":"hi","attempts":[],"finish_reason":"length"}"#;
+        let deserialized: InferenceResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            deserialized.finish_reason,
+            Some(crate::types::io::FinishReason::Length)
+        );
+        let reserialized = serde_json::to_string(&deserialized).unwrap();
+        assert!(reserialized.contains(r#""finish_reason":"length""#));
+    }
+
+    #[test]
     fn response_with_attempts() {
         let response = InferenceResponse {
+            attribution: None,
             success: true,
             content: Some("Hello!".to_string()),
             embeddings: None,
@@ -1133,15 +1598,20 @@ mod tests {
             images: None,
             videos: None,
             decisions: None,
+            reranked: None,
             model: Some("claude-sonnet".to_string()),
             usage: Some(TokenUsage {
                 input_tokens: 10,
                 output_tokens: 5,
                 total_tokens: 15,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
             tool_calls: Vec::new(),
             estimated_cost: None,
             actual_cost: None,
+            finish_reason: None,
             attempts: vec![],
             routing: None,
         };
@@ -1152,6 +1622,47 @@ mod tests {
         assert!(deserialized.success);
         assert_eq!(deserialized.content, Some("Hello!".to_string()));
         assert!(deserialized.attempts.is_empty());
+    }
+
+    fn bare_response() -> InferenceResponse {
+        InferenceResponse {
+            success: true,
+            content: None,
+            embeddings: None,
+            transcription: None,
+            audio: None,
+            images: None,
+            videos: None,
+            decisions: None,
+            reranked: None,
+            model: None,
+            usage: None,
+            tool_calls: Vec::new(),
+            estimated_cost: None,
+            actual_cost: None,
+            finish_reason: None,
+            attempts: Vec::new(),
+            routing: None,
+            attribution: None,
+        }
+    }
+
+    #[test]
+    fn a_response_without_attribution_serialises_as_before() {
+        let value = serde_json::to_value(bare_response()).expect("serialises");
+        assert!(
+            value.get("attribution").is_none(),
+            "no attribution key when absent: {value}"
+        );
+    }
+
+    #[test]
+    fn a_response_written_before_attribution_still_deserialises() {
+        let mut value = serde_json::to_value(bare_response()).expect("serialises");
+        value.as_object_mut().expect("object").remove("attribution");
+        let back: InferenceResponse =
+            serde_json::from_value(value).expect("pre-attribution JSON deserialises");
+        assert!(back.attribution.is_none());
     }
 
     /// A POPULATED routing decision survives the response's serde round-trip.
@@ -1187,6 +1698,7 @@ mod tests {
             ],
         };
         let response = InferenceResponse {
+            attribution: None,
             success: true,
             content: Some("Hello!".to_string()),
             embeddings: None,
@@ -1195,20 +1707,22 @@ mod tests {
             images: None,
             videos: None,
             decisions: None,
+            reranked: None,
             model: None,
             usage: None,
             tool_calls: Vec::new(),
             estimated_cost: None,
             actual_cost: None,
+            finish_reason: None,
             attempts: vec![],
-            routing: Some(decision.clone()),
+            routing: Some(Box::new(decision.clone())),
         };
 
         let json = serde_json::to_string(&response).unwrap();
         let deserialized: InferenceResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(
-            deserialized.routing,
-            Some(decision),
+            deserialized.routing.as_deref(),
+            Some(&decision),
             "a whole-value comparison: a per-field check would let the two \
              `Option<f64>`s collapse into each other unnoticed"
         );
@@ -1393,6 +1907,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         let json = serde_json::to_value(&payload).unwrap();
         assert!(json.get("tools").is_none(), "empty tools should be omitted");
@@ -1415,9 +1931,108 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["tools"][0]["name"], "ping");
+    }
+
+    #[test]
+    fn chat_payload_deserializes_without_cache_thinking() {
+        // Pre-#203 wire JSON has no cacheable/thinking fields; they must
+        // default (false / None) rather than fail.
+        let json = r#"{"type":"chat","messages":[]}"#;
+        let payload: Payload = serde_json::from_str(json).unwrap();
+        let Payload::Chat {
+            cacheable,
+            thinking,
+            ..
+        } = payload
+        else {
+            panic!("expected chat payload");
+        };
+        assert!(!cacheable);
+        assert_eq!(thinking, None);
+    }
+
+    #[test]
+    fn chat_payload_cache_thinking_roundtrips() {
+        let payload = Payload::Chat {
+            messages: vec![Message::text(MessageRole::User, "hi")],
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: true,
+            thinking: Some(ThinkingConfig::Budget {
+                budget_tokens: 4096,
+            }),
+        };
+        let json = serde_json::to_value(&payload).unwrap();
+        assert_eq!(json["cacheable"], true);
+        assert_eq!(json["thinking"]["type"], "budget");
+        assert_eq!(json["thinking"]["budget_tokens"], 4096);
+        let back: Payload = serde_json::from_value(json).unwrap();
+        let Payload::Chat {
+            cacheable,
+            thinking,
+            ..
+        } = back
+        else {
+            panic!("expected chat payload");
+        };
+        assert!(cacheable);
+        assert_eq!(
+            thinking,
+            Some(ThinkingConfig::Budget {
+                budget_tokens: 4096
+            })
+        );
+    }
+
+    #[test]
+    fn thinking_effort_roundtrips() {
+        let cfg = ThinkingConfig::Effort {
+            effort: ReasoningEffort::High,
+        };
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["type"], "effort");
+        assert_eq!(json["effort"], "high");
+        let back: ThinkingConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn chat_payload_cache_thinking_omitted_when_unset() {
+        let payload = Payload::Chat {
+            messages: vec![Message::text(MessageRole::User, "hi")],
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        };
+        let json = serde_json::to_value(&payload).unwrap();
+        assert!(
+            json.get("cacheable").is_none(),
+            "unset cacheable should be omitted"
+        );
+        assert!(
+            json.get("thinking").is_none(),
+            "unset thinking should be omitted"
+        );
     }
 
     #[test]
@@ -1439,9 +2054,12 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1481,9 +2099,12 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1528,6 +2149,7 @@ mod tests {
     #[test]
     fn response_with_transcription_serde() {
         let response = InferenceResponse {
+            attribution: None,
             success: true,
             content: None,
             embeddings: None,
@@ -1536,11 +2158,13 @@ mod tests {
             images: None,
             videos: None,
             decisions: None,
+            reranked: None,
             model: Some("whisper-1".to_string()),
             usage: None,
             tool_calls: Vec::new(),
             estimated_cost: None,
             actual_cost: None,
+            finish_reason: None,
             attempts: vec![],
             routing: None,
         };
@@ -1557,6 +2181,7 @@ mod tests {
     fn response_with_audio_serde() {
         let audio_bytes = vec![0xFF, 0xFB, 0x90, 0x00];
         let response = InferenceResponse {
+            attribution: None,
             success: true,
             content: None,
             embeddings: None,
@@ -1565,11 +2190,13 @@ mod tests {
             images: None,
             videos: None,
             decisions: None,
+            reranked: None,
             model: Some("tts-1".to_string()),
             usage: None,
             tool_calls: Vec::new(),
             estimated_cost: None,
             actual_cost: None,
+            finish_reason: None,
             attempts: vec![],
             routing: None,
         };
@@ -1603,9 +2230,12 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1656,6 +2286,7 @@ mod tests {
     #[test]
     fn response_with_images_serde() {
         let response = InferenceResponse {
+            attribution: None,
             success: true,
             content: None,
             embeddings: None,
@@ -1668,11 +2299,13 @@ mod tests {
             }]),
             videos: None,
             decisions: None,
+            reranked: None,
             model: Some("dall-e-3".to_string()),
             usage: None,
             tool_calls: Vec::new(),
             estimated_cost: None,
             actual_cost: None,
+            finish_reason: None,
             attempts: vec![],
             routing: None,
         };
@@ -1732,9 +2365,12 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1784,6 +2420,7 @@ mod tests {
     #[test]
     fn response_with_videos_serde() {
         let response = InferenceResponse {
+            attribution: None,
             success: true,
             content: None,
             embeddings: None,
@@ -1795,11 +2432,13 @@ mod tests {
                 duration_secs: Some(5.0),
             }]),
             decisions: None,
+            reranked: None,
             model: Some("video-gen-1".to_string()),
             usage: None,
             tool_calls: Vec::new(),
             estimated_cost: None,
             actual_cost: None,
+            finish_reason: None,
             attempts: vec![],
             routing: None,
         };
@@ -1949,6 +2588,9 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 5,
                 total_tokens: 15,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
             tool_calls: Vec::new(),
         };
@@ -1969,14 +2611,27 @@ mod tests {
 
         let event = StreamEvent::Done {
             model: "m".to_string(),
-            tokens: TokenUsage::default(),
-            cost: 0.01,
+            attribution: Box::new(Attribution {
+                call_id: uuid::Uuid::new_v4(),
+                router: "r".to_string(),
+                model: "m".to_string(),
+                api_model_id: "m".to_string(),
+                usage: None,
+                cost: None,
+                cost_basis: crate::types::cost::CostBasis::Unpriced,
+                cost_estimated: None,
+                charged_usd_micros: 0,
+                credential_source: None,
+            }),
             routing: None,
         };
         match event {
-            StreamEvent::Done { model, cost, .. } => {
+            StreamEvent::Done {
+                model, attribution, ..
+            } => {
                 assert_eq!(model, "m");
-                assert!((cost - 0.01).abs() < f64::EPSILON);
+                assert_eq!(attribution.model, "m");
+                assert!(attribution.cost.is_none());
             }
             _ => panic!("wrong variant"),
         }
@@ -2004,6 +2659,7 @@ mod tests {
             code: "500".into(),
             message: "fail".into(),
             resume_after: None,
+            attribution: None,
         };
         match event {
             StreamEvent::Error { code, message, .. } => {
@@ -2061,6 +2717,7 @@ mod tests {
         let ctx = AuthContext {
             subject_id: id,
             tier: Some("pro".into()),
+            caller: None,
         };
         let json = serde_json::to_string(&ctx).unwrap();
         let back: AuthContext = serde_json::from_str(&json).unwrap();
@@ -2071,6 +2728,30 @@ mod tests {
         let back2: AuthContext =
             serde_json::from_str(&format!("{{\"subject_id\":\"{id}\"}}")).unwrap();
         assert!(back2.tier.is_none());
+
+        // gh#241 S16: without a caller the field is absent from the
+        // wire shape entirely (byte-identical to pre-S16); with one,
+        // id and limits round-trip.
+        assert!(!json.contains("caller"), "no caller key when unset: {json}");
+        let caller_id = Uuid::new_v4();
+        let with_caller = AuthContext {
+            subject_id: id,
+            tier: None,
+            caller: Some(CallerCaps {
+                id: caller_id,
+                limits: vec![crate::types::config::QuotaLimit {
+                    unit: crate::types::config::MeterUnit::Requests,
+                    window: crate::types::config::Window::Day,
+                    limit: 3,
+                }],
+            }),
+        };
+        let json = serde_json::to_string(&with_caller).unwrap();
+        let back: AuthContext = serde_json::from_str(&json).unwrap();
+        let caller = back.caller.expect("caller round-trips");
+        assert_eq!(caller.id, caller_id);
+        assert_eq!(caller.limits.len(), 1);
+        assert_eq!(caller.limits[0].limit, 3);
     }
 
     #[test]
@@ -2091,9 +2772,12 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("\"auth\""));
@@ -2163,6 +2847,8 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -2170,9 +2856,12 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("routing"), "absent ⇒ no key: {json}");

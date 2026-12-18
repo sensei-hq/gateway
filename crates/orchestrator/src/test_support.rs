@@ -6,6 +6,7 @@
 //! doubles (torii's cross-process e2e).
 
 use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -16,13 +17,15 @@ use gateway::adapters::capability::{ChatModel, DecisionModel, Model};
 use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
 use kernel::types::capability::Capability;
 use kernel::types::config::{
-    ChainEntry, FallbackChainConfig, GatewayConfig, ModelConfig, RouterConfig,
+    ChainEntry, FallbackChainConfig, FallbackTrigger, GatewayConfig, ModelConfig, RouterConfig,
 };
 use kernel::types::cost::TokenUsage;
 use kernel::types::decision::{DecisionAnswer, DecisionAnswers};
 use kernel::types::error::GatewayError;
 use kernel::types::io::{ChatRequest, ChatResponse, DecisionRequest, DecisionResponse};
-use kernel::types::request::{InferenceRequest, Message, MessageRole, Payload, ToolCall};
+use kernel::types::request::{
+    InferenceRequest, Message, MessageRole, Payload, StreamChunk, ToolCall,
+};
 use orchestrator_core::Clock;
 
 /// One recorded gateway call: the resolved model id the adapter was dispatched
@@ -82,6 +85,7 @@ impl ChatModel for PromptRecordingAdapter {
             tool_calls: Vec::new(),
             usage: None,
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -153,6 +157,7 @@ impl ChatModel for RecordingAdapter {
             tool_calls: Vec::new(),
             usage: None,
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -232,6 +237,7 @@ fn single_chain_config_with_output_limit(max_output_tokens: u32) -> GatewayConfi
     routers.insert(
         "r".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -354,6 +360,7 @@ pub fn two_window_chain_config() -> GatewayConfig {
     routers.insert(
         "r".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -565,8 +572,47 @@ async fn price_single_chain_full(
             output_per_1k,
             per_request,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         });
     }
+    gateway.update_config(config).await;
+}
+
+/// AG-8 #155: chain `\"c\"` becomes `[\"m\" (priority 1), \"m2\" (priority 2)]`,
+/// `\"m\"` priced at `out_first / 1k` output and `\"m2\"` at `out_second / 1k`.
+/// Priority 1 serves by default, so a selected-candidate clamp prices at
+/// `out_first` where a worst-case clamp priced at `max(out_first, out_second)`.
+pub async fn price_chain_with_second_model(
+    gateway: &Gateway,
+    input_per_1k: f64,
+    out_first: f64,
+    out_second: f64,
+) {
+    let mut config = single_chain_config();
+    let mut m2 = config.models.get("m").unwrap().clone();
+    m2.id = "m2".into();
+    config.models.insert("m2".into(), m2);
+    for (id, out) in [("m", out_first), ("m2", out_second)] {
+        config.models.get_mut(id).unwrap().pricing = Some(kernel::types::config::ModelPricing {
+            input_per_1k,
+            output_per_1k: out,
+            per_request: None,
+            cached_input_per_1k: None,
+            cache_write_per_1k: None,
+        });
+    }
+    config
+        .chains
+        .get_mut("c")
+        .unwrap()
+        .models
+        .push(kernel::types::config::ChainEntry {
+            model: "m2".into(),
+            router: Some("r".into()),
+            api_model_id: None,
+            priority: 2,
+            plane: Default::default(),
+        });
     gateway.update_config(config).await;
 }
 
@@ -673,6 +719,9 @@ pub async fn decision_gateway(choice: &str) -> (Gateway, DecisionLog) {
                 input_tokens: 70,
                 output_tokens: 0,
                 total_tokens: 70,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
         }))
         .await;
@@ -691,6 +740,7 @@ fn single_decision_chain_config() -> GatewayConfig {
     routers.insert(
         "d".to_string(),
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -784,9 +834,94 @@ impl ChatModel for MeteredAdapter {
             tool_calls: Vec::new(),
             usage: self.usage.clone(),
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }
+
+    async fn chat_stream(
+        &self,
+        _cfg: &RouterConfig,
+        req: &ChatRequest,
+    ) -> Result<
+        Pin<Box<dyn futures::Stream<Item = Result<StreamChunk, GatewayError>> + Send>>,
+        GatewayError,
+    > {
+        let prompt = req
+            .messages
+            .first()
+            .map(|m| m.as_text().to_string())
+            .unwrap_or_default();
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((req.model.clone(), prompt));
+        let usage = self.usage.clone();
+        let chunks: Vec<Result<StreamChunk, GatewayError>> = vec![
+            Ok(StreamChunk {
+                content: "canned-response".to_string(),
+                finish_reason: None,
+                usage: None,
+                tool_calls: Vec::new(),
+            }),
+            Ok(StreamChunk {
+                content: String::new(),
+                finish_reason: Some("stop".to_string()),
+                usage,
+                tool_calls: Vec::new(),
+            }),
+        ];
+        Ok(Box::pin(futures::stream::iter(chunks)))
+    }
+}
+
+/// Adapter double whose stream fails at setup with a timed rate
+/// limit (gh#241 S9): the exhausted stream reports `all_gated`.
+struct RateLimitedStreamAdapter;
+
+impl Model for RateLimitedStreamAdapter {
+    fn id(&self) -> &str {
+        "r"
+    }
+}
+
+#[async_trait]
+impl ChatModel for RateLimitedStreamAdapter {
+    async fn chat(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &ChatRequest,
+    ) -> Result<ChatResponse, GatewayError> {
+        unreachable!("streaming only")
+    }
+
+    async fn chat_stream(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &ChatRequest,
+    ) -> Result<
+        Pin<Box<dyn futures::Stream<Item = Result<StreamChunk, GatewayError>> + Send>>,
+        GatewayError,
+    > {
+        Err(GatewayError::RateLimit {
+            adapter: "r".to_string(),
+            retry_after_ms: Some(60_000),
+        })
+    }
+}
+
+/// A gateway on chain `"c"` whose adapter fails every stream at setup
+/// with a timed rate limit (gh#241 S9).
+pub async fn failing_stream_gateway() -> Gateway {
+    let adapters = AdapterRegistry::new();
+    adapters
+        .register_chat(Arc::new(RateLimitedStreamAdapter))
+        .await;
+    Gateway::new(
+        single_chain_config(),
+        adapters,
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
 }
 
 /// A gateway on chain `"c"` whose adapter always succeeds and reports `usage` on
@@ -855,6 +990,7 @@ impl ChatModel for LatencyMeteredAdapter {
             tool_calls: Vec::new(),
             usage: self.usage.clone(),
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -1032,6 +1168,8 @@ impl ChatModel for ClampObservingAdapter {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: req.cacheable,
+                thinking: req.thinking.clone(),
             }),
         );
         if req.max_tokens.is_some_and(|m| m > self.max_output) {
@@ -1056,8 +1194,12 @@ impl ChatModel for ClampObservingAdapter {
                 input_tokens: self.input_tokens,
                 output_tokens,
                 total_tokens: self.input_tokens.saturating_add(output_tokens),
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -1202,6 +1344,9 @@ impl gateway::adapters::capability::EmbedModel for MeteredEmbedAdapter {
                 input_tokens: self.total_tokens,
                 output_tokens: 0,
                 total_tokens: self.total_tokens,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
             degraded: false,
         })
@@ -1281,6 +1426,8 @@ impl ChatModel for ScriptedAdapter {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: req.cacheable,
+                thinking: req.thinking.clone(),
             }),
         );
         self.tool_names
@@ -1301,6 +1448,104 @@ impl ChatModel for ScriptedAdapter {
             message: "script exhausted".into(),
             status: Some(500),
         })
+    }
+
+    /// Streaming twin of [`chat`](Self::chat): pops the SAME script queue, so a
+    /// streamed run and a unary run over one script dispatch identical content.
+    /// Text is split at a char-boundary midpoint into two chunks (proving several
+    /// chunks concatenate to the unary body); a tool-call turn arrives as one
+    /// terminal chunk carrying the calls and the finish reason, as adapters do.
+    async fn chat_stream(
+        &self,
+        _cfg: &RouterConfig,
+        req: &ChatRequest,
+    ) -> Result<
+        Pin<Box<dyn futures::Stream<Item = Result<StreamChunk, GatewayError>> + Send>>,
+        GatewayError,
+    > {
+        let prompt = req
+            .messages
+            .first()
+            .map(|m| m.as_text().to_string())
+            .unwrap_or_default();
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((req.model.clone(), prompt));
+        self.ests.lock().unwrap_or_else(|e| e.into_inner()).push(
+            gateway::estimate_input_tokens_pessimistic(&kernel::types::request::Payload::Chat {
+                messages: req.messages.clone(),
+                system: req.system.clone(),
+                max_tokens: req.max_tokens,
+                temperature: req.temperature,
+                tools: req.tools.clone(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
+                cacheable: req.cacheable,
+                thinking: req.thinking.clone(),
+            }),
+        );
+        self.tool_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(req.tools.iter().map(|t| t.name.clone()).collect());
+        self.systems
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(req.system.clone());
+        let resp = self
+            .script
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .ok_or_else(|| GatewayError::ProviderError {
+                adapter: "r".into(),
+                message: "script exhausted".into(),
+                status: Some(500),
+            })?;
+        let text = resp.content.unwrap_or_default();
+        let finish = resp.finish_reason.map(|f| f.as_str().to_string());
+        let mut chunks: Vec<Result<StreamChunk, GatewayError>> = Vec::new();
+        if resp.tool_calls.is_empty() && text.is_empty() {
+            chunks.push(Ok(StreamChunk {
+                content: String::new(),
+                finish_reason: finish,
+                usage: None,
+                tool_calls: Vec::new(),
+            }));
+        } else if text.is_empty() {
+            chunks.push(Ok(StreamChunk {
+                content: String::new(),
+                finish_reason: finish,
+                usage: None,
+                tool_calls: resp.tool_calls,
+            }));
+        } else {
+            let mid = text.len() / 2;
+            let split = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(text.len()))
+                .find(|&i| i >= mid)
+                .unwrap_or(text.len());
+            let (head, tail) = text.split_at(split);
+            chunks.push(Ok(StreamChunk {
+                content: head.to_string(),
+                finish_reason: None,
+                usage: None,
+                tool_calls: Vec::new(),
+            }));
+            chunks.push(Ok(StreamChunk {
+                content: tail.to_string(),
+                finish_reason: finish,
+                usage: None,
+                tool_calls: resp.tool_calls,
+            }));
+        }
+        Ok(Box::pin(futures::stream::iter(chunks)))
     }
 }
 
@@ -1347,9 +1592,185 @@ impl ChatModel for ContentGatedAdapter {
             tool_calls: Vec::new(),
             usage: None,
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }
+}
+
+/// Chat adapter that fails its FIRST dispatch with a recoverable rate limit and
+/// succeeds after — a two-candidate fallover seen from inside one router. The
+/// chain orders `fable` at priority 1 and `opus` at priority 2; the walk is
+/// sequential, so call order IS candidate order and no model-keying is needed.
+/// The success body is `"from opus"` on both dispatch shapes.
+pub struct FalloverAdapter {
+    calls: CallLog,
+}
+
+impl Model for FalloverAdapter {
+    fn id(&self) -> &str {
+        "r"
+    }
+}
+
+/// Whether this dispatch is the first of the walk (the `fable` attempt).
+fn is_first(calls: &CallLog, prompt: &str) -> bool {
+    let mut guard = calls.lock().unwrap_or_else(|e| e.into_inner());
+    guard.push((None, prompt.to_string()));
+    guard.len() == 1
+}
+
+fn rate_limited() -> GatewayError {
+    GatewayError::RateLimit {
+        adapter: "r".into(),
+        retry_after_ms: None,
+    }
+}
+
+#[async_trait]
+impl ChatModel for FalloverAdapter {
+    async fn chat(
+        &self,
+        _cfg: &RouterConfig,
+        req: &ChatRequest,
+    ) -> Result<ChatResponse, GatewayError> {
+        let prompt = req
+            .messages
+            .first()
+            .map(|m| m.as_text().to_string())
+            .unwrap_or_default();
+        if is_first(&self.calls, &prompt) {
+            return Err(rate_limited());
+        }
+        Ok(ChatResponse {
+            content: Some("from opus".into()),
+            tool_calls: Vec::new(),
+            usage: None,
+            model: None,
+            finish_reason: Some(kernel::types::io::FinishReason::Stop),
+            degraded: false,
+        })
+    }
+
+    async fn chat_stream(
+        &self,
+        _cfg: &RouterConfig,
+        req: &ChatRequest,
+    ) -> Result<
+        Pin<Box<dyn futures::Stream<Item = Result<StreamChunk, GatewayError>> + Send>>,
+        GatewayError,
+    > {
+        let prompt = req
+            .messages
+            .first()
+            .map(|m| m.as_text().to_string())
+            .unwrap_or_default();
+        if is_first(&self.calls, &prompt) {
+            return Err(rate_limited());
+        }
+        Ok(Box::pin(futures::stream::iter(vec![
+            Ok(StreamChunk {
+                content: "from ".into(),
+                finish_reason: None,
+                usage: None,
+                tool_calls: Vec::new(),
+            }),
+            Ok(StreamChunk {
+                content: "opus".into(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+                tool_calls: Vec::new(),
+            }),
+        ])))
+    }
+}
+
+/// A gateway on chain `"c"`: `fable` (priority 1) then `opus` (priority 2),
+/// rate-limit falls over. The #205 fallover fixture — both the unary
+/// (`execute`) and streamed (`execute_stream`) walks see the same two attempts.
+pub async fn fallover_gateway() -> (Gateway, CallLog) {
+    let calls: CallLog = Arc::new(Mutex::new(Vec::new()));
+    let adapters = AdapterRegistry::new();
+    adapters
+        .register_chat(Arc::new(FalloverAdapter {
+            calls: calls.clone(),
+        }))
+        .await;
+    let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
+    let mut routers = HashMap::new();
+    routers.insert(
+        "r".to_string(),
+        RouterConfig {
+            adapter: None,
+            url: "http://localhost".to_string(),
+            api_key_env: None,
+            api_key: None,
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: None,
+            headers: HashMap::new(),
+        },
+    );
+    let mut models = HashMap::new();
+    for id in ["fable", "opus"] {
+        models.insert(
+            id.to_string(),
+            ModelConfig {
+                id: id.to_string(),
+                api_model_id: None,
+                provider: "r".to_string(),
+                family: None,
+                capabilities: vec![Capability::TextChat],
+                context_window: FIXTURE_CONTEXT_WINDOW,
+                max_output_tokens: FIXTURE_MAX_OUTPUT_TOKENS,
+                pricing: None,
+                catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
+            },
+        );
+    }
+    let mut chains = HashMap::new();
+    chains.insert(
+        "c".to_string(),
+        FallbackChainConfig {
+            id: "c".to_string(),
+            capability: Capability::TextChat,
+            models: vec![
+                ChainEntry {
+                    model: "fable".to_string(),
+                    router: Some("r".to_string()),
+                    api_model_id: None,
+                    priority: 1,
+                    plane: Default::default(),
+                },
+                ChainEntry {
+                    model: "opus".to_string(),
+                    router: Some("r".to_string()),
+                    api_model_id: None,
+                    priority: 2,
+                    plane: Default::default(),
+                },
+            ],
+            fallback_triggers: vec![FallbackTrigger::RateLimit],
+        },
+    );
+    (
+        Gateway::new(
+            GatewayConfig {
+                routers,
+                models,
+                chains,
+                constraints: Default::default(),
+                panels: Default::default(),
+                consensus: Default::default(),
+            },
+            adapters,
+            cb,
+        ),
+        calls,
+    )
 }
 
 /// A gateway on chain `"c"` whose adapter fails any request whose prompt
@@ -1449,6 +1870,7 @@ pub fn tool_call_response(id: &str, name: &str, arguments: &str) -> ChatResponse
         }],
         usage: None,
         model: Some("m".into()),
+        finish_reason: Some(kernel::types::io::FinishReason::ToolCalls),
         degraded: false,
     }
 }
@@ -1460,6 +1882,19 @@ pub fn final_response(text: &str) -> ChatResponse {
         tool_calls: Vec::new(),
         usage: None,
         model: Some("m".into()),
+        finish_reason: Some(kernel::types::io::FinishReason::Stop),
+        degraded: false,
+    }
+}
+
+/// Convenience: a `ChatResponse` truncated at the token cap (`length`).
+pub fn truncated_response(text: &str) -> ChatResponse {
+    ChatResponse {
+        content: Some(text.into()),
+        tool_calls: Vec::new(),
+        usage: None,
+        model: Some("m".into()),
+        finish_reason: Some(kernel::types::io::FinishReason::Length),
         degraded: false,
     }
 }
@@ -1503,6 +1938,7 @@ impl ChatModel for LocalOllamaAdapter {
             // `None` ⇒ the engine records the selected candidate's id on the
             // response, which is the fallover proof the e2e asserts on.
             model: None,
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -1582,6 +2018,7 @@ impl ChatModel for ToolEmittingOllamaAdapter {
                     }],
                     usage: None,
                     model: None,
+                    finish_reason: Some(kernel::types::io::FinishReason::ToolCalls),
                     degraded: false,
                 })
             }
@@ -1590,6 +2027,7 @@ impl ChatModel for ToolEmittingOllamaAdapter {
                 tool_calls: Vec::new(),
                 usage: None,
                 model: None,
+                finish_reason: None,
                 degraded: false,
             }),
         }
@@ -1645,6 +2083,7 @@ impl ChatModel for EchoSystemAdapter {
             tool_calls: Vec::new(),
             usage: None,
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -1728,6 +2167,8 @@ pub async fn gated_gateway() -> Gateway {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -1735,9 +2176,12 @@ pub async fn gated_gateway() -> Gateway {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         })
         .await;
     gw
@@ -1784,6 +2228,8 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -1791,9 +2237,12 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         }
     }
 

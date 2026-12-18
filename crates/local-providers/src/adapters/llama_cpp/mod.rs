@@ -54,8 +54,9 @@ use async_trait::async_trait;
 use futures::Stream;
 use kernel::registry::{ModelEntry, ModelSource};
 use kernel::types::config::RouterConfig;
+use kernel::types::cost::TokenUsage;
 use kernel::types::error::GatewayError;
-use kernel::types::io::{ChatRequest, ChatResponse};
+use kernel::types::io::{ChatRequest, ChatResponse, FinishReason};
 use kernel::types::request::{Message, MessageRole, StreamChunk};
 use llama_cpp_2::{
     context::{
@@ -385,6 +386,46 @@ impl LlamaCppAdapter {
         max_tokens: Option<u32>,
         temperature: Option<f32>,
     ) -> Result<String, GatewayError> {
+        self.generate_with_finish(messages, system, max_tokens, temperature)
+            .map(|(content, _)| content)
+    }
+
+    /// Like [`Self::generate_with_finish`], plus the token usage the
+    /// generation actually consumed (#241 S21).
+    pub fn generate_with_usage(
+        &self,
+        messages: &[Message],
+        system: Option<&str>,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+    ) -> Result<(String, FinishReason, TokenUsage), GatewayError> {
+        self.generate_inner(messages, system, max_tokens, temperature)
+    }
+
+    /// Like [`Self::generate`], plus the normalised finish reason (gh#202):
+    /// [`FinishReason::Stop`] when the decode loop saw an end-of-sequence
+    /// token, [`FinishReason::Length`] when it ran out of `max_tokens`.
+    pub fn generate_with_finish(
+        &self,
+        messages: &[Message],
+        system: Option<&str>,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+    ) -> Result<(String, FinishReason), GatewayError> {
+        self.generate_inner(messages, system, max_tokens, temperature)
+            .map(|(content, finish, _usage)| (content, finish))
+    }
+
+    /// The shared decode loop behind [`Self::generate_with_finish`] and
+    /// [`Self::generate_with_usage`]: prompt tokens fed in, tokens
+    /// generated (the end-of-generation token excluded), and the text.
+    fn generate_inner(
+        &self,
+        messages: &[Message],
+        system: Option<&str>,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+    ) -> Result<(String, FinishReason, TokenUsage), GatewayError> {
         let (default_max, default_temp, seed) = match self.config.mode {
             LlamaCppMode::Generation {
                 default_max_tokens,
@@ -457,6 +498,10 @@ impl LlamaCppAdapter {
         // codepoints that span two tokens (common in non-Latin scripts and
         // emoji) don't get split into invalid UTF-8 fragments.
         let mut generated_bytes: Vec<u8> = Vec::new();
+        let mut generated_count: usize = 0;
+        // gh#202: `Length` unless the loop breaks on an end-of-sequence
+        // token, which is the `Stop` ending.
+        let mut finish_reason = FinishReason::Length;
         let start_pos = prompt_tokens.len() as i32;
         for (offset, _) in (0..max_new).enumerate() {
             let next_pos = start_pos + offset as i32;
@@ -465,11 +510,13 @@ impl LlamaCppAdapter {
             sampler.accept(token);
 
             if self.inner.model.vocab().is_eog(token) {
+                finish_reason = FinishReason::Stop;
                 break;
             }
 
             let bytes = self.inner.model.vocab().token_to_piece(token, false, None);
             generated_bytes.extend_from_slice(&bytes);
+            generated_count += 1;
 
             // Feed the sampled token back in for the next step.
             batch.clear();
@@ -480,7 +527,24 @@ impl LlamaCppAdapter {
                 .map_err(|e| self.err(format!("decode (step): {e}")))?;
         }
 
-        Ok(String::from_utf8_lossy(&generated_bytes).into_owned())
+        Ok((
+            String::from_utf8_lossy(&generated_bytes).into_owned(),
+            finish_reason,
+            usage_from_counts(prompt_tokens.len(), generated_count),
+        ))
+    }
+}
+
+/// Token usage for a finished llama.cpp generation (#241 S21): the prompt
+/// tokens fed in and the tokens actually generated (the terminating
+/// end-of-generation token is not output). Local inference reports no
+/// cached-read, cache-write or reasoning tokens.
+pub(crate) fn usage_from_counts(prompt: usize, generated: usize) -> TokenUsage {
+    TokenUsage {
+        input_tokens: prompt as u32,
+        output_tokens: generated as u32,
+        total_tokens: (prompt + generated) as u32,
+        ..TokenUsage::default()
     }
 }
 
@@ -561,21 +625,23 @@ impl kernel::adapters::capability::ChatModel for LlamaCppAdapter {
             req.model.as_deref(),
         )?;
 
-        let content = self.generate(
+        let (content, finish_reason, usage) = self.generate_with_usage(
             &req.messages,
             req.system.as_deref(),
             req.max_tokens,
             req.temperature,
         )?;
-        // llama.cpp generation carries no tool calls and the local decode
-        // loop doesn't surface a token count, so usage stays `None` — same
-        // as the legacy `response_with_content` path.
+        // llama.cpp generation carries no tool calls; usage reports the
+        // prompt and generated token counts (#241 S21).
         Ok(ChatResponse {
             content: Some(content),
             tool_calls: Vec::new(),
-            usage: None,
+            usage: Some(usage),
             model: Some(self.config.model_id.clone()),
-            degraded: false,
+            finish_reason: Some(finish_reason),
+            // gh#203: cache/thinking requests have no local wire
+            // equivalent — recorded rather than silently dropped.
+            degraded: super::embedded_llama::cache_thinking_loss(req),
         })
     }
 
@@ -700,6 +766,17 @@ mod tests {
             sha256: None,
             size_bytes: None,
         }
+    }
+
+    #[test]
+    fn usage_counts_the_prompt_and_the_generated_tokens() {
+        let usage = usage_from_counts(7, 5);
+        assert_eq!(usage.input_tokens, 7);
+        assert_eq!(usage.output_tokens, 5);
+        assert_eq!(usage.total_tokens, 12);
+        assert_eq!(usage.cached_read_tokens, 0);
+        assert_eq!(usage.cache_write_tokens, 0);
+        assert_eq!(usage.reasoning_tokens, 0);
     }
 
     #[test]
@@ -881,11 +958,15 @@ mod tests {
             MessageRole::User,
             "Reply with the single word: pong.".to_string(),
         )];
-        let text = adapter
-            .generate(&messages, None, Some(16), Some(0.0))
-            .expect("generate");
+        let (text, _finish, usage) = adapter
+            .generate_with_usage(&messages, None, Some(16), Some(0.0))
+            .expect("generate_with_usage");
 
         assert!(!text.is_empty(), "expected non-empty generation");
+        assert!(
+            usage.input_tokens > 0 && usage.output_tokens > 0,
+            "llama.cpp chat reports usage counts (#241 S21), got {usage:?}"
+        );
         assert!(
             text.len() < 256,
             "expected short response under max_tokens cap, got {text:?}"
@@ -935,9 +1016,12 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
 
         let router_cfg = RouterConfig {
+            adapter: None,
             url: "embedded://llama-cpp".into(),
             api_key_env: None,
             api_key: None,
@@ -1034,11 +1118,14 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         }
     }
 
     fn embedded_router_cfg() -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: "embedded://llama-cpp".into(),
             api_key_env: None,
             api_key: None,

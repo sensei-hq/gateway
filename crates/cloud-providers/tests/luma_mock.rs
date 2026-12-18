@@ -2,7 +2,7 @@
 //! using wiremock.
 //!
 //! Luma is an async job adapter: `generate_video()` first POSTs a submit request
-//! to `{base}/generations` (default model `ray-2`) authenticated with a bearer
+//! to `{base}/generations` (explicit model `ray-2`, gh#207) authenticated with a bearer
 //! `Authorization: Bearer <key>` header, then polls
 //! `GET {base}/generations/{id}` until the returned `state` is `"completed"`.
 //! Because `JobConfig::default()` uses a 3-second poll interval and
@@ -11,11 +11,10 @@
 //! returns a terminal `completed`/`failed` state on its FIRST response so the
 //! tests stay sub-second.
 //!
-//! NOTE on error mappings: unlike the shared `base::http_json` helper, the Luma
-//! adapter does NOT special-case 401/403 → Authentication or 429 → RateLimit
-//! on the submit call. It maps EVERY non-success submit status to
-//! `GatewayError::ProviderError` carrying `status: Some(<code>)`. The tests
-//! below assert that ACTUAL behavior.
+//! A non-success HTTP status on the submit or the poll is mapped like every
+//! other adapter's: 401 is `Authentication`, 429 is `RateLimit`, and any other
+//! code is a `ProviderError` carrying the status. A generation that ends
+//! `"failed"` is not an HTTP failure.
 
 use kernel::types::io::VideoRequest;
 
@@ -25,9 +24,8 @@ use kernel::adapters::capability::VideoModel;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[macro_use]
 mod common;
-use common::{assert_is_provider_error, router_config};
+use common::{STATUS_TABLE, StatusTable, assert_is_provider_error, router_config, status_response};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -37,7 +35,7 @@ const SAMPLE_URL: &str = "https://storage.lumalabs.ai/dream-machine/video1.mp4";
 
 fn video_request() -> VideoRequest {
     VideoRequest {
-        model: None,
+        model: Some("ray-2".into()),
         prompt: "A timelapse of a city skyline at dusk".to_string(),
         duration_secs: Some(5),
         resolution: Some("1080p".to_string()),
@@ -91,25 +89,61 @@ async fn luma_generate_video_happy_path() {
 }
 
 // ---------------------------------------------------------------------------
-// Submit error mappings
-//
-// The Luma adapter maps EVERY non-success submit status to ProviderError with
-// the numeric status attached — it does NOT translate 401/403/429 to
-// Authentication/RateLimit like the shared http_json helper.
+// HTTP status mapping, submit and poll.
 // ---------------------------------------------------------------------------
 
-http_error_tests! {
-    call: |config| async move {
-        LumaAdapter::new().unwrap().generate_video(&config, &video_request()).await
-    },
-    method: "POST",
-    path: "/generations",
-    cases: {
-        luma_submit_401_maps_to_provider_error => (401, "invalid api key", common::ErrKind::Provider(Some(401))),
-        luma_submit_403_maps_to_provider_error => (403, "forbidden", common::ErrKind::Provider(Some(403))),
-        luma_submit_429_maps_to_provider_error => (429, "rate limited", common::ErrKind::Provider(Some(429))),
-        luma_submit_500_maps_to_provider_error => (500, "internal server error", common::ErrKind::Provider(Some(500))),
+#[tokio::test]
+async fn luma_submit_maps_status_like_every_other_adapter() {
+    let mut table = StatusTable::new("luma");
+    for status in STATUS_TABLE {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/generations"))
+            .respond_with(status_response(status))
+            .mount(&server)
+            .await;
+
+        table.row(
+            "submit",
+            status,
+            LumaAdapter::new()
+                .unwrap()
+                .generate_video(&router_config(&server.uri()), &video_request())
+                .await,
+        );
     }
+    table.finish();
+}
+
+#[tokio::test]
+async fn luma_poll_maps_status_like_submit() {
+    let mut table = StatusTable::new("luma");
+    for status in STATUS_TABLE {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/generations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "gen-poll-1",
+                "state": "queued"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/generations/gen-poll-1"))
+            .respond_with(status_response(status))
+            .mount(&server)
+            .await;
+
+        table.row(
+            "poll",
+            status,
+            LumaAdapter::new()
+                .unwrap()
+                .generate_video(&router_config(&server.uri()), &video_request())
+                .await,
+        );
+    }
+    table.finish();
 }
 
 // ---------------------------------------------------------------------------
@@ -162,39 +196,6 @@ async fn luma_poll_failed_state_maps_to_provider_error() {
             "assets": null,
             "failure_reason": "content policy violation"
         })))
-        .mount(&server)
-        .await;
-
-    let adapter = LumaAdapter::new().unwrap();
-    let config = router_config(&server.uri());
-    let request = video_request();
-
-    let err = adapter.generate_video(&config, &request).await.unwrap_err();
-    assert_is_provider_error(&err);
-}
-
-// ---------------------------------------------------------------------------
-// Poll HTTP error -> ProviderError
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn luma_poll_http_error_maps_to_provider_error() {
-    let server = MockServer::start().await;
-
-    Mock::given(method("POST"))
-        .and(path("/generations"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "id": "gen-poll-500",
-            "state": "queued"
-        })))
-        .mount(&server)
-        .await;
-
-    // Poll endpoint returns a non-success status; the adapter maps this to a
-    // ProviderError (with status: None inside the poll closure).
-    Mock::given(method("GET"))
-        .and(path("/generations/gen-poll-500"))
-        .respond_with(ResponseTemplate::new(500).set_body_string("poll failed"))
         .mount(&server)
         .await;
 

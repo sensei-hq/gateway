@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::async_job::{JobConfig, poll_until_complete};
-use crate::base::build_client;
+use crate::async_job::{JobConfig, poll_until_complete, retry_while_throttled};
+use crate::base::{build_client, error_from_response};
 use kernel::types::config::RouterConfig;
 use kernel::types::error::GatewayError;
 use kernel::types::io::{ImageRequest, ImageResponse, VideoRequest, VideoResponse};
@@ -64,7 +64,6 @@ struct FalImage {
 // ---------------------------------------------------------------------------
 
 const BASE_URL: &str = "https://queue.fal.run";
-const DEFAULT_MODEL: &str = "fal-ai/veo3";
 
 fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
     crate::base::require_api_key(config, "fal")
@@ -72,6 +71,33 @@ fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
 
 fn base_url(config: &RouterConfig) -> &str {
     crate::base::base_url_or(config, BASE_URL)
+}
+
+/// Fetch the result of a job whose status poll reported it complete.
+///
+/// A refused fetch is mapped like the submit and the poll. A throttled one is asked again
+/// inside the budget the job `started` under: the job is finished and paid for, and
+/// returning the 429 would discard it.
+async fn fetch_result(
+    client: &Client,
+    result_url: &str,
+    auth_header: &str,
+    job_config: &JobConfig,
+    started: std::time::Instant,
+) -> Result<reqwest::Response, GatewayError> {
+    retry_while_throttled(job_config, started, || async {
+        let resp = client
+            .get(result_url)
+            .header("Authorization", auth_header)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(error_from_response("fal", resp).await);
+        }
+        Ok(resp)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -105,6 +131,10 @@ impl FalAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for FalAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "fal"
     }
@@ -121,7 +151,7 @@ impl kernel::adapters::capability::ImageModel for FalAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| "fal-ai/flux-pro/v1.1".to_string());
+            .ok_or_else(|| crate::base::missing_model_error("fal", "image"))?;
         let url_base = base_url(config);
         let auth_header = format!("Key {api_key}");
 
@@ -140,12 +170,7 @@ impl kernel::adapters::capability::ImageModel for FalAdapter {
 
         let status = resp.status();
         if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(GatewayError::ProviderError {
-                adapter: "fal".into(),
-                message: body_text,
-                status: Some(status.as_u16()),
-            });
+            return Err(error_from_response("fal", resp).await);
         }
 
         let queue: FalQueueResponse =
@@ -160,6 +185,7 @@ impl kernel::adapters::capability::ImageModel for FalAdapter {
         let job_config = JobConfig::from_config(config);
         let client = &self.client;
         let auth_ref = &auth_header;
+        let started = std::time::Instant::now();
 
         poll_until_complete(&job_config, || async {
             let resp = client
@@ -169,12 +195,7 @@ impl kernel::adapters::capability::ImageModel for FalAdapter {
                 .await?;
 
             if !resp.status().is_success() {
-                let body_text = resp.text().await.unwrap_or_default();
-                return Err(GatewayError::ProviderError {
-                    adapter: "fal".into(),
-                    message: body_text,
-                    status: None,
-                });
+                return Err(error_from_response("fal", resp).await);
             }
 
             let fal_status: FalStatusResponse =
@@ -197,22 +218,7 @@ impl kernel::adapters::capability::ImageModel for FalAdapter {
         .await?;
 
         let result_url = format!("{url_base}/requests/{request_id}");
-        let resp = self
-            .client
-            .get(&result_url)
-            .header("Authorization", &auth_header)
-            .send()
-            .await?;
-
-        let resp_status = resp.status();
-        if !resp_status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(GatewayError::ProviderError {
-                adapter: "fal".into(),
-                message: body_text,
-                status: Some(resp_status.as_u16()),
-            });
-        }
+        let resp = fetch_result(client, &result_url, auth_ref, &job_config, started).await?;
 
         let result: FalImageResult =
             resp.json().await.map_err(|e| GatewayError::ProviderError {
@@ -249,7 +255,7 @@ impl kernel::adapters::capability::VideoModel for FalAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error("fal", "video"))?;
         let url_base = base_url(config);
         let auth_header = format!("Key {api_key}");
         let duration_secs = req.duration_secs;
@@ -272,12 +278,7 @@ impl kernel::adapters::capability::VideoModel for FalAdapter {
 
         let status = resp.status();
         if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(GatewayError::ProviderError {
-                adapter: "fal".into(),
-                message: body_text,
-                status: Some(status.as_u16()),
-            });
+            return Err(error_from_response("fal", resp).await);
         }
 
         let queue: FalQueueResponse =
@@ -293,6 +294,7 @@ impl kernel::adapters::capability::VideoModel for FalAdapter {
         let job_config = JobConfig::from_config(config);
         let client = &self.client;
         let auth_ref = &auth_header;
+        let started = std::time::Instant::now();
 
         poll_until_complete(&job_config, || async {
             let resp = client
@@ -302,12 +304,7 @@ impl kernel::adapters::capability::VideoModel for FalAdapter {
                 .await?;
 
             if !resp.status().is_success() {
-                let body_text = resp.text().await.unwrap_or_default();
-                return Err(GatewayError::ProviderError {
-                    adapter: "fal".into(),
-                    message: body_text,
-                    status: None,
-                });
+                return Err(error_from_response("fal", resp).await);
             }
 
             let fal_status: FalStatusResponse =
@@ -331,22 +328,7 @@ impl kernel::adapters::capability::VideoModel for FalAdapter {
 
         // 3. Fetch result
         let result_url = format!("{url_base}/requests/{request_id}");
-        let resp = self
-            .client
-            .get(&result_url)
-            .header("Authorization", &auth_header)
-            .send()
-            .await?;
-
-        let resp_status = resp.status();
-        if !resp_status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(GatewayError::ProviderError {
-                adapter: "fal".into(),
-                message: body_text,
-                status: Some(resp_status.as_u16()),
-            });
-        }
+        let resp = fetch_result(client, &result_url, auth_ref, &job_config, started).await?;
 
         let result: FalResultResponse =
             resp.json().await.map_err(|e| GatewayError::ProviderError {
@@ -444,5 +426,78 @@ mod tests {
         let result: FalResultResponse = serde_json::from_str(result_json).unwrap();
         let video = result.video.unwrap();
         assert_eq!(video.url, "https://fal.media/video1.mp4");
+    }
+
+    // gh#207: no baked-in fallback models — a call with no `model` is a
+    // clear `InvalidRequest` (image/video classes are distinct). The keyed
+    // config passes the auth check so the model check fires pre-network.
+
+    fn keyed_config() -> RouterConfig {
+        RouterConfig {
+            adapter: None,
+            url: "http://127.0.0.1:9".into(),
+            api_key_env: None,
+            api_key: Some("test-key".into()),
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: Some(1000),
+            headers: std::collections::HashMap::new(),
+        }
+    }
+
+    fn assert_missing_model(err: &GatewayError) {
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(message.contains("fal"), "names the adapter: {message}");
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn image_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ImageModel;
+        let adapter = FalAdapter::new().unwrap();
+        let req = ImageRequest {
+            model: None,
+            prompt: "A cat".into(),
+            size: None,
+            quality: None,
+            style: None,
+            n: 1,
+        };
+        let err = adapter
+            .generate_image(&keyed_config(), &req)
+            .await
+            .unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn video_without_model_is_invalid_request() {
+        use kernel::adapters::capability::VideoModel;
+        let adapter = FalAdapter::new().unwrap();
+        let req = VideoRequest {
+            model: None,
+            prompt: "A cat".into(),
+            duration_secs: Some(5),
+            resolution: None,
+        };
+        let err = adapter
+            .generate_video(&keyed_config(), &req)
+            .await
+            .unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[test]
+    fn fal_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = FalAdapter::new().expect("a fal adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
     }
 }

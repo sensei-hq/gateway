@@ -3,7 +3,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
 use crate::async_job::{JobConfig, poll_until_complete};
-use crate::base::build_client;
+use crate::base::{build_client, error_from_response};
 use kernel::types::config::RouterConfig;
 use kernel::types::error::GatewayError;
 use kernel::types::io::{VideoRequest, VideoResponse};
@@ -60,7 +60,6 @@ struct KlingVideo {
 // ---------------------------------------------------------------------------
 
 const BASE_URL: &str = "https://api.klingai.com/v1";
-const DEFAULT_MODEL: &str = "kling-v2";
 
 fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
     crate::base::require_api_key(config, "kling")
@@ -99,6 +98,10 @@ impl KlingAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for KlingAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "kling"
     }
@@ -115,7 +118,7 @@ impl kernel::adapters::capability::VideoModel for KlingAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error("kling", "video"))?;
         let url_base = base_url(config);
 
         // Map resolution to aspect ratio if provided
@@ -144,12 +147,7 @@ impl kernel::adapters::capability::VideoModel for KlingAdapter {
 
         let status = resp.status();
         if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(GatewayError::ProviderError {
-                adapter: "kling".into(),
-                message: body_text,
-                status: Some(status.as_u16()),
-            });
+            return Err(error_from_response("kling", resp).await);
         }
 
         let task: KlingTaskResponse =
@@ -174,12 +172,7 @@ impl kernel::adapters::capability::VideoModel for KlingAdapter {
                 .await?;
 
             if !resp.status().is_success() {
-                let body_text = resp.text().await.unwrap_or_default();
-                return Err(GatewayError::ProviderError {
-                    adapter: "kling".into(),
-                    message: body_text,
-                    status: None,
-                });
+                return Err(error_from_response("kling", resp).await);
             }
 
             let status: KlingTaskStatus =
@@ -300,5 +293,49 @@ mod tests {
         assert_eq!(videos.len(), 1);
         assert_eq!(videos[0].url, "https://cdn.klingai.com/video1.mp4");
         assert!((videos[0].duration.unwrap() - 5.0).abs() < f32::EPSILON);
+    }
+
+    // gh#207: no baked-in fallback model — a call with no `model` is a
+    // clear `InvalidRequest`. The keyed config passes the auth check so
+    // the model check fires pre-network.
+
+    #[tokio::test]
+    async fn video_without_model_is_invalid_request() {
+        use kernel::adapters::capability::VideoModel;
+        let adapter = KlingAdapter::new().unwrap();
+        let config = RouterConfig {
+            adapter: None,
+            url: "http://127.0.0.1:9".into(),
+            api_key_env: None,
+            api_key: Some("test-key".into()),
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: Some(1000),
+            headers: std::collections::HashMap::new(),
+        };
+        let req = VideoRequest {
+            model: None,
+            prompt: "A cat".into(),
+            duration_secs: Some(5),
+            resolution: None,
+        };
+        let err = adapter.generate_video(&config, &req).await.unwrap_err();
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(message.contains("kling"), "names the adapter: {message}");
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kling_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = KlingAdapter::new().expect("a kling adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
     }
 }

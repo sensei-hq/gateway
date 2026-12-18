@@ -15,10 +15,10 @@ answer. This doc describes the `Attempt` record, how the engine builds one per
 candidate, what survives to the caller on success versus total failure, and the
 `StreamEvent` streaming trace surface `execute_stream` emits.
 
-Source: `crates/gateway/src/types/trace.rs`,
-`crates/gateway/src/engine.rs`,
-`crates/gateway/src/types/request.rs`,
-`crates/gateway/src/types/cost.rs`.
+Source: `crates/kernel/src/types/trace.rs`,
+`crates/gateway/src/engine/mod.rs`,
+`crates/kernel/src/types/request.rs`,
+`crates/kernel/src/types/cost.rs`.
 
 ## `AttemptStatus`
 
@@ -61,7 +61,7 @@ the remaining fields are always serialized. `Attempt` derives `Clone` but not
 
 ## How the engine builds the attempt list
 
-All construction happens in `Gateway::execute` (`engine.rs`). Selection first
+All construction happens in `Gateway::execute` (`engine/mod.rs`). Selection first
 produces `result.all_candidates` (ordered) plus, if a chain was chosen, its
 `fallback_triggers`:
 
@@ -118,31 +118,30 @@ field on `InferenceResponse`.)
 the complete structured trace — sequence numbers, per-attempt adapter/model,
 durations, tokens, cost, errors of failed predecessors, and fallback flags — all
 preserved as typed `Attempt` values. `response.model` is set to the winning
-candidate's registry `model`.
+candidate's registry `model`, and `response.attribution` carries the call's
+itemized bill (the terminal surface for the ledger row — see below).
 
-**On total failure** (the loop ends without any success) the structured trace is
-**discarded**. The engine flattens the collected attempts into a single string
-and returns only that plus a count:
+**On total failure** (the loop ends without any success) the caller gets
+`AllAttemptsFailed`, which since gh#241 carries the structured trace **and** the
+failed call's attribution alongside the flattened summary:
 
-```rust
-let errors = attempts.iter()
-    .filter_map(|a| a.error.as_ref()
-        .map(|e| format!("[{}:{}] {}", a.adapter, a.model, e)))
-    .collect::<Vec<_>>()
-    .join("; ");
-Err(GatewayError::AllAttemptsFailed { attempts: attempts.len(), errors })
-```
-
-So `AllAttemptsFailed` exposes only:
-- `attempts: usize` — the number of attempts made, and
+- `attempts: usize` — the number of attempts made;
 - `errors: String` — a `"; "`-joined list of `"[<adapter>:<model>] <error>"`
-  fragments (built only from attempts that carried an `error`).
+  fragments (built only from attempts that carried an `error`);
+- `attempts_detail: Vec<Attempt>` — the full structured per-attempt records
+  (the same values a success would have carried, minus a winning attempt);
+- `attribution: Option<Box<Attribution>>` — the failed call's bill, present
+  exactly when a failed ledger row was built (its `charged_usd_micros` is what a
+  cap was charged — `0` for an unbilled failure, the presumption for an
+  outcome-unknown one);
+- `retryable: bool` — whether trying again later could plausibly succeed
+  (computed from the per-attempt classification; see `is_retryable`).
 
-Everything else — per-attempt `duration_ms`, `sequence`, `status`,
-`fallback_triggered`, `api_model_id`, and the `Attempt` structure itself — is
-**lost** on the failure path. **Surprise / asymmetry:** callers that want a
-structured post-mortem can only get one when the request ultimately *succeeds*;
-a fully-failed request yields a lossy flattened string. Note this is distinct
+`AllGated` (every candidate gated, none attempted) carries the same
+`attempts_detail` (usually empty) and `attribution` fields, plus each skipped
+candidate's gate reason. Per-attempt detail stays limited to what an `Attempt`
+records — `tokens` and `cost` per attempt; there is no per-leg attribution on
+the failure path beyond the call-level one. Note this is distinct
 from the richer `ExecutionTrace` type in `trace.rs` (which also holds a
 `Vec<Attempt>` plus candidates/skipped/costs) — `Gateway::execute` fills the
 response's `attempts` and, since System One §9.6, also **persists** one
@@ -230,22 +229,24 @@ mirrors this `ExecutionTrace`.
 ```rust
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
-    Chunk        { content: String },
+    Chunk        { content: String, tool_calls: Vec<ToolCall>,
+                   finish_reason: Option<String> },
     ProviderSwitch { from_adapter: String, from_model: String,
                      to_adapter: String, to_model: String, reason: String },
-    Done         { model: String, tokens: TokenUsage, cost: f64,
+    Done         { model: String, attribution: Box<Attribution>,
                    routing: Option<RoutingDecision> },
     Error        { code: String, message: String,
-                   resume_after: Option<DateTime<Utc>> },
+                   resume_after: Option<DateTime<Utc>>,
+                   attribution: Option<Box<Attribution>> },
 }
 ```
 
 | Variant | Fields | Meaning |
 | --- | --- | --- |
-| `Chunk` | `content` | An incremental slice of generated text. |
+| `Chunk` | `content`, `tool_calls`, `finish_reason` | An incremental slice of generated text (plus any tool-call deltas and a finish reason when the delta carries one). |
 | `ProviderSwitch` | `from_adapter`, `from_model`, `to_adapter`, `to_model`, `reason` | A mid-stream fallback: the stream moved from one endpoint to another; the streaming analogue of a `fallback_triggered` `Attempt`. Fallback is **pre-first-byte only** — once bytes flow, a failure is terminal. |
-| `Done` | `model`, `tokens`, `cost`, `routing` | Terminal success event carrying the final model, `TokenUsage`, total `cost`, and the `RoutingDecision` — the streaming counterpart to a `Success` attempt's `tokens` + `cost` *and* to `InferenceResponse::routing`. |
-| `Error` | `code`, `message`, `resume_after` | Terminal error event. `resume_after` is `Some` only for a timed all-gated exhaustion, mirroring `GatewayError::AllGated`. |
+| `Done` | `model`, `attribution`, `routing` | Terminal success event carrying the final model, the call's `Attribution` (usage, priced cost, basis and charge — replacing the pre-gh#241 `tokens`/`cost` scalars, where zero ambiguously meant both "nothing" and "unknown"), and the `RoutingDecision` — the streaming counterpart to a `Success` attempt's `tokens` + `cost`, to `InferenceResponse::attribution`, and to `InferenceResponse::routing`. |
+| `Error` | `code`, `message`, `resume_after`, `attribution` | Terminal error event. `resume_after` is `Some` only for a timed all-gated exhaustion, mirroring `GatewayError::AllGated`. `attribution` is `Some` exactly when a failed ledger row was built for this call (mirroring `GatewayError::attribution()`); `None` when no attempt was made — never a fabricated zero. |
 
 Notes and caveats:
 
@@ -273,6 +274,16 @@ Notes and caveats:
   chunk). It, too, is a plain `Debug, Clone` struct with no serde. `StreamEvent`
   is the **gateway-level** event the engine assembles from those chunks;
   `StreamChunk` is the **adapter-level** unit underneath it.
+
+## Observers, spans & metrics
+
+The trace this page describes is also the wire for the other observability
+surfaces: `ExecutionObserver` sinks receive each `ExecutionTrace` from
+`record_trace`, the engine's `tracing` spans (`execute`, `attempt_candidate`)
+carry the caller's `correlation_id` — the same value the trace lands in
+`request_id` — and the `metrics` feature emits labelled series (attempts,
+latency histogram, tokens, cost, fallbacks, gate decisions) from the same
+trace. See [Metrics, spans & correlation](metrics-and-spans.md).
 
 ## Scenarios
 

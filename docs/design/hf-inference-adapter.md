@@ -65,18 +65,18 @@ A `pub(crate)` module owning the canonical OpenAI-compatible surface:
   (de)serialization, the SSE stream parser.
 - **Entry points** the adapters call:
   ```rust
-  pub(crate) async fn chat(client, base_url, default_model, cfg: &RouterConfig, req: &ChatRequest) -> Result<ChatResponse, GatewayError>;
-  pub(crate) async fn chat_stream(client, base_url, default_model, cfg, req: &ChatRequest) -> Result<ChunkStream, GatewayError>;
-  pub(crate) async fn embed(client, base_url, default_model, cfg, req: &EmbedRequest) -> Result<EmbedResponse, GatewayError>;
+  pub(crate) async fn chat(client, base_url, adapter, cfg: &RouterConfig, req: &ChatRequest) -> Result<ChatResponse, GatewayError>;
+  pub(crate) async fn chat_stream(client, base_url, adapter, cfg, req: &ChatRequest) -> Result<ChunkStream, GatewayError>;
+  pub(crate) async fn embed(client, base_url, adapter, cfg, req: &EmbedRequest) -> Result<EmbedResponse, GatewayError>;
   ```
   These take the gateway's typed `io::ChatRequest`/`EmbedRequest` and return typed
   `io::ChatResponse`/`EmbedResponse` (so adapters are near-trivial). Auth = `resolve_api_key`
-  + `config.headers`; model = `req.model` else `default_model`.
+  + `config.headers`; model = `req.model` (required — no baked-in fallback, gh#207); `adapter` names the caller in the missing-model error.
 
 ### 3.2 Migrate the four adapters
 `openai`/`ollama`/`grok`/`together` keep their `struct XAdapter`, `Model::id`, their
 non-OpenAI-compat capabilities (openai STT/TTS/Image; grok STT/TTS; together Image), and
-their base_url/default-model consts. Their `ChatModel`/`EmbedModel` methods become thin
+their base_url consts. Their `ChatModel`/`EmbedModel` methods become thin
 delegations to `openai_compat::{chat,chat_stream,embed}`. Delete each file's now-duplicate
 wire types + helpers. Behaviour preserved (modulo the accepted tools pass-through).
 

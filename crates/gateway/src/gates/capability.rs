@@ -79,6 +79,7 @@ mod tests {
 
     fn test_router_config() -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: "http://localhost:11434".to_string(),
             api_key_env: None,
             api_key: None,
@@ -103,6 +104,7 @@ mod tests {
         let gateway_config = GatewayConfig::default();
         let health = NeverOpen;
         let lockout = crate::gates::lockout::ModelLockoutStore::new();
+        let caller_credentials = crate::selection::CallerCredentialScope::default();
         let ctx = SelectionCtx {
             capability: Capability::AudioTranscribe,
             budget: None,
@@ -120,6 +122,7 @@ mod tests {
             router_health: &NeverCooling,
             model_lockout: &lockout,
             preferences: None,
+            caller_credentials: &caller_credentials,
         };
 
         let verdict = CapabilityGate.evaluate(&cand, &ctx);
@@ -143,6 +146,7 @@ mod tests {
         let gateway_config = GatewayConfig::default();
         let health = NeverOpen;
         let lockout = crate::gates::lockout::ModelLockoutStore::new();
+        let caller_credentials = crate::selection::CallerCredentialScope::default();
         let ctx = SelectionCtx {
             capability: Capability::TextEmbed,
             budget: None,
@@ -160,6 +164,7 @@ mod tests {
             router_health: &NeverCooling,
             model_lockout: &lockout,
             preferences: None,
+            caller_credentials: &caller_credentials,
         };
 
         let verdict = CapabilityGate.evaluate(&cand, &ctx);
@@ -191,6 +196,7 @@ mod tests {
             (false, true, false, "tool calling"),
             (false, false, true, "vision"),
         ] {
+            let caller_credentials = crate::selection::CallerCredentialScope::default();
             let ctx = SelectionCtx {
                 capability: Capability::TextChat,
                 budget: None,
@@ -206,6 +212,7 @@ mod tests {
                 router_health: &NeverCooling,
                 model_lockout: &lockout,
                 preferences: None,
+                caller_credentials: &caller_credentials,
             };
             let verdict = CapabilityGate.evaluate(&cand, &ctx);
             assert!(

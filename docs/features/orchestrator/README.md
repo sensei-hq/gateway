@@ -23,7 +23,13 @@ status: partial
 > `last_wake_error TEXT` (cleared by `record_paused`); overrides of `begin_wake_attempt`
 > and `record_wake_failed`; and `claim_due`'s stale-`waking` arm gaining
 > `AND (next_wake IS NULL OR next_wake <= $now)`, so a lost drive waits out its armed
-> retry. Overriding the two methods alone still fails the testkit.
+> retry. Overriding the two methods alone still fails the testkit. AG-8 #164 adds
+> the wake-hint clause: override `subscribe` with `LISTEN`/`NOTIFY` (notify on
+> every commit that inserts or updates a wake row) alongside `enqueue_pending`
+> — a hint-driven driver degrades to polling without it, but the testkit fails.
+> AG-8 #165 adds lease renewal: override `renew_lease` as
+> `UPDATE ... SET claimed_at = $now WHERE run = $run AND status = 'waking'`, or a
+> slow drive is reclaimed as stale mid-drive and the testkit fails.
 
 The agentic execution framework that wraps the gateway: a hierarchical,
 runtime-expandable graph of agents on a durable step-journal, resumable without
@@ -40,6 +46,8 @@ re-spending tokens and with no silent failures. Full design in
 | [Agents · skills · tools](agents-skills-tools.md) | Partial (Phase 3 · SP-1 slice 2 · SP-2 (complete) · SP-4 s1/s3/s4 + credential broker · SP-6-3 · SP-7a · SP-7b · AG-15) | `orchestrator` | in-memory registry (frontmatter subset) · pluggable `ConfigSource` + hot-reload · role→chain resolution · tool permission declarations, ENFORCED per-call · activation policy · prompt assembly — **no longer window-budgeted against the chain MINIMUM** (SP-7a deleted the per-turn chain-minimum `over_budget` halt; the gateway's `ContextWindowGate` now asks the question per CANDIDATE, so a `[128k, 8k]` chain serves a prompt only the primary can hold, and an over-every-window prompt is an `AllGated` carrying `HumanAction::UseLargerContextWindow` rather than a terminal `PromptOverBudget`, halting since the M1 reversal as a durable INDEFINITE pause an operator can `force_wake` after widening the chain, not as a terminal failure) — **and budgeted against the chain MAXIMUM since SP-7b** (an agent turn over every candidate's window has its `## Context` half cut to fit `max_context_window(chain)`, whole tool schemas dropped from the end of the activation order to make room, and is DISPATCHED rather than refused; the `authored` half is never cut, so a prompt no cut can fit still falls through to the gate's per-candidate refusal above; a cut retaining less than `CONTEXT_FLOOR_FRACTION` (25%) of the requested dependency bytes is refused instead, as the same force-wakeable pause; the cut is never SILENT — a per-entry truncation marker, a `(N of M dependencies shown)` tail, a `ContextBudgeted` journal row, an additive `context_budgeted: true` output key and an operator `warn` — and it is REPLAY-STABLE, because the budget INTEGER is journaled before dispatch and read back on every later drive, so an operator editing a model's `context_window` mid-run cannot re-cut a turn already on the wire) · ReAct loop with confined tool execution · resume-without-re-spend inside the loop · **`AgentBacking::{Model,Human{timeout}}`** (SP-6 s3 — `backed_by: human` in frontmatter, serde-defaulted to `Model` so existing config is byte-identical; `validate` rejects tools/grants/an empty prompt/a bad timeout and SKIPS the chain requirement) · **AG-15** engine-enforced agent policy: per-tool call ceilings, confirm-before-run (`ToolConfirmAwaited`/`ToolConfirmDecided`), escalation of an expired human-backed agent (`AgentEscalated`) |
 | [Shared context](shared-context.md) | Partial (Phase 3 · SP-1) | `crates/orchestrator*` | scoped blackboard wired · node outputs publish to Run · agents read dependency context (dependency-scoped, deterministic) · refs-not-blobs · resume-rehydrated |
 | [Hooks](hooks.md) | Partial (Phase 3 · SP-1) | `crates/orchestrator*` | `OrchestratorHooks` (no-op defaults) · run/node/agent/context/planner lifecycle · HITL awaited/decided (AG-2) · fired from `append` (can't-miss, replay-suppressed) · opt-in byte-identical · attempts-bubbling/stream/HookError-channel deferred |
+| [MCP client](mcp-client.md) | Implemented | `crates/mcp-client` | MCP stdio tools as orchestrator `Tool`s; per-tool policy (Mutation + confirm by default, gh#195) |
+| [Eval harness](eval-harness.md) | Implemented | `crates/eval-harness` | `AgentExample` runs with injected clock; per-attempt USD/latency/token reports (gh#110) |
 
 ## Notes
 

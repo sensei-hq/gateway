@@ -80,9 +80,26 @@ Implement only what your provider does; register into each:
 | `ImageModel` | `generate_image` | `ImageRequest` / `ImageResponse` |
 | `VideoModel` | `generate_video` | `VideoRequest` / `VideoResponse` |
 | `DecisionModel` | `decide` (no streaming) | `DecisionRequest` / `DecisionResponse` |
+| `RerankModel` | `rerank` (no streaming) | `RerankRequest` / `RerankResponse` |
 
 A chat+embed adapter implements both and registers into both maps from its single
 `register_into` — one `Arc`, two capabilities.
+
+## Reporting usage and cost (gh#241)
+
+The engine costs what you report; adapters never price:
+
+- Return `usage: Some(TokenUsage { .. })` whenever the provider exposes counts,
+  including `cached_read_tokens`, `cache_write_tokens` and `reasoning_tokens`
+  when it reports them — each is priced at its own rate when the operator
+  configured one (`cached_input_per_1k` / `cache_write_per_1k`), else at the
+  input rate. Thinking tokens inside an output count are output-priced.
+- `usage: None` on a **served** call is `Unmetered`: no cost is invented, and
+  dollar caps charge the candidate's presumption instead of $0. On a stream,
+  carry usage on the terminal chunk; a usage-less streamed success records
+  `None` tokens (not zeros) — never fabricate counts you did not observe.
+- A flat `per_request` fee needs no usage at all: the engine prices it as a
+  flat cost (`Cost::flat`) for media/TTS/image-shaped responses.
 
 A host of TypeSafe's System One API (`POST {base}/v1/systemone`) usually needs no new
 adapter: `gateway::adapters::systemone::SystemOneAdapter::from_config_with_id("<router id>",
@@ -104,17 +121,18 @@ delegate to the shared `adapters::openai_compat` core, exactly like the built-in
 
 ```rust
 async fn chat(&self, config: &RouterConfig, req: &ChatRequest) -> Result<ChatResponse, GatewayError> {
-    openai_compat::chat(&self.client, base_url(config), DEFAULT_MODEL, config, req).await
+    openai_compat::chat(&self.client, base_url(config), "my-provider", config, req).await
 }
 ```
 
 That gives you chat + tools + multimodal + streaming + embeddings for free. Read
-`crates/gateway/src/adapters/huggingface.rs` as a ~100-line template.
+`crates/cloud-providers/src/huggingface.rs` as a ~100-line template.
 
 ## Rules
 
 - `id()` is fixed and must match the router key — that's how the engine finds you.
 - Don't bake in models/endpoints/versions; read them from `RouterConfig` (`url`,
-  `headers`) and the request. Constants are fallback-only.
+  `headers`) and the request. There is no default model: a call with no `model` is
+  `GatewayError::InvalidRequest`, so the caller must pin one.
 - Fail fast: return `GatewayError::Authentication` before any network I/O when a
   required key is missing.

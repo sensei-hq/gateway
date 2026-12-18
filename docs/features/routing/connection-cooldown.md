@@ -75,7 +75,7 @@ Feature: Connection cooldown
 
 ## Notes
 
-- In-memory / per-process today. Future seam for multi-instance sharing (shared with [model lockout](model-lockout.md)).
+- In-memory per process, and shareable between `Gateway` instances (gh#197): `export_cooldown_snapshot` / `apply_cooldown_snapshot` (or all three via `export_health_snapshot` / `apply_health_snapshot`), single-entry `apply_cooldown` / `clear_cooldown`, and best-effort `on_cooldown` announcements via `with_cooldown_observer` so the caller can persist and replay (shared with [model lockout](model-lockout.md)).
 - Backoff uses deterministic per-router jitter (a stable hash of the router key; off by default) to spread synchronized retry storms across a fan-out without introducing test flakiness. A real upstream `Retry-After` is never jittered.
 
 ### Scenarios — added from design review

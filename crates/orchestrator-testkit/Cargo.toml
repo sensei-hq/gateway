@@ -1,6 +1,6 @@
 [package]
 name = "sensei-orchestrator-testkit"
-version = "0.15.0"
+version = "0.17.0"
 edition = "2024"
 description = "Store conformance suite for the sensei orchestrator's persistence traits — the contract every backend (the in-memory stores here, torii's tenant-scoped Postgres stores) must keep"
 license = "MIT"
@@ -14,6 +14,9 @@ chrono = "0.4"
 serde = "1"
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
+# AG-8 #164: the suite's wake-hint clause waits on a hint with a timeout, so the
+# suite itself needs a timer. (Every real caller is already a tokio test.)
+tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]
 async-trait = "0.1"

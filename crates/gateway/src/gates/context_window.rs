@@ -152,6 +152,7 @@ mod tests {
 
     fn test_router_config() -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -175,6 +176,14 @@ mod tests {
     /// `input_tokens` (the COST estimate) and `input_tokens_pessimistic` (this gate's)
     /// are taken separately so a test can set them to different values and pin which one
     /// the gate reads.
+    /// The default caller-credential scope (gh#240), behind a `OnceLock`
+    /// because the `ctx` helper returns a borrowing `SelectionCtx`.
+    fn default_caller_credentials() -> &'static crate::selection::CallerCredentialScope {
+        static SCOPE: std::sync::OnceLock<crate::selection::CallerCredentialScope> =
+            std::sync::OnceLock::new();
+        SCOPE.get_or_init(crate::selection::CallerCredentialScope::default)
+    }
+
     fn ctx<'a>(
         cfg: &'a GatewayConfig,
         health: &'a dyn EndpointHealthRead,
@@ -196,6 +205,7 @@ mod tests {
             router_health: &NeverCooling,
             model_lockout: &NeverLocked,
             preferences: None,
+            caller_credentials: default_caller_credentials(),
         }
     }
 
@@ -262,6 +272,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         let prose = "x".repeat(300); // 100 tokens of text
         let text_only = chat(vec![Message::text(MessageRole::User, &prose)]);

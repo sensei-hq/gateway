@@ -54,7 +54,8 @@ source: crates/orchestrator*
 > *killing*, workspace isolation, command deny-lists, secret redaction.
 >
 > **SP-2 slice 4 — skill/tool activation policy (Q4):** skills/tools carry a
-> definition-level `Activation` (`Always` default, or `OnKeywords`) — `SkillDef`
+> definition-level `Activation` (`Always` default, `OnKeywords`, or `OnSemantic` — see
+> the note at the end of this block) — `SkillDef`
 > frontmatter `activate_on: [..]`, tool JSON `"activation"`. `assemble_prompt` composes
 > a skill body / tool schema only when `activation.is_active(query)` for the agent's
 > rendered input (matched once per run, case-insensitive substring ANY-of) —
@@ -68,8 +69,16 @@ source: crates/orchestrator*
 > (the query is the node input, already in `agent_input_hash`). Activation gates prompt
 > **disclosure**, not execution: a tool gated out of a run's prompt simply isn't offered
 > to the model that run — the permission grants (slice 3), validated at load, remain the
-> security boundary. **Deferred:** per-agent
-> override, planner-selected activation (SP-3), retrieval-ranked / semantic match (SP-7),
+> security boundary. **Semantic activation mechanism (AG-8 #135):** `Activation::OnSemantic
+> { threshold }` gates the same way, but a `SemanticScorer` scores the query against the
+> candidate's text (a skill's body, a tool's description) and the candidate is composed
+> only at or above the threshold. The scorer is caller-supplied; production passes none
+> until a similarity source (embeddings / content store) is wired, so it is inert by
+> default and byte-identical to today's behavior — the mechanism, the fail-closed rules
+> (no scorer, unscorable pair, degenerate number all stay inactive), and stub tests ship
+> without a similarity model. Scorers must be deterministic (the verdict is hashed into
+> `agent_input_hash`). **Deferred:** the similarity source itself, per-agent
+> override, planner-selected activation (SP-3), retrieval-ranked match (SP-7),
 > per-turn re-activation, prompt compaction (SP-7).
 >
 > **SP-2 slice 5 — registry hot-reload (closes SP-2):** a `RegistryHandle`
@@ -106,10 +115,15 @@ source: crates/orchestrator*
 > the broker provides the credential out-of-band). A tool **declares** its credential refs
 > on `ToolSpec.credentials: Vec<String>` (alongside `permissions`); `record_tool_effect`
 > resolves each ref via an injected async **`CredentialBroker`** (`Executor::with_credential_broker`,
-> default none; demo `StaticCredentialBroker`, real impl wraps `vault::Vault`) and injects
-> the resolved **`Secret`**s (`Zeroizing<String>`, `[REDACTED]` Debug, audited `expose()`)
+> default none; demo `StaticCredentialBroker`, real vault-backed impl
+> `VaultCredentialBroker` (AG-8 #160)) and injects the resolved **`Secret`**s
+> (`Zeroizing<String>`, `[REDACTED]` Debug, audited `expose()`)
 > into `ToolContext.credentials: Arc<HashMap<String,Secret>>` — resolved **before** the sync
-> `call_ctx` (forced by the async-broker / sync-tool boundary). **Ephemeral:** never
+> `call_ctx` (forced by the async-broker / sync-tool boundary). **Reversible
+> tokenization (AG-8 #161):** the tool receives per-call opaque tokens
+> (`gw-token-<uuid>`), never the secrets themselves; a token the tool echoes
+> back is restored to its secret before the scrub below runs, so downstream
+> behavior is identical to an un-tokenized call. **Ephemeral:** never
 > journaled / hashed (`input_hash` is over `args`) / re-injected on a memoized resume (the
 > broker is not re-consulted for a replayed tool). **Echo-leak closed** by a per-call
 > exact-value scrub of the tool's output (pure over *this* call's output + creds — not a
@@ -119,7 +133,7 @@ source: crates/orchestrator*
 > `NodeFailed` + `ToolOutcome::Failed`, tool never runs. **Confused-deputy safe:** a tool
 > sees only its *own* declared creds. **No broker + empty `credentials` ⇒ byte-identical.**
 > **Deferred:** sandbox egress confinement + resource-cap killing (blocked on the
-> tool-execution-model), the real vault-backed broker, per-tenant credential scoping.
+> tool-execution-model), per-tenant credential scoping.
 >
 > **SP-4 s3 — workspace isolation (in-process jail + real fs tools):** the first tools that
 > do REAL I/O — **`fs_write`** (Mutation) + **`fs_read`** (Observation) — confined to a durable
@@ -158,8 +172,22 @@ source: crates/orchestrator*
 > (`socket(AF_INET|AF_INET6|AF_PACKET)` + `io_uring_setup` → EPERM) under `Deny`, built-in-parent /
 > applied-in-child via the `spawn_capped_with` seam, fail-closed (refuse if a mechanism can't be
 > enforced). Verified in a Docker Linux container + `ubuntu-latest` CI (the dev box is macOS).
-> **Deferred:** precise network host allowlists (an egress proxy — `Hosts` is coarse both
-> platforms), a `close_range` egress-hardening, a `shell` reconciler, an output-size cap,
+> **AG-8 egress proxy (landed, #156):** a `Hosts` policy now enforces PRECISE host allowlists in
+> the sandbox via a per-sandbox CONNECT proxy (`EgressProxy` on a `127.0.0.1:0` listener, living
+> for the sandbox lifetime; the child is steered at it via `HTTP(S)_PROXY`/`http(s)_proxy` with a
+> cleared `NO_PROXY` — no bypass). Allowlist semantics mirror the s1 grant (`host_covers`: exact +
+> `*.suffix` wildcard with a dot boundary). **Linux deny-rest (enforced):** the child is
+> restricted to the proxy — landlock `ConnectTcp` on the proxy's ephemeral port (a child-hook
+> self-test proves the net rule is enforced, else refuse-loud) plus a TCP-only seccomp filter
+> (non-TCP IP sockets / AF_PACKET / io_uring → EPERM); a raw direct socket to a non-allowlisted
+> host fails. Child-side DNS is unavailable (UDP blocked); the proxy resolves targets. **macOS
+> gap (named, not hidden):** Seatbelt cannot filter by destination port/host, so the child is
+> steered at the proxy but a direct dial is NOT blocked — enforcement there is the proxy
+> allowlist for proxy users. **Residual (Linux):** landlock mediates ports, not addresses, so the
+> child could connect to any address on the proxy's ephemeral port (that port listens only on
+> loopback, so other addresses are dead in practice). Proxy setup failure refuses loud, never an
+> unconfined run. `Deny`/`Any`, `ResourceCaps`, and the fs/workspace confinement are unchanged.
+> **Deferred:** a `close_range` egress-hardening, a `shell` reconciler, an output-size cap,
 > read-confinement, cgroups, BSD `pledge`/`unveil`.
 >
 > **SP-6 s3 — a human-backed agent (who answers is a REGISTRY fact):** `AgentDefinition`

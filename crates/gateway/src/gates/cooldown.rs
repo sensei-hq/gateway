@@ -10,6 +10,66 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// A shareable snapshot of every cooling router's deadline, exported from
+/// one instance and applied to another (gh#197).
+///
+/// The snapshot is a pure copy of the live map: applying it REPLACES the
+/// recipient's cooldowns with the snapshot's contents, so a fresh `Gateway`
+/// applying a donor's snapshot ends up with exactly the donor's cooldown
+/// state. Pure reads/writes of the existing map — no cooldown logic is
+/// changed.
+#[derive(Debug, Clone, Default)]
+pub struct CooldownSnapshot {
+    /// Router id → cooling deadline (`Instant`).
+    pub cooldowns: HashMap<String, Instant>,
+}
+
+/// Best-effort, isolated observer of cooldown state changes, mirroring the
+/// lockout [`crate::gates::lockout::SelectionObserver`] shape (gh#197): the
+/// gateway **announces** a cooldown, the caller **persists** it (the
+/// tenant-agnostic core never persists). Registered via
+/// [`crate::engine::Gateway::with_cooldown_observer`] and fired by
+/// [`ConnectionCooldownSink`] on every cooldown the sink writes.
+pub trait CooldownObserver: Send + Sync {
+    /// Fired after the sink's write, with the router's NEW deadline, so an
+    /// observer re-seeds peers via
+    /// [`crate::engine::Gateway::apply_cooldown`].
+    fn on_cooldown(&self, router: &str, until: Instant);
+}
+
+/// Arc-backed, Clone registry shared between `Gateway` (registers via
+/// `with_cooldown_observer`) and the cooldown sink (fires). Empty until an
+/// observer is registered. Same shared-handle pattern as
+/// [`crate::gates::lockout::LockoutBroadcaster`].
+#[derive(Clone, Default)]
+pub struct CooldownBroadcaster {
+    observers: Arc<Mutex<Vec<Arc<dyn CooldownObserver>>>>,
+}
+
+impl CooldownBroadcaster {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn register(&self, obs: Arc<dyn CooldownObserver>) {
+        self.observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(obs);
+    }
+    /// Fire best-effort. Clone the handles out before calling so an observer
+    /// can't deadlock by re-entering the registry.
+    pub fn fire(&self, router: &str, until: Instant) {
+        let observers = self
+            .observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for o in observers {
+            o.on_cooldown(router, until);
+        }
+    }
+}
+
 /// In-memory per-router cooldown state (read by the gate, written by the sink).
 /// Arc-backed + Clone so a read reference and an owned sink copy share one map.
 #[derive(Clone, Default)]
@@ -45,6 +105,34 @@ impl ConnectionCooldownStore {
         }
         let now = Instant::now();
         m.retain(|_, until| *until > now);
+    }
+    /// Remove a router's cooldown (caller-driven release / manual override,
+    /// the cooldown analogue of `ModelLockoutStore::clear`).
+    pub fn clear(&self, router: &str) {
+        self.cooling
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(router);
+    }
+    /// Export a snapshot of every cooling router's deadline (gh#197).
+    ///
+    /// Pure read of the existing map — no cooldown logic is consulted or
+    /// mutated. The result can be applied to another store via
+    /// [`Self::apply_snapshot`] so two `Gateway` instances share health state.
+    pub fn export_snapshot(&self) -> CooldownSnapshot {
+        let cooling = self.cooling.lock().unwrap_or_else(|e| e.into_inner());
+        CooldownSnapshot {
+            cooldowns: cooling.clone(),
+        }
+    }
+    /// Replace every cooling router's deadline with `snapshot`'s contents
+    /// (gh#197).
+    ///
+    /// Pure write of the existing map — the cooldown gate/sink behavior is
+    /// untouched. An empty snapshot clears the map.
+    pub fn apply_snapshot(&self, snapshot: CooldownSnapshot) {
+        let mut cooling = self.cooling.lock().unwrap_or_else(|e| e.into_inner());
+        *cooling = snapshot.cooldowns;
     }
 }
 impl RouterHealthRead for ConnectionCooldownStore {
@@ -91,6 +179,7 @@ pub struct ConnectionCooldownSink {
     /// Deterministic per-router jitter fraction added to the SYNTHETIC cooldown
     /// to spread retry storms (Task 4). `0.0` ⇒ off (exactly `now + cooldown`).
     jitter_fraction: f64,
+    observers: CooldownBroadcaster,
 }
 
 impl ConnectionCooldownSink {
@@ -99,12 +188,14 @@ impl ConnectionCooldownSink {
         cooldown: Duration,
         eviction_cap: usize,
         jitter_fraction: f64,
+        observers: CooldownBroadcaster,
     ) -> Self {
         Self {
             store,
             cooldown,
             eviction_cap,
             jitter_fraction,
+            observers,
         }
     }
 }
@@ -138,6 +229,9 @@ impl HealthRecorder for ConnectionCooldownSink {
             self.store.start(o.router, until);
             // Bound the map on the write path only (reads/successes never grow it).
             self.store.evict_expired_over_cap(self.eviction_cap);
+            // Announce best-effort (gh#197, mirroring the lockout sink): the
+            // caller persists what the gateway announces and re-seeds peers.
+            self.observers.fire(o.router, until);
             Some(until)
         } else {
             None
@@ -191,6 +285,7 @@ mod tests {
 
     fn test_router_config() -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: "http://localhost:11434".to_string(),
             api_key_env: None,
             api_key: None,
@@ -222,6 +317,7 @@ mod tests {
         let gateway_config = GatewayConfig::default();
         let endpoint_health = FakeEndpointHealth;
         let lockout = crate::gates::lockout::ModelLockoutStore::new();
+        let caller_credentials = crate::selection::CallerCredentialScope::default();
         let ctx = SelectionCtx {
             capability: Capability::TextChat,
             budget: None,
@@ -239,6 +335,7 @@ mod tests {
             router_health: &store,
             model_lockout: &lockout,
             preferences: None,
+            caller_credentials: &caller_credentials,
         };
 
         // Not cooling yet → Admit.
@@ -267,7 +364,13 @@ mod tests {
     #[test]
     fn sink_cools_only_on_transport_fault() {
         let store = ConnectionCooldownStore::new();
-        let sink = ConnectionCooldownSink::new(store.clone(), Duration::from_secs(30), 4096, 0.0);
+        let sink = ConnectionCooldownSink::new(
+            store.clone(),
+            Duration::from_secs(30),
+            4096,
+            0.0,
+            CooldownBroadcaster::new(),
+        );
         let now = Instant::now();
 
         let timeout_err = GatewayError::Timeout {
@@ -364,7 +467,13 @@ mod tests {
         store.start("expired2", now - Duration::from_secs(1));
         store.start("active", now + Duration::from_secs(60));
         // Tiny cap so the next write trips eviction.
-        let sink = ConnectionCooldownSink::new(store.clone(), Duration::from_secs(30), 1, 0.0);
+        let sink = ConnectionCooldownSink::new(
+            store.clone(),
+            Duration::from_secs(30),
+            1,
+            0.0,
+            CooldownBroadcaster::new(),
+        );
 
         let timeout_err = GatewayError::Timeout {
             adapter: "a".into(),
@@ -414,7 +523,8 @@ mod tests {
     fn sink_no_jitter_when_fraction_zero() {
         let store = ConnectionCooldownStore::new();
         let base = Duration::from_secs(60);
-        let sink = ConnectionCooldownSink::new(store.clone(), base, 4096, 0.0);
+        let sink =
+            ConnectionCooldownSink::new(store.clone(), base, 4096, 0.0, CooldownBroadcaster::new());
         let now = Instant::now();
         let err = timeout_err();
         let until = sink
@@ -442,7 +552,8 @@ mod tests {
     fn sink_applies_deterministic_jitter_when_fraction_positive() {
         let store = ConnectionCooldownStore::new();
         let base = Duration::from_secs(1000); // large base ⇒ wide 500s jitter span
-        let sink = ConnectionCooldownSink::new(store.clone(), base, 4096, 0.5);
+        let sink =
+            ConnectionCooldownSink::new(store.clone(), base, 4096, 0.5, CooldownBroadcaster::new());
         let now = Instant::now();
         let err = timeout_err();
         let until = sink

@@ -10,10 +10,12 @@
 //! [`io`](kernel::types::io) request/response structs and encapsulate the
 //! HTTP.
 //!
-//! Adapters keep their own `struct`, `Model::id`, base-url / default-model
-//! consts, and any non-OpenAI-compat capabilities (image / audio); their
+//! Adapters keep their own `struct`, `Model::id`, base-url consts, and any
+//! non-OpenAI-compat capabilities (image / audio); their
 //! `ChatModel`/`EmbedModel` methods become thin delegations to the entry
-//! points here. See `docs/design/hf-inference-adapter.md` §3.
+//! points here. There is no default model: the request must pin one
+//! (the gateway injects it from config/chain), else the entry points
+//! return `missing_model_error`. See `docs/design/hf-inference-adapter.md` §3.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
@@ -22,17 +24,20 @@ use futures::Stream;
 use futures::stream::StreamExt;
 use reqwest::Client;
 
-use crate::base::{JsonEndpoint, error_from_response, http_json, resolve_api_key};
+use crate::base::{
+    JsonEndpoint, bounded_stream, build_streaming_client, error_from_response, http_json,
+    resolve_api_key, resolve_timeout,
+};
 use kernel::types::config::RouterConfig;
 use kernel::types::error::GatewayError;
-use kernel::types::io::{ChatRequest, ChatResponse};
+use kernel::types::io::{ChatRequest, ChatResponse, FinishReason};
 use kernel::types::request::{StreamChunk, ToolCall};
 
 mod convert;
 use convert::{
-    ChatCompletionRequest, ChatCompletionResponse, EmbedRequest, EmbedResponse, OpenAiStreamState,
-    StreamOptions, build_chat_messages, build_tools, from_openai_tool_call, process_stream_bytes,
-    to_response_format, to_tool_choice, usage_from_response,
+    ChatCompletionResponse, EmbedRequest, EmbedResponse, OpenAiStreamState,
+    build_chat_completion_request, cache_thinking_loss, from_openai_tool_call,
+    process_stream_bytes, usage_from_response,
 };
 
 /// Boxed streaming type shared by the capability traits.
@@ -50,14 +55,15 @@ const ADAPTER: &str = "openai_compat";
 
 /// Non-streaming chat completion against `{base_url}/v1/chat/completions`.
 ///
-/// Model = `req.model` else `default_model`. Auth = bearer from
-/// [`resolve_api_key`] (omitted when absent, e.g. local Ollama) plus any
-/// `cfg.headers`. Forwards tools + multimodal attachments and parses
-/// content + tool_calls + usage back out.
+/// Model = `req.model` (required: no baked-in fallback, gh#207).
+/// `adapter` names the caller in the missing-model error. Auth = bearer
+/// from [`resolve_api_key`] (omitted when absent, e.g. local Ollama)
+/// plus any `cfg.headers`. Forwards tools + multimodal attachments and
+/// parses content + tool_calls + usage back out.
 pub(crate) async fn chat(
     client: &Client,
     base_url: &str,
-    default_model: &str,
+    adapter: &str,
     cfg: &RouterConfig,
     req: &ChatRequest,
 ) -> Result<ChatResponse, GatewayError> {
@@ -65,22 +71,9 @@ pub(crate) async fn chat(
     let model = req
         .model
         .clone()
-        .unwrap_or_else(|| default_model.to_string());
+        .ok_or_else(|| crate::base::missing_model_error(adapter, "chat"))?;
 
-    let body = ChatCompletionRequest {
-        model: model.clone(),
-        messages: build_chat_messages(&req.messages, &req.system),
-        max_tokens: req.max_tokens,
-        temperature: req.temperature,
-        top_p: req.top_p,
-        stop: req.stop.clone(),
-        seed: req.seed,
-        stream: false,
-        stream_options: None,
-        tools: build_tools(&req.tools),
-        tool_choice: req.tool_choice.as_ref().map(to_tool_choice),
-        response_format: req.response_format.as_ref().map(to_response_format),
-    };
+    let body = build_chat_completion_request(req, model.clone(), false);
 
     let resp: ChatCompletionResponse = http_json(
         client,
@@ -101,13 +94,24 @@ pub(crate) async fn chat(
         .map(|tcs| tcs.iter().map(from_openai_tool_call).collect())
         .unwrap_or_default();
     let usage = usage_from_response(&resp.usage);
+    // gh#202: normalise the wire `finish_reason` (`stop`/`length`/
+    // `tool_calls`/`content_filter`) so non-streaming callers can tell a
+    // complete answer from a truncation.
+    let finish_reason = FinishReason::classify(
+        first.and_then(|c| c.finish_reason.as_deref()),
+        !tool_calls.is_empty(),
+    );
 
     Ok(ChatResponse {
         content,
         tool_calls,
         usage,
         model: Some(model),
-        degraded: false,
+        finish_reason,
+        // gh#203: a requested budget-thinking mode has no wire
+        // equivalent here — the reply is complete, but the loss is
+        // recorded rather than silently dropped.
+        degraded: cache_thinking_loss(req),
     })
 }
 
@@ -115,10 +119,15 @@ pub(crate) async fn chat(
 /// `stream: true`; parses the SSE `data:` frames into [`StreamChunk`]s,
 /// accumulating fragmented tool-call arguments per index and emitting the
 /// assembled calls on the terminal `finish_reason` chunk.
+///
+/// Streams run on a per-call streaming client (gh#194): the resolved
+/// `timeout_ms` bounds connect, the wait for the first byte, and the gap
+/// between chunks — never the whole stream, which a total deadline would
+/// cut mid-generation. The construction-time client callers pass to the
+/// unary [`chat`]/[`embed`] entry points stays for those paths.
 pub(crate) async fn chat_stream(
-    client: &Client,
     base_url: &str,
-    default_model: &str,
+    adapter: &str,
     cfg: &RouterConfig,
     req: &ChatRequest,
 ) -> Result<ChunkStream, GatewayError> {
@@ -126,26 +135,15 @@ pub(crate) async fn chat_stream(
     let model = req
         .model
         .clone()
-        .unwrap_or_else(|| default_model.to_string());
+        .ok_or_else(|| crate::base::missing_model_error(adapter, "chat"))?;
 
-    let body = ChatCompletionRequest {
-        model,
-        messages: build_chat_messages(&req.messages, &req.system),
-        max_tokens: req.max_tokens,
-        temperature: req.temperature,
-        top_p: req.top_p,
-        stop: req.stop.clone(),
-        seed: req.seed,
-        stream: true,
-        // Terminal streamed usage rides the last chunk (gh#103).
-        stream_options: Some(StreamOptions {
-            include_usage: true,
-        }),
-        tools: build_tools(&req.tools),
-        tool_choice: req.tool_choice.as_ref().map(to_tool_choice),
-        response_format: req.response_format.as_ref().map(to_response_format),
-    };
+    // NOTE (gh#203): streamed chunks carry no capability-loss channel,
+    // so a requested budget-thinking mode is unhonoured here without a
+    // degraded marker. The unary `chat` path records it.
+    let body = build_chat_completion_request(req, model.clone(), true);
 
+    let timeout = resolve_timeout(cfg);
+    let client = build_streaming_client(cfg)?;
     let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
     let mut request = client.post(&url).json(&body);
     if let Some(key) = &api_key {
@@ -155,7 +153,13 @@ pub(crate) async fn chat_stream(
         request = request.header(k.as_str(), v.as_str());
     }
 
-    let response = request.send().await?;
+    let response = tokio::time::timeout(timeout, request.send())
+        .await
+        .map_err(|_| GatewayError::Timeout {
+            adapter: ADAPTER.into(),
+            model: model.clone(),
+            duration_ms: timeout.as_millis() as u64,
+        })??;
     let status = response.status();
 
     if !status.is_success() {
@@ -194,17 +198,18 @@ pub(crate) async fn chat_stream(
         }
     });
 
-    Ok(Box::pin(stream))
+    Ok(bounded_stream(Box::pin(stream), timeout, ADAPTER, &model))
 }
 
 /// Batch embeddings against `{base_url}/v1/embeddings`.
 ///
-/// Model = `req.model` else `default_model`. Auth = bearer from
-/// [`resolve_api_key`] (omitted when absent) plus any `cfg.headers`.
+/// Model = `req.model` (required: no baked-in fallback, gh#207).
+/// `adapter` names the caller in the missing-model error. Auth = bearer
+/// from [`resolve_api_key`] (omitted when absent) plus any `cfg.headers`.
 pub(crate) async fn embed(
     client: &Client,
     base_url: &str,
-    default_model: &str,
+    adapter: &str,
     cfg: &RouterConfig,
     req: &kernel::types::io::EmbedRequest,
 ) -> Result<kernel::types::io::EmbedResponse, GatewayError> {
@@ -212,7 +217,7 @@ pub(crate) async fn embed(
     let model = req
         .model
         .clone()
-        .unwrap_or_else(|| default_model.to_string());
+        .ok_or_else(|| crate::base::missing_model_error(adapter, "embed"))?;
 
     let body = EmbedRequest {
         model,
@@ -243,19 +248,20 @@ pub(crate) async fn embed(
 
 /// Generate the standard OpenAI-compatible [`ChatModel`](kernel::adapters::capability::ChatModel)
 /// impl for an adapter whose `chat`/`chat_stream` just require an API key then delegate to
-/// `chat`/`chat_stream` with a default model — the "thin delegation" contract described in
+/// `chat`/`chat_stream` — the "thin delegation" contract described in
 /// this module's header. The adapter must have a `client: reqwest::Client` field.
+/// The request must pin a model (gh#207: no baked-in fallback); `$name`
+/// names the adapter in the missing-model and missing-key errors.
 ///
 /// - `$adapter` — the adapter type.
-/// - `model = $model` — default model id used when the request doesn't pin one.
 /// - `name = $name` — adapter name for the `Authentication` error when the key is missing.
 ///
 /// ```ignore
-/// crate::impl_openai_compat_chat!(OpenAIAdapter, model = DEFAULT_MODEL, name = "openai");
+/// crate::impl_openai_compat_chat!(OpenAIAdapter, name = "openai");
 /// ```
 #[macro_export]
 macro_rules! impl_openai_compat_chat {
-    ($adapter:ty, model = $model:expr, name = $name:literal) => {
+    ($adapter:ty, name = $name:literal) => {
         #[async_trait::async_trait]
         impl kernel::adapters::capability::ChatModel for $adapter {
             async fn chat(
@@ -269,7 +275,7 @@ macro_rules! impl_openai_compat_chat {
                 // Require a key up front (the shared core treats it as optional, since local
                 // providers need none); a missing one short-circuits to Authentication.
                 $crate::base::require_api_key(config, $name)?;
-                $crate::openai_compat::chat(&self.client, &config.url, $model, config, req).await
+                $crate::openai_compat::chat(&self.client, &config.url, $name, config, req).await
             }
 
             async fn chat_stream(
@@ -290,8 +296,7 @@ macro_rules! impl_openai_compat_chat {
                 kernel::types::error::GatewayError,
             > {
                 $crate::base::require_api_key(config, $name)?;
-                $crate::openai_compat::chat_stream(&self.client, &config.url, $model, config, req)
-                    .await
+                $crate::openai_compat::chat_stream(&config.url, $name, config, req).await
             }
         }
     };

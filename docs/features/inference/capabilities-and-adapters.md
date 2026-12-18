@@ -42,18 +42,23 @@ modalities:
 | Video | `VideoGenerate`   | text/image → video |
 | Decision | `Decision`     | state + typed questions (+ images) → probabilities, not text (System One, gh#72) |
 
-Only **7** of these have a corresponding `Payload` variant today
-(`crates/kernel/src/types/request.rs`): `Chat`, `Embed`, `Stt`, `Tts`,
-`ImageGenerate`, `VideoGenerate`, `Decision`. The other **5** are **reserved / future**:
+**8** of these have a corresponding `Payload` variant today
+(`crates/kernel/src/types/request.rs`): `Chat`, `Embed`, `Rerank`, `Stt`, `Tts`,
+`ImageGenerate`, `VideoGenerate`, `Decision`. The other **4** have no `Payload`
+of their own:
 
 - `TextComplete` **folds into `ChatModel`** — a single prompt is a one-message
   chat, so no distinct completion path is built unless a provider ever needs one.
-- `TextRerank`, `TextModerate`, `ImageEdit`, `ImageAnalyze` have no `Payload`, no
-  typed request/response, and no capability trait yet. They are documented as
-  reserved future traits (`RerankModel`, `ModerateModel`, `ImageEditModel`,
-  `ImageAnalyzeModel`), not implemented.
+- `TextModerate`, `ImageEdit`, `ImageAnalyze` are **deprecated** (gh#208):
+  no `Payload`, no typed request/response, and no capability trait. They name
+  speculative schema choices without a provider (a moderation category/score
+  vocabulary, image-edit mask semantics, an analyze output shape beyond vision
+  chat) and no consumer asked for them; the engine answers `Unsupported` for
+  them, and a provider integration that owns the choice revives the variant it
+  needs. (They were the reserved set; `TextRerank` left it when it was
+  implemented.)
 
-So the model builds exactly **7 capability traits** — the ones backed by a
+So the model builds exactly **8 capability traits** — the ones backed by a
 real `Payload`.
 
 ---
@@ -90,16 +95,17 @@ trait ChatModel: Model {
 #[async_trait] trait ImageModel: Model { async fn generate_image(&self, cfg: &RouterConfig, req: &ImageRequest) -> Result<ImageResponse, GatewayError>; }
 #[async_trait] trait VideoModel: Model { async fn generate_video(&self, cfg: &RouterConfig, req: &VideoRequest) -> Result<VideoResponse, GatewayError>; }
 #[async_trait] trait DecisionModel: Model { async fn decide(&self, cfg: &RouterConfig, req: &DecisionRequest) -> Result<DecisionResponse, GatewayError>; }
+#[async_trait] trait RerankModel: Model { async fn rerank(&self, cfg: &RouterConfig, req: &RerankRequest) -> Result<RerankResponse, GatewayError>; }
 ```
 
 Notes:
 
-- `DecisionModel` is non-streaming by contract — there is no `decide_stream`, and
-  `execute_stream` refuses every non-chat capability with `Unsupported`.
+- `DecisionModel` and `RerankModel` are non-streaming by contract — there is no `decide_stream` /
+  `rerank_stream`, and `execute_stream` refuses every non-chat capability with `Unsupported`.
 - `chat_stream` is the only default method — a provider without streaming inherits
   a `GatewayError::Unsupported` instead of being forced to write a stub. (`Unsupported`
   is a new variant added by this refactor to the existing `GatewayError` in
-  `crates/gateway/src/types/error.rs`.)
+  `crates/kernel/src/types/error.rs`.)
 - The naming convention is `*Model` (chat capability = `ChatModel`), chosen over
   `*Adapter` for readability as capability interfaces. The registry keeps the
   `Adapter` name.
@@ -121,18 +127,31 @@ more parallel-`Option` product type inside adapters.
 | `ImageGenerate`   | `ImageGenerate`   | `ImageModel` | `ImageRequest` | `ImageResponse` | `images` |
 | `VideoGenerate`   | `VideoGenerate`   | `VideoModel` | `VideoRequest` | `VideoResponse` | `videos` |
 | `Decision`        | `Decision`        | `DecisionModel` | `DecisionRequest` | `DecisionResponse` | `decisions`, `usage` |
+| `TextRerank`      | `Rerank`          | `RerankModel`   | `RerankRequest`   | `RerankResponse`   | `reranked`, `usage`  |
 
 The typed request/response structs mirror each `Payload` variant — e.g.
 `ChatRequest { model, messages, system, max_tokens, temperature, tools }` /
-`ChatResponse { content, tool_calls, usage, model }`; `EmbedRequest { model, texts }`
+`ChatResponse { content, tool_calls, usage, model, finish_reason }` — where
+`finish_reason` is the normalised stop (gh#202) described in
+[tool-calling](tool-calling.md#5-response-flow--receiving-tool-calls); `EmbedRequest { model, texts }`
 / `EmbedResponse { embeddings, usage }`; `DecisionRequest { model, state, questions,
 images, keep_alive }` / `DecisionResponse { answers, usage, model, degraded }`; and so
 on for STT, TTS, image, and video.
 
+`ChatRequest` also carries two optional prompt knobs (gh#203): `cacheable: bool`
+(request the provider cache the prompt prefix — Anthropic wires `cache_control`;
+OpenAI-compatible endpoints cache automatically) and `thinking: Option<ThinkingConfig>`
+(`Budget { budget_tokens }` → Anthropic extended thinking / Gemini `thinkingBudget`;
+`Effort { effort }` → OpenAI `reasoning_effort`). An adapter that cannot honour a
+requested knob parses it without effect and records the loss on
+`ChatResponse.degraded` — never silently dropped. Usage breakdowns carried on
+`ChatResponse.usage` (`cached_read_tokens`, `cache_write_tokens`, `reasoning_tokens`)
+are documented in [Budget & Cost](../governance/budget-and-cost.md).
+
 **Boundary translation lives in the engine**, not in adapters or consumers:
 
 - **In:** `InferenceRequest` → extract `Payload` → build the typed request,
-  injecting the chain-resolved `model` exactly as `engine.rs` does today.
+  injecting the chain-resolved `model` exactly as `engine/mod.rs` does today.
 - **Out:** typed response → assemble the unified `InferenceResponse`, filling only
   the relevant fields and attaching engine-owned cost/attempts.
 
@@ -141,6 +160,28 @@ Cross-cutting fields (`estimated_cost`, `actual_cost`, `attempts`, `success`) st
 `InferenceRequest` / `InferenceResponse` / `Payload` types are **kept unchanged**
 for wire compatibility with consumers (`sensei`, `strategos`), and
 `Gateway::execute(InferenceRequest) -> InferenceResponse` remains the facade.
+
+---
+
+## Usage reporting and costing (gh#241)
+
+Adapters report usage; the **engine** costs it (see
+[Budget & Cost](../governance/budget-and-cost.md) for `CostBasis`/`Attribution`).
+What each surface reports since gh#241:
+
+| Surface | Behaviour |
+|---|---|
+| Gemini | `output_tokens` **includes thinking tokens** (`thoughtsTokenCount` rides inside `candidatesTokenCount`); thinking is priced at the output rate and reported as `reasoning_tokens`. |
+| Anthropic | Cache reads/writes are reported **beside** `input_tokens` (unary `input_tokens` already includes cache reads — never double-count). Streamed input tokens arrive on `message_start` and are merged into the terminal usage, cache fields included. |
+| OpenRouter / Cloudflare (Workers AI) | Usage rides a **top-level** `usage` field, not the OpenAI `choices[0].usage` nest — the client reads the envelope the host actually sends. |
+| Ollama (chat) | `ChatResponseUsage` mirrored into `TokenUsage` (`prompt_eval_count` / `eval_count`). |
+| llama.cpp chat | Reports prompt/generated counts derived from the eval path (gh#241 S21). |
+| Media / TTS / local engines | Usually **no usage** — costed by the flat `per_request` fee when the operator declares one, else `Unpriced`/`Unmetered` semantics (never an invented zero). |
+
+The engine's rule is uniform: report usage → priced; flat-priced → the fee;
+served without usage → `Unmetered` (caps charged the candidate's presumption);
+no pricing configured → `Unpriced` (`cost: None`, skipped under a budget or dollar
+cap). Zero is an operator-declared price, never inferred from missing data.
 
 ---
 
@@ -159,6 +200,7 @@ struct AdapterRegistry {
     image: HashMap<String, Arc<dyn ImageModel>>,
     video: HashMap<String, Arc<dyn VideoModel>>,
     decision: HashMap<String, Arc<dyn DecisionModel>>,
+    rerank: HashMap<String, Arc<dyn RerankModel>>,
 }
 
 impl AdapterRegistry {
@@ -226,8 +268,11 @@ match request.capability {
 
 The real match lives in `crates/gateway/src/engine/dispatch.rs` and is exhaustive
 (no `_` arm), so a new `Capability` variant is a compile error until it is routed.
-`TextComplete` dispatches through the same arm as `TextChat` (to `ChatModel`); the four
-reserved capabilities return `GatewayError::Unsupported`.
+`TextComplete` dispatches through the same arm as `TextChat` (to `ChatModel`); the three
+deprecated capabilities (`TextModerate`, `ImageEdit`, `ImageAnalyze`) return
+`GatewayError::Unsupported`. `TextRerank` dispatches through `RerankModel` like the
+other real capabilities — a router with no registered reranker is an ordinary
+no-adapter miss, not `Unsupported`.
 
 Fallback-chain walking, circuit-breaker record-success/failure, attempt tracing,
 and budget filtering are **unchanged** — they already key off `Capability`.
@@ -235,7 +280,9 @@ and budget filtering are **unchanged** — they already key off `Capability`.
 Decision-specific engine behaviour:
 
 - **Validation before selection.** `execute` runs `validate_decision` on a
-  `Payload::Decision` before any candidate is selected. A structural violation — no
+  `Payload::Decision` before any candidate is selected (`execute_stream` runs the same
+  check after its capability check, so a malformed decision payload sent under a chat
+  capability is refused before a stream opens). A structural violation — no
   questions or more than `MAX_DECISION_QUESTIONS` (64), a `choice`/`score` question
   with fewer than `MIN_DECISION_CRITERIA` (2) criteria, a whitespace-only string
   `state` / `instructions` (an empty `{}` or `[]` is valid, as upstream), a blank
@@ -309,8 +356,11 @@ untouched; a *decision* adapter you register under `laya` is replaced by `build(
 as for every other auto-wired id).
 `llamacpp` (a self-hosted `llama-server`) is not the embedded `llama_cpp` engine.
 
-`noop` is the catch-all test/dev adapter — it claims all seven capabilities (its
-decision reply is an empty, `degraded` answer set).
+`noop` is the catch-all test/dev adapter — it claims all eight capabilities (its
+decision reply is an empty, `degraded` answer set). No cloud or embedded provider
+adapter implements `RerankModel` yet (gh#208): only `noop` and consumer-registered
+adapters carry rerank, and adding a provider reranker (e.g. Cohere, Together,
+Jina) is the follow-up that puts a real model behind the new trait.
 `base` and `async_job` under `crates/gateway/src/adapters/` are shared helpers, not
 providers, and implement no capability trait.
 
@@ -370,6 +420,7 @@ let req = InferenceRequest {
     budget: None, auth: None, panel: None, consensus: None,
     allow_fallback: true,
     credentials: Default::default(),
+    credential_policy: Default::default(),
     routing: None,
 };
 
@@ -395,8 +446,8 @@ Read the numbers for what they are:
 
 Routers:
 
-- **`ollama`** — local, keyless; default decision model `nimble` (used only by direct
-  adapter callers — through the engine the candidate's `api_model_id` is sent). Local
+- **`ollama`** — local, keyless; no default model: a call with no model is `InvalidRequest`
+  (through the engine the candidate's `api_model_id` is always sent). Local
   models only: Ollama rejects cloud models on this endpoint with a 400 (a
   `ProviderError`, so it falls back when the chain lists that trigger). Its two
   404s are reworded: a JSON not-found means the model is not pulled

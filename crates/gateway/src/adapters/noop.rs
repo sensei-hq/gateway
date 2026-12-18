@@ -59,6 +59,7 @@ impl crate::adapters::capability::ChatModel for NoopAdapter {
             tool_calls: Vec::new(),
             usage: None,
             model: None,
+            finish_reason: None,
             degraded: true,
         })
     }
@@ -165,6 +166,20 @@ impl crate::adapters::capability::DecisionModel for NoopAdapter {
 }
 
 #[async_trait]
+impl crate::adapters::capability::RerankModel for NoopAdapter {
+    async fn rerank(
+        &self,
+        _config: &RouterConfig,
+        _req: &kernel::types::io::RerankRequest,
+    ) -> Result<kernel::types::io::RerankResponse, GatewayError> {
+        Ok(kernel::types::io::RerankResponse {
+            degraded: true,
+            ..Default::default()
+        })
+    }
+}
+
+#[async_trait]
 impl crate::adapters::RegisterInto for NoopAdapter {
     async fn register_into(self: std::sync::Arc<Self>, reg: &crate::adapters::AdapterRegistry) {
         reg.register_chat(self.clone()).await;
@@ -173,7 +188,8 @@ impl crate::adapters::RegisterInto for NoopAdapter {
         reg.register_tts(self.clone()).await;
         reg.register_image(self.clone()).await;
         reg.register_video(self.clone()).await;
-        reg.register_decision(self).await;
+        reg.register_decision(self.clone()).await;
+        reg.register_rerank(self).await;
     }
 }
 
@@ -189,6 +205,7 @@ mod tests {
 
     fn test_config() -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -212,6 +229,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         }
     }
 
@@ -241,5 +260,13 @@ mod tests {
 
         let second = stream.next().await;
         assert!(second.is_none());
+    }
+
+    #[test]
+    fn the_noop_adapter_does_not_present_router_credentials() {
+        assert!(
+            !NoopAdapter.uses_router_credential(),
+            "the degraded placeholder never serves a caller-keyed attempt"
+        );
     }
 }

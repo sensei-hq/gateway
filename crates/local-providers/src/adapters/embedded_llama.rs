@@ -156,6 +156,14 @@ impl kernel::adapters::capability::Model for EmbeddedLlamaAdapter {
     }
 }
 
+/// Whether the request asked for a cache/thinking mode this local
+/// adapter cannot honour (gh#203) — the caller records it on the
+/// response's `degraded` flag instead of silently dropping it.
+/// Local inference reports no cached or thinking usage either.
+pub(crate) fn cache_thinking_loss(req: &ChatRequest) -> bool {
+    req.cacheable || req.thinking.is_some()
+}
+
 #[async_trait]
 impl kernel::adapters::capability::ChatModel for EmbeddedLlamaAdapter {
     async fn chat(
@@ -176,7 +184,7 @@ impl kernel::adapters::capability::ChatModel for EmbeddedLlamaAdapter {
             self.err("embedded-llama requires request.model (the model id to load)")
         })?;
         let worker = self.worker_for(model_id, WorkerMode::Generation).await?;
-        let content = worker.generate(
+        let (content, finish_reason, usage) = worker.generate_with_usage(
             &req.messages,
             req.system.as_deref(),
             req.max_tokens,
@@ -185,9 +193,10 @@ impl kernel::adapters::capability::ChatModel for EmbeddedLlamaAdapter {
         Ok(ChatResponse {
             content: Some(content),
             tool_calls: Vec::new(),
-            usage: None,
+            usage: Some(usage),
             model: Some(model_id.to_string()),
-            degraded: false,
+            finish_reason: Some(finish_reason),
+            degraded: cache_thinking_loss(req),
         })
     }
 
@@ -248,6 +257,39 @@ impl kernel::adapters::RegisterInto for EmbeddedLlamaAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kernel::types::request::ThinkingConfig;
+
+    #[test]
+    fn cache_and_thinking_requests_record_capability_loss() {
+        let base = ChatRequest {
+            model: None,
+            messages: Vec::new(),
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        };
+        assert!(!cache_thinking_loss(&base));
+        let cacheable = ChatRequest {
+            cacheable: true,
+            ..base.clone()
+        };
+        assert!(cache_thinking_loss(&cacheable));
+        let budget = ChatRequest {
+            thinking: Some(ThinkingConfig::Budget {
+                budget_tokens: 1024,
+            }),
+            ..base
+        };
+        assert!(cache_thinking_loss(&budget));
+    }
     use kernel::registry::{ModelEntry, ModelFormat, ModelSource};
     use kernel::types::request::{Message, MessageRole};
     // ExternalResolver is a concrete resolver from the local engine; see the
@@ -300,8 +342,11 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         let cfg = RouterConfig {
+            adapter: None,
             url: "embedded://embedded-llama".into(),
             api_key_env: None,
             api_key: None,
@@ -337,6 +382,7 @@ mod tests {
             EmbeddedLlamaAdapter::with_shared_backend("embedded-llama", Arc::new(resolver))
                 .expect("backend");
         let cfg = RouterConfig {
+            adapter: None,
             url: "embedded://embedded-llama".into(),
             api_key_env: None,
             api_key: None,
@@ -359,6 +405,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
         let chat_resp = adapter.chat(&cfg, &chat_req).await.expect("chat");
         assert!(chat_resp.content.is_some());

@@ -19,6 +19,7 @@ pub struct GatewayConfig {
 
 ```rust
 RouterConfig {
+    adapter: None,                              // adapter kind; None = the router id
     url: "https://api.openai.com/v1".into(),
     api_key_env: Some("OPENAI_API_KEY".into()), // env var name to read at call time
     api_key: None,                              // OR a literal key (takes precedence)
@@ -32,6 +33,17 @@ RouterConfig {
 daemon pattern is to resolve a secret (e.g. from the OS keychain) and inject it into
 `api_key` before handing the config to the gateway — the library never reaches for a
 secret itself. `Debug` on `RouterConfig` redacts the key.
+
+**Adapter kind:** `adapter` names the wire implementation the facade builds for
+this router. `None` — and an absent key in a config file — means "the router's
+own id", so existing configs wire exactly as before. Set it to share one kind
+across several routers: `groq` and `azure` both with `adapter: Some("openai")`
+register separately (each with its own `url` and key) while speaking the OpenAI
+wire. Only the OpenAI-compatible and System One families can register under a
+router id other than the kind; every other kind requires the router id to equal
+the kind. The facade picks the adapter by kind, and a router whose kind matches
+nothing is recorded in `Facade::skipped` (and fails `strict` `try_build`) rather
+than passing silently.
 
 ## ModelConfig — a callable model
 
@@ -154,6 +166,17 @@ let config = GatewayBuilder::new()
 referencing an unknown model, a model whose `provider` has no router, a model whose
 `max_output_tokens` is 0, and a model whose `pricing` carries a non-finite or negative
 value (`model '<id>' has unusable pricing: <reason>`).
+
+Quota limits in `constraints` are `QuotaLimit { unit, window, limit }` with
+`unit: Requests | InputTokens | OutputTokens | TotalTokens | CostUsdMillis` and
+rolling `window: Day | Week | Month` (`ConstraintsConfig.require_auth` additionally
+refuses auth-less requests outright). **Invalid pairing:** a `CostUsdMillis` limit
+anywhere, or any per-caller limit, requires a store that holds reservations
+atomically — `Gateway::try_new_with_store` rejects the pairing at build and requests
+fail closed with `InvalidConfig` until the store returns `true` from
+`enforces_hard_caps` (the hard-cap contract; `gateway::store_conformance` checks it).
+`pricing: None` on a model means **unpriced** — never free: it is skipped under a
+budget or dollar cap and its cost reports basis `Unpriced` (see recipes.md).
 
 ## Load from JSON instead
 

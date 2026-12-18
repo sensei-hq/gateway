@@ -16,6 +16,16 @@ pub enum JournalError {
         stored: i32,
         expected: i32,
     },
+    /// A journal append whose signal payload exceeds
+    /// [`MAX_SIGNAL_PAYLOAD_BYTES`](crate::journal::MAX_SIGNAL_PAYLOAD_BYTES) (AG-8
+    /// #138). The append writes nothing — a caller-caused refusal, not a backend
+    /// fault, so it is terminal under the scheduler's retry allowlist.
+    #[error("signal payload for run {run:?} is {bytes} bytes, over the {cap}-byte journal cap")]
+    PayloadTooLarge {
+        run: RunId,
+        bytes: usize,
+        cap: usize,
+    },
 }
 
 /// A top-level orchestrator error.
@@ -92,6 +102,11 @@ pub enum OrchestratorError {
     // writing dead arms against a decision this crate no longer owns.
     #[error("agent node {node:?} exceeded max_steps")]
     AgentMaxStepsExceeded { node: NodeId },
+    // gh#202: a model turn ended at the token cap (`finish_reason=length`),
+    // which is a truncation, not a final answer — the node fails rather
+    // than completing with the partial text.
+    #[error("agent node {node:?} response truncated (finish_reason=length)")]
+    AgentTruncated { node: NodeId },
     #[error(
         "consolidate {node:?} starved: {have} viable input(s), need {need} — refusing to synthesize over too few survivors"
     )]
@@ -124,6 +139,20 @@ pub enum OrchestratorError {
     /// scheduler retries a backend fault, and this is the one backend fault a retry must
     /// not cure. A run that raises it is filed terminal for an operator, who can reconcile
     /// the provider-side spend before re-driving.
+    /// #193: a human answer was refused before anything was journaled — the
+    /// principal is not on the node's approver list (and is not the run's
+    /// issuer), or the wired [`Authorizer`](crate::principal::Authorizer)
+    /// did not validate the identity. Raised by the executor's answer APIs
+    /// (`answer_gate`, `answer_signal`, `answer_agent`, `answer_loop_gate`,
+    /// `answer_loop_once`, `answer_tool_confirm`); a refusal is a caller
+    /// refusal, never a journal write, so a run that raises it has journaled
+    /// NOTHING new — the caller can correct the principal or the list and
+    /// answer again.
+    #[error("principal {principal:?} is not authorized to answer node {node:?}")]
+    NotAuthorized {
+        principal: crate::principal::Principal,
+        node: NodeId,
+    },
     #[error(
         "spend not recorded at {node:?}: a paid model call's usage could not be journaled ({source}) — not retried automatically, because a re-drive would dispatch and pay for the call again"
     )]

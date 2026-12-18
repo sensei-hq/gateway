@@ -227,13 +227,19 @@ impl FacadeBuilder {
     }
 }
 
-/// Register the cloud adapter matching each well-known router name from config
-/// (`openrouter` gets both its OpenAI-wire chat adapter and a System One
-/// decision adapter; `typesafe`, `cloudflare`, `llamacpp`, `sglang` and `laya`
-/// are decision-only),
+/// Register the cloud adapter matching each router's adapter kind from config
+/// — `RouterConfig::adapter`, defaulting to the router id (gh#201), so a
+/// second router of the same kind (a second OpenAI-compatible endpoint)
+/// wires under its own id. (`openrouter` gets both its OpenAI-wire chat
+/// adapter and a System One decision adapter; `typesafe`, `cloudflare`,
+/// `llamacpp`, `sglang` and `laya` are decision-only),
 /// returning `(router, error)` for any that failed to build. `bedrock` (which
-/// needs explicit AWS SDK setup) and unrecognised router names are skipped for
-/// the caller to register manually via the shared registry.
+/// needs explicit AWS SDK setup) is a known kind the caller registers manually
+/// via the shared registry — it is neither built nor reported skipped. A
+/// router whose kind matches nothing is reported as a failure (it reaches
+/// `Facade::skipped` and fails `strict` `try_build`); so is a fixed-id
+/// adapter whose kind differs from the router id (it cannot register under
+/// any id but its kind, so it cannot serve this router).
 #[cfg(feature = "cloud")]
 async fn register_cloud_from_config(
     registry: &AdapterRegistry,
@@ -253,7 +259,28 @@ async fn register_cloud_from_config(
 
     let mut failures = Vec::new();
     for (id, router) in &config.routers {
-        let outcome: Option<Result<(), GatewayError>> = match id.as_str() {
+        // The adapter kind selects the wire; the router id is where the
+        // adapter registers (the engine dispatches by router id). An absent
+        // `adapter` means the kind IS the router id (pre-gh#201 configs).
+        let kind = router.adapter.as_deref().unwrap_or(id.as_str());
+        // Only the OpenAI-compatible and System One families can register
+        // under a router id other than their kind. A fixed-id kind under a
+        // different router id would register under the kind and leave the
+        // router undispatched — report it instead of building it.
+        let renamable = matches!(
+            kind,
+            "openai" | "openrouter" | "typesafe" | "llamacpp" | "sglang" | "laya"
+        );
+        if kind != "bedrock" && id.as_str() != kind && !renamable {
+            failures.push((
+                id.clone(),
+                GatewayError::InvalidConfig(format!(
+                    "adapter kind '{kind}' cannot be registered under router id '{id}'"
+                )),
+            ));
+            continue;
+        }
+        let outcome: Option<Result<(), GatewayError>> = match kind {
             "anthropic" => Some(
                 reg(
                     registry,
@@ -261,7 +288,16 @@ async fn register_cloud_from_config(
                 )
                 .await,
             ),
-            "openai" => Some(reg(registry, cp::openai::OpenAIAdapter::from_config(router)).await),
+            // Registers under the ROUTER id (gh#201): a second
+            // OpenAI-compatible endpoint (`groq`, `azure`) dispatches
+            // separately while speaking this wire.
+            "openai" => Some(
+                reg(
+                    registry,
+                    cp::openai::OpenAIAdapter::from_config_with_id(id, router),
+                )
+                .await,
+            ),
             "gemini" => Some(reg(registry, cp::gemini::GeminiAdapter::from_config(router)).await),
             "grok" => Some(reg(registry, cp::grok::GrokAdapter::from_config(router)).await),
             "ollama" => Some(reg(registry, cp::ollama::OllamaAdapter::from_config(router)).await),
@@ -302,17 +338,14 @@ async fn register_cloud_from_config(
             "openrouter" => Some(
                 match reg(
                     registry,
-                    cp::openai::OpenAIAdapter::from_config_with_id("openrouter", router),
+                    cp::openai::OpenAIAdapter::from_config_with_id(id, router),
                 )
                 .await
                 {
                     Ok(()) => {
                         reg(
                             registry,
-                            cp::systemone::SystemOneAdapter::from_config_with_id(
-                                "openrouter",
-                                router,
-                            ),
+                            cp::systemone::SystemOneAdapter::from_config_with_id(id, router),
                         )
                         .await
                     }
@@ -322,7 +355,7 @@ async fn register_cloud_from_config(
             "typesafe" => Some(
                 reg(
                     registry,
-                    cp::systemone::SystemOneAdapter::from_config_with_id("typesafe", router),
+                    cp::systemone::SystemOneAdapter::from_config_with_id(id, router),
                 )
                 .await,
             ),
@@ -337,14 +370,19 @@ async fn register_cloud_from_config(
                 )
                 .await,
             ),
-            id @ ("llamacpp" | "sglang" | "laya") => Some(
+            "llamacpp" | "sglang" | "laya" => Some(
                 reg(
                     registry,
                     cp::systemone::SystemOneAdapter::from_config_with_id(id, router),
                 )
                 .await,
             ),
-            _ => None,
+            // A known kind the caller builds and registers manually (AWS SDK
+            // setup): neither built here nor reported skipped.
+            "bedrock" => None,
+            _ => Some(Err(GatewayError::InvalidConfig(format!(
+                "unknown adapter kind '{kind}'"
+            )))),
         };
         if let Some(Err(e)) = outcome {
             failures.push((id.clone(), e));
@@ -365,6 +403,7 @@ mod tests {
 
     fn router(enabled: bool) -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -453,6 +492,8 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -460,9 +501,12 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         }
     }
 
@@ -533,6 +577,7 @@ mod cloud_tests {
 
     fn router() -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: "https://example.test".to_string(),
             api_key_env: None,
             api_key: None,
@@ -546,8 +591,8 @@ mod cloud_tests {
     #[tokio::test]
     async fn build_registers_known_cloud_routers_and_skips_unknown() {
         // `openai` / `anthropic` are recognised (their `from_config` builds a
-        // client without needing a key); an unrecognised router is skipped, not
-        // treated as a failure.
+        // client without needing a key); an unrecognised router is skipped
+        // (gh#201: recorded in `Facade::skipped`), not treated as a failure.
         let routers = HashMap::from([
             ("openai".to_string(), router()),
             ("anthropic".to_string(), router()),
@@ -572,6 +617,17 @@ mod cloud_tests {
         assert!(
             !adapters.iter().any(|a| a == "totally-unknown-router"),
             "unknown router must be skipped, got {adapters:?}"
+        );
+        assert_eq!(
+            facade.skipped.routers.len(),
+            1,
+            "the unmatched router must be recorded as skipped, got: {:?}",
+            facade.skipped
+        );
+        assert!(
+            facade.skipped.routers[0].contains("totally-unknown-router"),
+            "the skip names the router: {:?}",
+            facade.skipped.routers
         );
     }
 
@@ -638,7 +694,11 @@ mod cloud_tests {
             .mount(&server)
             .await;
 
-        let at = |url: String| RouterConfig { url, ..router() };
+        let at = |url: String| RouterConfig {
+            adapter: None,
+            url,
+            ..router()
+        };
         let cloudflare = at(format!("{}/client/v4/accounts/acct/ai", server.uri()));
         let self_hosted = at(server.uri());
         let routers = HashMap::from([
@@ -713,6 +773,7 @@ mod cloud_tests {
             .mount(&server)
             .await;
         let laya = RouterConfig {
+            adapter: None,
             url: server.uri(),
             ..router()
         };
@@ -746,7 +807,7 @@ mod cloud_tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, GatewayError::InputRejected { adapter, message }
+            matches!(&err, GatewayError::InputRejected { adapter, message, .. }
                 if adapter == "laya" && message.contains("does not read images")),
             "{err:?}"
         );
@@ -767,6 +828,300 @@ mod cloud_tests {
             .build()
             .await;
         assert!(!facade.gateway.is_configured().await);
+    }
+
+    /// gh#201: two routers sharing ONE adapter kind both wire under their own
+    /// router ids and dispatch — a second OpenAI-compatible endpoint
+    /// (`groq`, `azure`) is no longer unwireable.
+    #[tokio::test]
+    async fn two_routers_sharing_openai_kind_both_wire_and_dispatch() {
+        use crate::types::io::ChatRequest;
+        use crate::types::request::{Message, MessageRole};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server_a = MockServer::start().await;
+        let server_b = MockServer::start().await;
+        let canned = serde_json::json!({
+            "choices": [{
+                "message": {"content": "Hello from mock OpenAI!"},
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 12,
+                "completion_tokens": 6,
+                "total_tokens": 18
+            }
+        });
+        for server in [&server_a, &server_b] {
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&canned))
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+
+        let groq = RouterConfig {
+            url: server_a.uri(),
+            api_key: Some("test-groq-key".to_string()),
+            adapter: Some("openai".to_string()),
+            ..router()
+        };
+        let azure = RouterConfig {
+            url: server_b.uri(),
+            api_key: Some("test-azure-key".to_string()),
+            adapter: Some("openai".to_string()),
+            ..router()
+        };
+        let routers = HashMap::from([
+            ("groq".to_string(), groq.clone()),
+            ("azure".to_string(), azure.clone()),
+        ]);
+        let builder = FacadeBuilder::new(GatewayConfig {
+            routers,
+            ..Default::default()
+        });
+        let registry = builder.registry().clone();
+        let facade = builder.build().await;
+
+        assert!(
+            facade.skipped.is_empty(),
+            "both shared-kind routers must wire, got: {:?}",
+            facade.skipped
+        );
+        let adapters = facade.gateway.list_adapters().await;
+        for id in ["groq", "azure"] {
+            assert!(
+                adapters.iter().any(|a| a == id),
+                "router '{id}' must register under its own id, got {adapters:?}"
+            );
+        }
+
+        let req = ChatRequest {
+            model: Some("gpt-4o-mini".to_string()),
+            messages: vec![Message::text(MessageRole::User, "hi")],
+            system: None,
+            max_tokens: Some(128),
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        };
+        for (id, cfg) in [("groq", &groq), ("azure", &azure)] {
+            let adapter = registry
+                .chat(id)
+                .await
+                .unwrap_or_else(|| panic!("router '{id}' must wire"));
+            let resp = adapter
+                .chat(cfg, &req)
+                .await
+                .unwrap_or_else(|e| panic!("router '{id}' must dispatch: {e}"));
+            assert_eq!(
+                resp.content.as_deref(),
+                Some("Hello from mock OpenAI!"),
+                "router '{id}' answered through the OpenAI wire"
+            );
+        }
+    }
+
+    /// gh#201: a router whose adapter kind matches nothing is recorded in
+    /// `Facade::skipped`, and `try_build` fails it under `strict`.
+    #[tokio::test]
+    async fn unmatched_router_kind_is_skipped_and_strict_try_build_fails() {
+        let routers = HashMap::from([("totally-unknown-router".to_string(), router())]);
+        let config = GatewayConfig {
+            routers,
+            ..Default::default()
+        };
+
+        let facade = FacadeBuilder::new(config).build().await;
+        assert_eq!(
+            facade.skipped.routers.len(),
+            1,
+            "the unmatched router must be recorded as skipped, got: {:?}",
+            facade.skipped
+        );
+        assert!(
+            facade.skipped.routers[0].contains("totally-unknown-router"),
+            "the skip names the router: {:?}",
+            facade.skipped.routers
+        );
+        assert!(
+            facade.skipped.routers[0].contains("unknown adapter kind"),
+            "the skip names the unknown kind: {:?}",
+            facade.skipped.routers
+        );
+        assert!(
+            facade.gateway.list_adapters().await.is_empty(),
+            "no adapter may register for an unmatched kind"
+        );
+
+        let routers = HashMap::from([("totally-unknown-router".to_string(), router())]);
+        let config = GatewayConfig {
+            routers,
+            ..Default::default()
+        };
+        let err = FacadeBuilder::new(config)
+            .strict(true)
+            .try_build()
+            .await
+            .err()
+            .expect("strict try_build must fail on an unwired router");
+        assert_eq!(
+            err.routers.len(),
+            1,
+            "strict Err carries the skips: {err:?}"
+        );
+
+        let routers = HashMap::from([("totally-unknown-router".to_string(), router())]);
+        let config = GatewayConfig {
+            routers,
+            ..Default::default()
+        };
+        let facade = FacadeBuilder::new(config)
+            .try_build()
+            .await
+            .expect("non-strict try_build stays lenient");
+        assert_eq!(facade.skipped.routers.len(), 1);
+    }
+
+    /// gh#201: an adapter whose id is fixed (no per-router registration) cannot
+    /// serve a router id that differs from its kind — that combination is
+    /// recorded as skipped instead of silently registering under the kind id.
+    #[tokio::test]
+    async fn fixed_id_adapter_under_a_different_router_id_is_skipped() {
+        let claude_alt = RouterConfig {
+            adapter: Some("anthropic".to_string()),
+            ..router()
+        };
+        let routers = HashMap::from([("claude-alt".to_string(), claude_alt)]);
+        let config = GatewayConfig {
+            routers,
+            ..Default::default()
+        };
+
+        let facade = FacadeBuilder::new(config).build().await;
+        assert_eq!(
+            facade.skipped.routers.len(),
+            1,
+            "a fixed-id adapter under another router id must be skipped, got: {:?}",
+            facade.skipped
+        );
+        assert!(
+            facade.skipped.routers[0].contains("claude-alt"),
+            "the skip names the router: {:?}",
+            facade.skipped.routers
+        );
+        assert!(
+            !facade
+                .gateway
+                .list_adapters()
+                .await
+                .iter()
+                .any(|a| a == "anthropic"),
+            "the adapter must not silently register under the kind id"
+        );
+    }
+    /// Every adapter kind the facade builds declares that it presents the
+    /// per-call credential (gh#240 S4) — including the SystemOne kinds and
+    /// any kind an `openai_compat` macro generates. A key-reading adapter
+    /// missed here would serve caller-keyed attempts on ambient auth.
+    #[tokio::test]
+    async fn every_adapter_the_facade_builds_presents_router_credentials() {
+        // (router id == kind, capability map that holds it)
+        let chat_kinds = [
+            "anthropic",
+            "openai",
+            "gemini",
+            "grok",
+            "ollama",
+            "huggingface",
+            "together",
+            "openrouter",
+        ];
+        let image_kinds = ["fal", "flux", "stability", "recraft", "replicate"];
+        let video_kinds = ["kling", "luma", "runway"];
+        let decision_kinds = ["cloudflare", "typesafe", "llamacpp", "sglang", "laya"];
+
+        let mut routers = HashMap::new();
+        for kind in chat_kinds
+            .iter()
+            .chain(image_kinds.iter())
+            .chain(video_kinds.iter())
+            .chain(decision_kinds.iter())
+        {
+            routers.insert(kind.to_string(), router());
+        }
+        let config = GatewayConfig {
+            routers,
+            models: HashMap::new(),
+            chains: HashMap::new(),
+            constraints: Default::default(),
+            panels: Default::default(),
+            consensus: Default::default(),
+        };
+
+        let facade = FacadeBuilder::new(config).build().await;
+        assert!(
+            facade.skipped.is_empty(),
+            "every kind builds: {:?}",
+            facade.skipped.routers
+        );
+
+        for kind in chat_kinds {
+            let adapter = facade
+                .gateway
+                .adapters
+                .chat(kind)
+                .await
+                .unwrap_or_else(|| panic!("facade registered a chat adapter for {kind}"));
+            assert!(
+                adapter.uses_router_credential(),
+                "facade kind {kind} must declare it presents the per-call credential"
+            );
+        }
+        for kind in image_kinds {
+            let adapter = facade
+                .gateway
+                .adapters
+                .image(kind)
+                .await
+                .unwrap_or_else(|| panic!("facade registered an image adapter for {kind}"));
+            assert!(
+                adapter.uses_router_credential(),
+                "facade kind {kind} must declare it presents the per-call credential"
+            );
+        }
+        for kind in decision_kinds {
+            let adapter = facade
+                .gateway
+                .adapters
+                .decision(kind)
+                .await
+                .unwrap_or_else(|| panic!("facade registered a decision adapter for {kind}"));
+            assert!(
+                adapter.uses_router_credential(),
+                "facade kind {kind} must declare it presents the per-call credential"
+            );
+        }
+        for kind in video_kinds {
+            let adapter = facade
+                .gateway
+                .adapters
+                .video(kind)
+                .await
+                .unwrap_or_else(|| panic!("facade registered a video adapter for {kind}"));
+            assert!(
+                adapter.uses_router_credential(),
+                "facade kind {kind} must declare it presents the per-call credential"
+            );
+        }
     }
 }
 
@@ -797,6 +1152,7 @@ mod pricing_tests {
     /// produced.
     fn bench_router() -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -843,6 +1199,7 @@ mod pricing_tests {
                         output_per_1k: 0.5,
                         per_request: None,
                         cached_input_per_1k: None,
+                        cache_write_per_1k: None,
                     }),
                 ),
             ),
@@ -855,6 +1212,7 @@ mod pricing_tests {
                         output_per_1k: -1.0,
                         per_request: None,
                         cached_input_per_1k: None,
+                        cache_write_per_1k: None,
                     }),
                 ),
             ),
@@ -910,6 +1268,8 @@ mod pricing_tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -917,12 +1277,15 @@ mod pricing_tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: Some(RoutingPreferences {
                 sort: Some(SortKey::Price),
                 ..Default::default()
             }),
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         }
     }
 
@@ -985,7 +1348,9 @@ mod pricing_tests {
             Err(GatewayError::AllAttemptsFailed {
                 attempts_detail, ..
             }) => attempts_detail.iter().map(|a| a.model.clone()).collect(),
-            other => panic!("expected AllAttemptsFailed carrying the walk order, got: {other:?}"),
+            other => {
+                panic!("expected AllAttemptsFailed carrying the walk order, got: {other:?}")
+            }
         };
 
         assert_eq!(

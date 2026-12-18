@@ -2,6 +2,7 @@
 //! gateway, journaling every step so a crashed run can resume (Task 4).
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::Arc;
 
 use gateway::Gateway;
@@ -11,10 +12,12 @@ use orchestrator_core::{
     OrchestratorError, OrchestratorHooks, PLANNER_AREA, Planner, PlannerSelector, Registry,
     RegistryHandle, RunBudget, RunId, Scope, Seq, SystemClock, TokenBudget, effect_id,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::agent::tools::{ReconcileRegistry, ToolRegistry};
 
 mod agent;
+mod answer;
 mod branch;
 mod content;
 mod dispatch;
@@ -33,6 +36,25 @@ use support::{
     GatewayDisposition, build_request, classify_gateway_error, consolidate_compaction_target,
     fold_journal, input_hash, project_agent_outputs, ready_nodes,
 };
+
+/// Who a run's model calls are metered against (gh#241 S19). One
+/// [`Executor`] drives many runs, so the caller is resolved per run, at
+/// dispatch — never a per-executor value (that would charge every run to
+/// one subject) and never a journaled field (limits frozen at submit
+/// would outlive a cap the operator lowered mid-pause; the journal stays
+/// untouched). Independent of `with_issuer`: the issuer is a human-gate
+/// principal, the caller is a metering identity — a consumer's resolver
+/// may derive one from the other.
+#[async_trait::async_trait]
+pub trait CallerResolver: Send + Sync {
+    /// The caller for `run`. `Ok(None)` dispatches without identity
+    /// (refused by the gateway under `require_auth`); `Err` fails the
+    /// node and nothing is dispatched.
+    async fn caller(
+        &self,
+        run: RunId,
+    ) -> Result<Option<kernel::types::request::AuthContext>, OrchestratorError>;
+}
 
 /// The deterministic executor over a durable journal, wired to the gateway.
 #[derive(Clone)]
@@ -99,6 +121,16 @@ pub struct Executor {
     context: Option<Arc<dyn ContextStore>>,
     /// Best-effort observability hooks (§15). `None` ⇒ no firing (byte-identical).
     hooks: Option<Arc<dyn OrchestratorHooks>>,
+    /// #205: dispatch AGENT ReAct turns over `Gateway::execute_stream` instead
+    /// of `Gateway::execute`, forwarding each content chunk to
+    /// `on_agent_stream_chunk` and each fallover step to
+    /// `on_agent_model_attempt`. **Default false — behavior byte-identical:
+    /// every turn dispatches unary exactly as before.** Streaming is
+    /// OBSERVABLE ONLY: the completed turn is assembled from the stream and
+    /// journaled in the same shape a unary turn journals, so replay/resume
+    /// never reads chunks. Only the agent turn path is affected — no other
+    /// producer streams. Set via [`with_agent_streaming`](Self::with_agent_streaming).
+    streaming: bool,
     /// A hot-reload handle (SP-2 slice 5). When wired, each run pins the handle's
     /// current registry + config generation at entry. `None` ⇒ the fixed `registry`.
     handle: Option<RegistryHandle>,
@@ -116,6 +148,34 @@ pub struct Executor {
     /// Run-scoped expansion counters (seeded from the journal on resume) the caps
     /// are checked against. Reset per run by `run_inner`/`start_inner`.
     expansion_counters: Arc<ExpansionCounters>,
+    /// AG-8 #146: the fallback chain a resumed coordinator re-plans at (the
+    /// lower tier). Configured via
+    /// [`with_resume_chain`](Self::with_resume_chain); `None` (the default) ⇒
+    /// resumed iterations re-plan at the planner's own chains, byte-identical.
+    resume_chain: Option<String>,
+    /// Whether THIS drive continues a journaled run (`start` with a non-empty
+    /// journal) rather than starting a fresh one. Set on the per-drive clone in
+    /// `start_inner` exactly like the expansion seed; read by the Loop-`Expand`
+    /// arm to decide whether the resume tier applies.
+    resumed: bool,
+    /// #193: who submits runs started by THIS executor, journaled onto
+    /// `RunStarted.issuer` at submit, so the answer APIs can honor "the issuer
+    /// may always answer" from the journal rather than from whichever executor
+    /// happens to be answering. `None` (the default) ⇒ runs are submitted
+    /// with no issuer — the approver lists then stand alone. Set via
+    /// [`with_issuer`](Self::with_issuer).
+    issuer: Option<orchestrator_core::Principal>,
+    /// #193: the identity validator the answer APIs consult before journaling
+    /// a human answer. `None` (the default) ⇒ identity is taken on trust and
+    /// only the approver-list / issuer match runs. Set via
+    /// [`with_authorizer`](Self::with_authorizer).
+    authorizer: Option<Arc<dyn orchestrator_core::Authorizer>>,
+    /// gh#241 S19: resolves the billing identity (`AuthContext`) for the
+    /// run being driven; both gateway call sites stamp it onto requests
+    /// that carry no auth of their own. `None` (the default) ⇒ no stamping,
+    /// byte-identical dispatch. Set via
+    /// [`with_caller_resolver`](Self::with_caller_resolver).
+    caller_resolver: Option<Arc<dyn CallerResolver>>,
 }
 
 /// The terminal outcome of a run: the nodes that completed, the first failure,
@@ -143,11 +203,52 @@ pub struct PauseInfo {
     pub reason: String,
 }
 
+/// Serde adapters for the two map shapes a JSON OBJECT cannot carry (AG-8
+/// #148): tuple keys and integer keys both serialize as `[[key, value], …]`
+/// arrays, which JSON can always read back. Used by [`Fold::context`] and
+/// [`Fold::decision_rows`].
+fn ser_map_pairs<K, V, S>(map: &HashMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    K: Serialize,
+    V: Serialize,
+    S: serde::Serializer,
+{
+    map.iter().collect::<Vec<_>>().serialize(serializer)
+}
+
+fn de_map_pairs<'de, K, V, D>(deserializer: D) -> Result<HashMap<K, V>, D::Error>
+where
+    K: Deserialize<'de> + Eq + Hash,
+    V: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Vec::<(K, V)>::deserialize(deserializer).map(|v| v.into_iter().collect())
+}
+
 /// The state folded from a journal on resume: the effect memo plus which nodes
 /// have already been started/completed (so an Agent node's `NodeStarted`/
 /// `NodeCompleted` are appended at most once across resumes).
-#[derive(Default)]
+///
+/// AG-8 #148: [`Fold`] is itself the snapshot payload — `write_snapshot`
+/// serializes the fold folded through the current `Seq` and a resume parses it
+/// back and folds only the tail. The three drive-local fields
+/// (`live_money`, `live_spend`, `serial_gate`) are excluded: they are per-drive
+/// counters by construction and restart at zero on every drive.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Fold {
+    /// The highest journal `Seq` this fold has been folded through (`None`
+    /// before any event). The resume seam: a snapshot writes this fold at
+    /// `covered_seq`, and `write_snapshot` reaches it by folding this drive's
+    /// own deltas onto it, so the stored state is always exact at its `seq`.
+    covered_seq: Option<Seq>,
+    /// Each node's **last** recorded output as a ref-or-inline (no blob
+    /// loaded), mirroring `fold_journal`'s second return — embedded here so a
+    /// snapshot carries it instead of re-deriving it from the journal head.
+    node_last_output: HashMap<NodeId, EffectOutput>,
+    /// Completed nodes in completion order (the ordered mirror of
+    /// [`Fold::completed`]), for reconstructing a terminal outcome the same
+    /// order the full fold produces.
+    completed_order: Vec<NodeId>,
     /// Each effect's structural id → its recorded `(input_hash, output)`. The
     /// output is a ref-or-inline [`EffectOutput`]: folding stores it verbatim
     /// (no blob load); a node materializes lazily via [`Executor::materialize`]
@@ -182,6 +283,11 @@ struct Fold {
     /// store is rehydrated from these (refs, no blob load), and a completed node
     /// whose key is already here is NOT re-published — the guard against a
     /// memoized replay re-`put`ting (which would collide) or re-journaling.
+    #[serde(
+        serialize_with = "ser_map_pairs",
+        deserialize_with = "de_map_pairs",
+        default
+    )]
     context: HashMap<(Scope, ContextKey), ContextRef>,
     /// Runtime graph expansions folded from `PlanExpanded` events (§4.4). The
     /// structural analog of `memo`: on resume, `run_expand` replays the journaled
@@ -195,6 +301,12 @@ struct Fold {
     /// mistaken decision before the run resumes, so a later signal supersedes an earlier
     /// one for the same node.
     signals: HashMap<NodeId, serde_json::Value>,
+    /// AG-8 #136: business-level signals, folded per KEY from `SignalReceivedKey`
+    /// — the exact counterpart of [`Fold::signals`]: LAST delivery wins per key,
+    /// and an `AwaitSignal` consults this map through the `key` it declares on
+    /// itself. Newtype-free by design: the fold cannot resolve key→node (that
+    /// needs the graph), so the node does the lookup, not the fold.
+    keyed_signals: HashMap<String, serde_json::Value>,
     /// SP-6 s1: what each WAITING node recorded when it began waiting, folded from
     /// `SignalAwaited` and — since SP-6 s2, s3 and s4 — from `GateAwaited`,
     /// `AgentAwaited` and `LoopGateAwaited` too, so that "has this node begun asking?"
@@ -302,9 +414,15 @@ struct Fold {
     /// AG-2: the `Seq` of each node's CURRENT decision row — the `SignalReceived`,
     /// `GateDecided` or `AgentAnswered` that the LAST-wins fold of
     /// [`Fold::signals`]/[`Fold::gate_decisions`]/[`Fold::agent_answers`] honours. Read
-    /// only by [`Executor::claim_decided_hook`], to tell a replay of the decision already
-    /// reported from a correction honoured after it.
+    /// by the awaiting arms, which hand it to [`Executor::claim_decided_hook`] to tell a
+    /// replay of the decision already reported from a correction honoured after it.
     decision_seqs: HashMap<NodeId, Seq>,
+    /// AG-8 #136: the `Seq` of each KEY's CURRENT decision row — the counterpart of
+    /// [`Fold::decision_seqs`] for `SignalReceivedKey`, consulted by the
+    /// `AwaitSignal` arm that honoured the keyed payload (the fold cannot resolve
+    /// key→node, so the seq is recorded per key and the node reads it back through
+    /// the key it declares).
+    keyed_decision_seqs: HashMap<String, Seq>,
     /// AG-2 re-review: what every decision row SAID, by its `Seq` — so a marker for one
     /// row can be compared by content with the row the fold honours now. Without it, an
     /// identical redelivery (a retrying webhook, a double-submitted option) is a new `Seq`
@@ -312,6 +430,11 @@ struct Fold {
     /// rather than by node because the reported row need not be the node's current one:
     /// a correction can land between the drive's fold and its marker write. Read only by
     /// [`Fold::decided_hook_fired`].
+    #[serde(
+        serialize_with = "ser_map_pairs",
+        deserialize_with = "de_map_pairs",
+        default
+    )]
     decision_rows: HashMap<Seq, DecisionContent>,
     /// SP-6 s1 (whole-slice review): each node's journaled `NodeFailed` message, FIRST
     /// wins. Read through exactly ONE consumer — [`gate_precheck`](Executor::gate_precheck),
@@ -389,6 +512,7 @@ struct Fold {
     money_budget: Option<u64>,
     /// AG-12: micro-dollars dispatched by THIS drive, not yet visible in `usage` — the
     /// money twin of `live_spend`, for the same reason.
+    #[serde(skip, default)]
     live_money: Arc<std::sync::atomic::AtomicU64>,
     /// SP-DATA-5: tokens dispatched by THIS drive, not yet visible in `usage`.
     ///
@@ -400,6 +524,7 @@ struct Fold {
     /// at all. Interior-mutable (and shared with a `Map`'s concurrent children) because
     /// the fold is handed out immutably; see [`dispatch::Meter`] for the ordering
     /// rationale.
+    #[serde(skip, default)]
     live_spend: Arc<std::sync::atomic::AtomicU64>,
     /// SP-DATA-5 (whole-slice review, Critical 1): the 1-permit gate a BUDGETED run
     /// holds across its whole check→dispatch→charge sequence, so at most one model
@@ -410,6 +535,7 @@ struct Fold {
     ///
     /// Taken ONLY when `budget.is_some()` — see [`dispatch::Meter`] for the trade
     /// this makes and why an unbudgeted run must never touch it.
+    #[serde(skip, default)]
     serial_gate: Arc<tokio::sync::Mutex<()>>,
     /// SP-7b: the journaled context cut per effect id, folded FIRST-wins from
     /// `JournalEvent::ContextBudgeted`. See that variant for why the budget is the durable
@@ -457,7 +583,7 @@ struct Fold {
 }
 
 /// AG-15: one folded `AgentEscalated` hop.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct AgentEscalation {
     to: String,
     deadline: Option<chrono::DateTime<chrono::Utc>>,
@@ -477,7 +603,7 @@ struct AgentEscalation {
 /// `source_window`, `retained_bytes` and `dropped_deps` are NOT folded: they are the audit
 /// channel (spec §5.5) and no replay reads them, so folding them would invite a reader to
 /// treat a disclosure figure as a replay input.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ContextBudget {
     budget_bytes: u64,
     /// Tool names in the order the writing drive dropped them (reverse activation order) —
@@ -486,16 +612,18 @@ struct ContextBudget {
 }
 
 /// SP-6 s3: a folded `AgentAnswered`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct AgentAnswer {
     text: String,
-    /// ATTRIBUTION, NOT AUTHENTICATION — see `JournalEvent::AgentAnswered`.
+    /// Whether this was an authenticated answer or a raw append — see
+    /// `JournalEvent::AgentAnswered` (the engine's `answer_*` APIs authenticate;
+    /// a raw journal append does not).
     actor: String,
 }
 
 /// AG-2 re-review: the content of one decision row — exactly what its decided hook
 /// reports. Two rows with equal content are the same decision, delivered twice.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum DecisionContent {
     Signal(serde_json::Value),
     Gate(GateDecision),
@@ -504,28 +632,34 @@ enum DecisionContent {
 }
 
 /// AG-2 × AG-15: a folded `ToolConfirmDecided` — what `on_tool_confirm_decided` reports.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct ToolConfirmDecision {
     approved: bool,
-    /// ATTRIBUTION, NOT AUTHENTICATION — see `JournalEvent::ToolConfirmDecided`.
+    /// Whether this was an authenticated answer or a raw append — see
+    /// `JournalEvent::ToolConfirmDecided` (the engine's `answer_*` APIs authenticate;
+    /// a raw journal append does not).
     actor: String,
     note: Option<String>,
 }
 
 /// SP-6 s2: a folded `GateDecided`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct GateDecision {
     option: String,
-    /// ATTRIBUTION, NOT AUTHENTICATION — see `JournalEvent::GateDecided`.
+    /// Whether this was an authenticated answer or a raw append — see
+    /// `JournalEvent::GateDecided` (the engine's `answer_*` APIs authenticate;
+    /// a raw journal append does not).
     actor: String,
     note: Option<String>,
 }
 
 /// SP-6 s4: a folded `LoopGateDecided`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct LoopGateDecision {
     option: String,
-    /// ATTRIBUTION, NOT AUTHENTICATION — see `JournalEvent::LoopGateDecided`.
+    /// Whether this was an authenticated answer or a raw append — see
+    /// `JournalEvent::LoopGateDecided` (the engine's `answer_*` APIs authenticate;
+    /// a raw journal append does not).
     ///
     /// A required `String`, the SAME shape as [`GateDecision::actor`] and
     /// [`AgentAnswer::actor`], because a loop gate's decision is an approval on exactly
@@ -539,7 +673,7 @@ struct LoopGateDecision {
 }
 
 /// SP-6 s4: a folded `LoopGateAwaited` — what the human was shown.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct LoopGateAsk {
     prompt: String,
     menu: Vec<orchestrator_core::LoopGateOption>,
@@ -633,6 +767,20 @@ impl Fold {
     /// (§6.2's three-way read, arm 1). `None` for a node that has never been signalled.
     fn signal_for(&self, node: &NodeId) -> Option<&serde_json::Value> {
         self.signals.get(node)
+    }
+
+    /// AG-8 #136: the folded business-level signal for `key`, if any. Read by the
+    /// `AwaitSignal` arm through the key the node itself declares — never by the
+    /// fold, which cannot resolve key→node without the graph.
+    fn keyed_signal_for(&self, key: &str) -> Option<&serde_json::Value> {
+        self.keyed_signals.get(key)
+    }
+
+    /// AG-8 #136: the `Seq` of `key`'s current keyed decision row — the caller
+    /// hands it to [`Executor::claim_decided_hook`] exactly as the per-node
+    /// [`Fold::decision_seq`] is handed over.
+    fn keyed_decision_seq(&self, key: &str) -> Option<Seq> {
+        self.keyed_decision_seqs.get(key).copied()
     }
 
     /// SP-6 s1: what a waiting node recorded when it began waiting.
@@ -863,11 +1011,8 @@ impl Fold {
     /// row, or a row with IDENTICAL content (an identical redelivery decides nothing new,
     /// so it reports nothing). A marker for a row that said something else does not
     /// count: a correction appended after it is honoured again, and is reported again.
-    fn decided_hook_fired(&self, node: &NodeId) -> bool {
-        self.marker_covers(
-            self.decided_hooks_fired.get(node),
-            self.decision_seqs.get(node),
-        )
+    fn decided_hook_fired(&self, node: &NodeId, current: Option<Seq>) -> bool {
+        self.marker_covers(self.decided_hooks_fired.get(node), current.as_ref())
     }
 
     /// AG-2 × AG-15: the per-CALL twin of [`decided_hook_fired`](Self::decided_hook_fired)
@@ -931,7 +1076,7 @@ impl Fold {
 /// about when it found a chokepoint bypassed by one of several call sites — and the
 /// diverged copy would stay silently wrong on every resume, growing with each one.
 pub fn spend_of(events: &[(Seq, JournalEvent)]) -> (u64, Option<u64>) {
-    let (fold, _, _) = fold_journal(events);
+    let fold = fold_journal(events);
     (fold.spent(), fold.budget())
 }
 
@@ -943,7 +1088,7 @@ pub fn spend_of(events: &[(Seq, JournalEvent)]) -> (u64, Option<u64>) {
 /// then — see `TokenUsage::cost_micro_usd`), so on a run that never had one this is
 /// `(0, None)`.
 pub fn money_spend_of(events: &[(Seq, JournalEvent)]) -> (u64, Option<u64>) {
-    let (fold, _, _) = fold_journal(events);
+    let fold = fold_journal(events);
     (fold.money_spent(), fold.money_budget())
 }
 
@@ -995,12 +1140,18 @@ impl Executor {
             reconcilers: Arc::new(ReconcileRegistry::default()),
             context: None,
             hooks: None,
+            streaming: false,
             handle: None,
             planner: None,
             selector: None,
             max_expansions: 32,
             max_nodes: 512,
             expansion_counters: Arc::new(ExpansionCounters::default()),
+            resume_chain: None,
+            resumed: false,
+            issuer: None,
+            authorizer: None,
+            caller_resolver: None,
         }
     }
 
@@ -1193,6 +1344,22 @@ impl Executor {
         self
     }
 
+    /// Opt the AGENT ReAct turns into streaming mode (#205): each live turn
+    /// dispatches over `Gateway::execute_stream` and reports token deltas via
+    /// `on_agent_stream_chunk` and the fallover trail via
+    /// `on_agent_model_attempt`. Default `false` ⇒ every turn dispatches
+    /// unary (`Gateway::execute`) exactly as before; `true` changes only HOW
+    /// the turn's content reaches the journal — the journaled turn shape is
+    /// identical either way (streaming is observable only). Non-agent
+    /// producers (`ModelCall`, `Map`, `Consolidate`, planner selector) never
+    /// stream regardless. A chain whose adapters cannot stream surfaces as a
+    /// turn failure through the same gateway-error classification as a unary
+    /// failure — there is no silent downgrade to unary.
+    pub fn with_agent_streaming(mut self, streaming: bool) -> Self {
+        self.streaming = streaming;
+        self
+    }
+
     /// A per-run clone with the registry + fence version pinned from a
     /// `RegistryHandle` snapshot (handle cleared, so the pinned copy resolves the
     /// fixed registry directly — no double-pin).
@@ -1228,6 +1395,54 @@ impl Executor {
         );
         self.registry = registry;
         self.handle = None;
+        self
+    }
+
+    /// Wire the fallback chain a resumed coordinator (`Loop` + `Expand`) replans
+    /// its fresh iterations at (AG-8 #146): when a journal-continuation drive
+    /// produces an iteration's graph, every `ModelCall`-chained node in it
+    /// dispatches at this chain instead of its own. Fresh runs never see it.
+    /// Default none ⇒ resumed iterations keep their planner chains.
+    pub fn with_resume_chain(mut self, chain: impl Into<String>) -> Self {
+        self.resume_chain = Some(chain.into());
+        self
+    }
+
+    /// Name the principal that submits runs started by THIS executor (#193).
+    /// Stamped onto `RunStarted.issuer` at submit (both `run` and the fresh
+    /// branch of `start` funnel through the same append), so the answer APIs
+    /// honor the issuer from the journal — not from whichever executor happens
+    /// to answer later. Default none ⇒ runs carry no issuer and the approver
+    /// lists stand alone.
+    pub fn with_issuer(mut self, issuer: orchestrator_core::Principal) -> Self {
+        self.issuer = Some(issuer);
+        self
+    }
+
+    /// Wire the identity validator the answer APIs (`answer_gate`,
+    /// `answer_signal`, `answer_agent`, `answer_loop_gate`,
+    /// `answer_loop_once`, `answer_tool_confirm`) consult before journaling a
+    /// human answer (#193). Default none ⇒ identity is taken on trust; the
+    /// approver-list / issuer match still runs.
+    pub fn with_authorizer(mut self, authorizer: Arc<dyn orchestrator_core::Authorizer>) -> Self {
+        self.authorizer = Some(authorizer);
+        self
+    }
+
+    /// Wire the per-run caller resolver (gh#241 S19): at both gateway call
+    /// sites, a request carrying no auth is stamped with the
+    /// [`CallerResolver`]'s `AuthContext` for the run being driven, so
+    /// every call charges that caller. Default none ⇒ byte-identical
+    /// dispatch.
+    pub fn with_caller_resolver(mut self, resolver: Arc<dyn CallerResolver>) -> Self {
+        self.caller_resolver = Some(resolver);
+        self
+    }
+
+    /// Mark this per-drive clone as a journal continuation (AG-8 #146) — set in
+    /// `start_inner` on the non-empty-journal branch only. `run()` never sets it.
+    fn with_resumed(mut self) -> Self {
+        self.resumed = true;
         self
     }
 
@@ -1320,6 +1535,7 @@ impl Executor {
                 version: this.version.clone(),
                 budget: budget.tokens,
                 money_budget: budget.money,
+                issuer: this.issuer.clone(),
             },
         )
         .await?;
@@ -1374,6 +1590,13 @@ impl Executor {
         graph: &Graph,
     ) -> Result<RunOutcome, OrchestratorError> {
         graph.validate_dag()?;
+        // AG-8 #148: a snapshot carrying the whole folded state lets the resume
+        // fold ONLY the tail. Fall back to the full load whenever none exists
+        // (or none carries state — a pre-#148 snapshot or an unsupported
+        // backend).
+        if let Some((fold, terminal)) = self.snapshot_tail_fold(run).await? {
+            return self.resume_with_fold(run, graph, fold, terminal).await;
+        }
         let events = self
             .journal
             .load(run)
@@ -1395,28 +1618,159 @@ impl Executor {
         // forces a compile error here — a conscious decision, not silent absorption.
         // The fence compares the executor version string only; `budget` is
         // deliberately not fenced (a config-only change, not a code-version change).
-        if let Some(recorded) = events.iter().find_map(|(_, e)| match e {
+        let recorded = events.iter().find_map(|(_, e)| match e {
             JournalEvent::RunStarted {
                 version,
                 budget: _,
                 money_budget: _,
+                issuer: _,
             } => Some(version.clone()),
             _ => None,
-        }) && recorded != self.version
-        {
-            return Err(OrchestratorError::VersionFenceMismatch {
-                recorded,
-                current: self.version.clone(),
-            });
-        }
+        });
 
         // Fold the journal into resume state (memo + started/completed sets +
         // each node's last output as a ref, no blob loaded).
         let terminal = events
             .iter()
             .any(|(_, e)| matches!(e, JournalEvent::RunCompleted));
-        let (fold, node_last_output, completed) = fold_journal(&events);
+        // AG-8 #163: a mismatch that is ONLY a moved registry generation re-pins
+        // (and journals the re-pin) instead of refusing — but only when the run
+        // will actually re-execute; a terminal run needs no marker.
+        match recorded {
+            Some(ref r) if r != &self.version => match Self::repin_bridge(r, &self.version) {
+                Some((old_version, new_version)) => {
+                    if !terminal {
+                        self.journal
+                            .append(
+                                run,
+                                JournalEvent::RunRePinned {
+                                    old_version,
+                                    new_version,
+                                },
+                            )
+                            .await
+                            .map_err(OrchestratorError::Journal)?;
+                    }
+                }
+                None => {
+                    return Err(OrchestratorError::VersionFenceMismatch {
+                        recorded: r.clone(),
+                        current: self.version.clone(),
+                    });
+                }
+            },
+            _ => {}
+        }
+        let fold = fold_journal(&events);
+        self.resume_with_fold(run, graph, fold, terminal).await
+    }
 
+    /// AG-8 #163: classify a fence mismatch as a pure generation move. Both sides
+    /// must carry the `#cfg` pin and share the same non-empty base version with
+    /// DIFFERENT numeric generations — exactly the shape a registry reload
+    /// between crash and resume leaves behind. Anything else (a base difference,
+    /// or a side without a pin) is not a generation move and never bridges.
+    pub(crate) fn repin_bridge(recorded: &str, current: &str) -> Option<(String, String)> {
+        let (rbase, rgen) = recorded.split_once("#cfg")?;
+        let (cbase, cgen) = current.split_once("#cfg")?;
+        let pure_move = !rbase.is_empty()
+            && rbase == cbase
+            && rgen != cgen
+            && rgen.parse::<u64>().is_ok()
+            && cgen.parse::<u64>().is_ok();
+        pure_move.then(|| (recorded.to_string(), current.to_string()))
+    }
+
+    /// AG-8 #148: the tail-only resume fold. Parse the latest snapshot's stored
+    /// fold and fold the journal tail (events past `snapshot.seq`) onto it.
+    /// `Ok(None)` means "no usable snapshot" (none written, or none carrying
+    /// state) and the caller runs the full fold. A snapshot whose recorded
+    /// version disagrees fences exactly like a wrong-version `RunStarted`; a
+    /// state that does not parse, or whose coverage disagrees with its `seq`,
+    /// is loud — a tail fold that cannot prove it reproduces the full fold must
+    /// refuse, never approximate. The returned `bool` is the `RunCompleted`
+    /// scan over the tail (a snapshot always precedes its run's completion row,
+    /// so the row is always in the tail when the run finished).
+    async fn snapshot_tail_fold(
+        &self,
+        run: RunId,
+    ) -> Result<Option<(Fold, bool)>, OrchestratorError> {
+        let Some(snap) = self
+            .journal
+            .latest_snapshot(run)
+            .await
+            .map_err(OrchestratorError::Journal)?
+        else {
+            return Ok(None);
+        };
+        let Some(state) = snap.state else {
+            return Ok(None);
+        };
+        // AG-8 #163: the snapshot-fence twins the RunStarted fence — a mismatch
+        // that is only a moved registry generation re-pins (marked below, once
+        // the tail proves the run will actually re-execute) instead of refusing.
+        let repin = if snap.version != self.version {
+            match Self::repin_bridge(&snap.version, &self.version) {
+                Some(pair) => Some(pair),
+                None => {
+                    return Err(OrchestratorError::VersionFenceMismatch {
+                        recorded: snap.version,
+                        current: self.version.clone(),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+        let mut fold: Fold = serde_json::from_value(state).map_err(|e| {
+            OrchestratorError::Journal(orchestrator_core::JournalError::Backend(format!(
+                "snapshot state for {run:?} does not parse: {e}"
+            )))
+        })?;
+        if fold.covered_seq != Some(snap.seq) {
+            return Err(OrchestratorError::Journal(
+                orchestrator_core::JournalError::Backend(format!(
+                    "snapshot for {run:?} covers {:?}, not its own seq {}",
+                    fold.covered_seq, snap.seq
+                )),
+            ));
+        }
+        let tail = self
+            .journal
+            .load_since(run, snap.seq)
+            .await
+            .map_err(OrchestratorError::Journal)?;
+        let terminal = tail
+            .iter()
+            .any(|(_, e)| matches!(e, JournalEvent::RunCompleted));
+        if let Some((old_version, new_version)) = repin
+            && !terminal
+        {
+            self.journal
+                .append(
+                    run,
+                    JournalEvent::RunRePinned {
+                        old_version,
+                        new_version,
+                    },
+                )
+                .await
+                .map_err(OrchestratorError::Journal)?;
+        }
+        support::fold_into(&mut fold, &tail);
+        Ok(Some((fold, terminal)))
+    }
+
+    /// Drive (or terminally re-read) a resume from a folded state — reached
+    /// identically by the full fold and the tail fold, so the two paths cannot
+    /// diverge past their fold.
+    async fn resume_with_fold(
+        &self,
+        run: RunId,
+        graph: &Graph,
+        fold: Fold,
+        terminal: bool,
+    ) -> Result<RunOutcome, OrchestratorError> {
         if terminal {
             // Already done: return the folded outcome WITHOUT re-driving (which
             // would append a second `RunCompleted`). Materialize each node's final
@@ -1430,10 +1784,10 @@ impl Executor {
             // thing on THIS path that can restore it, and without it a completed degraded
             // node reads back as un-degraded (`project_agent_outputs` owns the reasoning).
             let mut outcome = RunOutcome {
-                completed,
+                completed: fold.completed_order.clone(),
                 ..RunOutcome::default()
             };
-            for (node, output) in &node_last_output {
+            for (node, output) in &fold.node_last_output {
                 outcome
                     .outputs
                     .insert(node.clone(), self.materialize(output).await?);
@@ -1448,10 +1802,13 @@ impl Executor {
         //
         // Seed the expansion counters from the journaled expansions so the caps span
         // the crash seam, then rehydrate + resume off that per-run clone.
+        // AG-8 #146: mark the clone as a journal continuation so fresh iterations
+        // planned by a coordinator re-plan at the configured resume tier.
         let seed_nodes: usize = fold.expansions.values().map(|g| g.nodes.len()).sum();
         let this = self
             .clone()
-            .with_expansion_seed(fold.expansions.len(), seed_nodes);
+            .with_expansion_seed(fold.expansions.len(), seed_nodes)
+            .with_resumed();
         this.rehydrate_context(run, &fold).await?;
         // The RUN's own graph: a human-backed `Agent` node here is at the one
         // position §5.5 permits.
@@ -1602,6 +1959,12 @@ impl Executor {
                 state.terminal.insert(node.id.clone());
                 if let Some(over) = consolidate_compaction_target(graph, node) {
                     self.compact_map(run, over, &state.outcome).await?;
+                }
+                // AG-8 #149: a completed agent's pure model turns compact at
+                // the same completion point (a human-backed agent has none and
+                // is a no-op there).
+                if matches!(node.kind, NodeKind::Agent { .. }) {
+                    self.compact_agent(run, &node.id).await?;
                 }
             }
             NodeExec::Failed { message, output } => {
@@ -1782,6 +2145,19 @@ impl Executor {
         prior_outputs: &HashMap<NodeId, serde_json::Value>,
         nested: bool,
     ) -> Result<NodeExec, OrchestratorError> {
+        // The span is created by hand rather than with `#[tracing::instrument]`:
+        // this function sits on the subgraph recursion path (`drive` → `run_node` →
+        // `run_subgraph` → `drive`), and the attribute's `Instrumented` future
+        // wrapper per level overflows the test stack in
+        // `subgraph_nesting_beyond_max_depth_halts_loud`. A span + entered guard
+        // in the future state adds no per-poll frame, so nesting stays cheap.
+        let _span = tracing::span!(
+            tracing::Level::INFO,
+            "run_node",
+            correlation_id = %run.0,
+            node = %node.id.0
+        );
+        let _guard = _span.enter();
         match &node.kind {
             NodeKind::ModelCall { chain, payload } => {
                 let eid = effect_id(&node.id.0, 0, 0);
@@ -1933,6 +2309,7 @@ impl Executor {
                 agent,
                 input,
                 phase,
+                ..
             } => {
                 let context = self.resolve_context(run, node).await?;
                 match self
@@ -1973,8 +2350,9 @@ impl Executor {
             NodeKind::Subgraph { .. } => self.run_subgraph(run, node, fold).await,
             NodeKind::Branch { .. } => self.run_branch(run, node, prior_outputs, fold).await,
             NodeKind::Expand { .. } => self.run_expand(run, node, fold).await,
-            NodeKind::AwaitSignal { timeout } => {
-                self.run_await_signal(run, node, *timeout, fold).await
+            NodeKind::AwaitSignal { timeout, key, .. } => {
+                self.run_await_signal(run, node, *timeout, key.as_deref(), fold)
+                    .await
             }
             // SP-6 s2: the typed gate, over the SAME shared waiting machinery as
             // `AwaitSignal` above (`gate_precheck`/`wait_or_expire`/`pause_awaiting`).
@@ -1983,7 +2361,9 @@ impl Executor {
             // already claimed a batch of runs and taken their leases, leaving
             // `(Waking, next_wake: None)` rows that every later `tick()` reclaims and
             // dies on again.
-            NodeKind::HumanGate { options, timeout } => {
+            NodeKind::HumanGate {
+                options, timeout, ..
+            } => {
                 self.run_human_gate(run, node, options, *timeout, fold)
                     .await
             }
@@ -2111,6 +2491,9 @@ impl Executor {
     /// AG-2: claim THIS drive's right to fire a human-in-the-loop node's "decided" hook
     /// (`on_signal_received`/`on_gate_decided`/`on_agent_answered`), returning the hooks
     /// to fire it on — or `None`, in which case the caller fires nothing.
+    /// `current` is the `Seq` of the decision row this drive is honouring (the
+    /// caller's folded per-node seq, or — AG-8 #136 — its folded per-key seq when it
+    /// completed through a business-level signal key).
     ///
     /// Called by `run_await_signal`, `run_human_gate` and `run_human_agent` at the moment
     /// they HONOUR an answer. Those kinds journal nothing when they complete, so every
@@ -2139,14 +2522,14 @@ impl Executor {
         &self,
         run: RunId,
         node: &NodeId,
+        current: Option<Seq>,
         fold: &Fold,
     ) -> Option<&Arc<dyn OrchestratorHooks>> {
         let hooks = self.hooks.as_ref()?;
-        if fold.decided_hook_fired(node) {
+        if fold.decided_hook_fired(node, current) {
             return None;
         }
-        self.mark_decided_hook(run, node, fold.decision_seq(node), None)
-            .await;
+        self.mark_decided_hook(run, node, current, None).await;
         Some(hooks)
     }
 

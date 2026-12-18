@@ -41,7 +41,7 @@ use futures::Stream;
 use kernel::types::config::RouterConfig;
 use kernel::types::cost::TokenUsage;
 use kernel::types::error::GatewayError;
-use kernel::types::io::{ChatRequest, ChatResponse, EmbedRequest, EmbedResponse};
+use kernel::types::io::{ChatRequest, ChatResponse, EmbedRequest, EmbedResponse, FinishReason};
 use kernel::types::request::{StreamChunk, StreamingToolCall};
 
 mod convert;
@@ -51,14 +51,6 @@ use convert::{
 };
 
 const ADAPTER_ID: &str = "bedrock";
-/// Sensible default model id when callers don't specify one. Anthropic's
-/// Claude Sonnet 3.5 v2 is the most broadly available Bedrock chat
-/// model at the time of writing.
-const DEFAULT_MODEL: &str = "anthropic.claude-3-5-sonnet-20241022-v2:0";
-/// Default embedding model when callers don't specify one. Titan v2
-/// is the highest-quality first-party embedding model on Bedrock and
-/// has the broadest regional availability.
-const DEFAULT_EMBED_MODEL: &str = "amazon.titan-embed-text-v2:0";
 const DEFAULT_MAX_TOKENS: i32 = 1024;
 
 pub struct BedrockAdapter {
@@ -178,6 +170,15 @@ impl BedrockAdapter {
 // Capability traits (target model). Traits + RegisterInto referenced by full path.
 // ---------------------------------------------------------------------------
 
+/// Whether the request asked for a cache/thinking mode the Converse
+/// wire shape cannot honour (gh#203) — the caller records it on the
+/// response's `degraded` flag instead of silently dropping it. The
+/// Converse token-usage shape carries no cached or thinking token
+/// counts, and there is no request knob for either.
+fn cache_thinking_loss(req: &ChatRequest) -> bool {
+    req.cacheable || req.thinking.is_some()
+}
+
 impl kernel::adapters::capability::Model for BedrockAdapter {
     fn id(&self) -> &str {
         ADAPTER_ID
@@ -203,7 +204,7 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
         let model_id = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error(ADAPTER_ID, "chat"))?;
         let bedrock_messages = build_messages(&req.messages)?;
         let system_blocks = build_system(&req.messages, &req.system);
 
@@ -249,7 +250,19 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
             input_tokens: u.input_tokens.max(0) as u32,
             output_tokens: u.output_tokens.max(0) as u32,
             total_tokens: u.total_tokens.max(0) as u32,
+            // gh#203: the Converse usage shape has no cached or
+            // thinking counts — reported as zero, never fabricated.
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         });
+        // gh#202: normalise the wire `stop_reason` (`end_turn`/`max_tokens`/
+        // `tool_use`/`content_filtered`…) so a token-cap truncation is
+        // visible non-streaming.
+        let finish_reason = FinishReason::classify(
+            Some(response.stop_reason().as_str()),
+            !tool_calls.is_empty(),
+        );
 
         Ok(ChatResponse {
             content: if content.is_empty() {
@@ -260,7 +273,10 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
             tool_calls,
             usage,
             model: Some(model_id),
-            degraded: false,
+            finish_reason,
+            // gh#203: cache/thinking requests have no Converse wire
+            // equivalent — recorded rather than silently dropped.
+            degraded: cache_thinking_loss(req),
         })
     }
 
@@ -282,7 +298,7 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
         let model_id = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error(ADAPTER_ID, "chat"))?;
         let bedrock_messages = build_messages(&req.messages)?;
         let system_blocks = build_system(&req.messages, &req.system);
 
@@ -304,7 +320,7 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
         let mut builder = self
             .client
             .converse_stream()
-            .model_id(model_id)
+            .model_id(model_id.clone())
             .inference_config(inference_cfg);
         for m in bedrock_messages {
             builder = builder.messages(m);
@@ -317,12 +333,25 @@ impl kernel::adapters::capability::ChatModel for BedrockAdapter {
             builder = builder.tool_config(tool_cfg);
         }
 
-        let output = apply_config(builder.customize(), cfg)
-            .send()
+        // The SDK operation timeout covers the send; the inter-chunk idle
+        // bound (gh#194) covers the event stream itself, which no reqwest
+        // client bounds on this path.
+        let timeout = crate::base::resolve_timeout(cfg);
+        let output = tokio::time::timeout(timeout, apply_config(builder.customize(), cfg).send())
             .await
+            .map_err(|_| GatewayError::Timeout {
+                adapter: ADAPTER_ID.into(),
+                model: model_id.clone(),
+                duration_ms: timeout.as_millis() as u64,
+            })?
             .map_err(map_sdk_error)?;
 
-        Ok(Box::pin(into_stream_chunks(output)))
+        Ok(crate::base::bounded_stream(
+            Box::pin(into_stream_chunks(output)),
+            timeout,
+            ADAPTER_ID,
+            &model_id,
+        ))
     }
 }
 
@@ -336,7 +365,7 @@ impl kernel::adapters::capability::EmbedModel for BedrockAdapter {
         let model_id = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_EMBED_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error(ADAPTER_ID, "embed"))?;
         let family = embed_family(&model_id).ok_or_else(|| {
             Self::err(
                 format!("model id '{model_id}' is not a recognised Bedrock embedding model"),
@@ -361,6 +390,9 @@ impl kernel::adapters::capability::EmbedModel for BedrockAdapter {
             input_tokens: n,
             output_tokens: 0,
             total_tokens: n,
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         });
 
         Ok(EmbedResponse {
@@ -581,6 +613,49 @@ fn apply_config<T, E, B>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kernel::types::request::ThinkingConfig;
+
+    #[test]
+    fn cache_and_thinking_requests_record_capability_loss() {
+        // gh#203: the Converse SDK usage shape carries no cached or
+        // thinking token counts, and there is no request knob for
+        // either — both are parsed without effect but recorded.
+        let base = ChatRequest {
+            model: None,
+            messages: Vec::new(),
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        };
+        assert!(!cache_thinking_loss(&base));
+        let cacheable = ChatRequest {
+            cacheable: true,
+            ..base.clone()
+        };
+        assert!(cache_thinking_loss(&cacheable));
+        let budget = ChatRequest {
+            thinking: Some(ThinkingConfig::Budget {
+                budget_tokens: 1024,
+            }),
+            ..base.clone()
+        };
+        assert!(cache_thinking_loss(&budget));
+        let effort = ChatRequest {
+            thinking: Some(ThinkingConfig::Effort {
+                effort: kernel::types::request::ReasoningEffort::High,
+            }),
+            ..base
+        };
+        assert!(cache_thinking_loss(&effort));
+    }
 
     // -----------------------------------------------------------------
     // Embeddings
@@ -679,5 +754,127 @@ mod tests {
         // Reference `Model::id` by full path
         // and the capability `Model` trait.
         assert_eq!(kernel::adapters::capability::Model::id(&adapter), "bedrock");
+    }
+
+    // gh#207: no baked-in fallback models — a call with no `model` is a
+    // clear `InvalidRequest` (chat and embed classes are distinct).
+    fn assert_missing_model(err: &GatewayError) {
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(message.contains("bedrock"), "names the adapter: {message}");
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
+
+    fn none_chat() -> ChatRequest {
+        ChatRequest {
+            model: None,
+            messages: vec![kernel::types::request::Message::text(
+                kernel::types::request::MessageRole::User,
+                "Hello".to_string(),
+            )],
+            system: None,
+            max_tokens: Some(64),
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        }
+    }
+
+    fn blank_cfg() -> RouterConfig {
+        RouterConfig {
+            adapter: None,
+            url: String::new(),
+            api_key_env: None,
+            api_key: None,
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: None,
+            headers: std::collections::HashMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_rejects_response_format_ahead_of_the_model_check() {
+        // gh#239 S9 pin: with response_format set AND no model, the
+        // Unsupported rejection wins over the missing-model error.
+        // Bedrock ignores cfg.url, so no HTTP call is observable; the
+        // error identity is the pin.
+        use kernel::adapters::capability::ChatModel;
+        use kernel::types::request::ResponseFormat;
+        let adapter = BedrockAdapter::with_region("us-east-1").await.unwrap();
+        let mut req = none_chat();
+        req.response_format = Some(ResponseFormat::JsonObject);
+        let err = adapter.chat(&blank_cfg(), &req).await.unwrap_err();
+        assert!(
+            matches!(&err, GatewayError::Unsupported { adapter, what } if adapter == "bedrock" && what == "response_format"),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_rejects_response_format_ahead_of_the_model_check() {
+        use kernel::adapters::capability::ChatModel;
+        use kernel::types::request::ResponseFormat;
+        let adapter = BedrockAdapter::with_region("us-east-1").await.unwrap();
+        let mut req = none_chat();
+        req.response_format = Some(ResponseFormat::JsonObject);
+        let err = match adapter.chat_stream(&blank_cfg(), &req).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected Unsupported, got Ok"),
+        };
+        assert!(
+            matches!(&err, GatewayError::Unsupported { adapter, what } if adapter == "bedrock" && what == "response_format"),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let adapter = BedrockAdapter::with_region("us-east-1").await.unwrap();
+        let err = adapter.chat(&blank_cfg(), &none_chat()).await.unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let adapter = BedrockAdapter::with_region("us-east-1").await.unwrap();
+        let err = match adapter.chat_stream(&blank_cfg(), &none_chat()).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected InvalidRequest, got Ok"),
+        };
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn embed_without_model_is_invalid_request() {
+        use kernel::adapters::capability::EmbedModel;
+        let adapter = BedrockAdapter::with_region("us-east-1").await.unwrap();
+        let req = EmbedRequest {
+            model: None,
+            texts: vec!["hi".into()],
+        };
+        let err = adapter.embed(&blank_cfg(), &req).await.unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn bedrock_does_not_present_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = BedrockAdapter::with_region("us-east-1").await.unwrap();
+        assert!(
+            !adapter.uses_router_credential(),
+            "Bedrock authenticates through the ambient AWS chain, so a              per-request credential is refused instead of silently dropped"
+        );
     }
 }

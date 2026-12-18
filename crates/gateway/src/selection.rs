@@ -13,8 +13,10 @@ use crate::types::config::{
     ChainEntry, FallbackChainConfig, GatewayConfig, ModelConfig, RouterConfig,
 };
 use crate::types::cost::CostEstimate;
+use crate::types::credential::CredentialPolicy;
 use crate::types::request::{CandidateRef, RoutingPreferences};
 use crate::types::trace::{RankingApplied, RoutedCandidate, RoutingDecision};
+use std::collections::HashSet;
 use std::time::Instant;
 
 /// Stable re-rank of the ADMITTED candidates by matched-ref index, shared by
@@ -80,6 +82,17 @@ fn describe_ref(r: &CandidateRef) -> String {
     }
 }
 
+/// The request's per-caller credential scope for selection (gh#240): which
+/// routers the caller supplied a credential for, and what to do about the
+/// rest. The default (no routers, operator fallback) admits every candidate,
+/// which is the behaviour before gh#240.
+#[derive(Debug, Clone, Default)]
+pub struct CallerCredentialScope {
+    /// Keys of `InferenceRequest.credentials`.
+    pub routers: HashSet<String>,
+    pub policy: CredentialPolicy,
+}
+
 /// Criteria used to resolve which model(s) to try.
 #[derive(Debug, Clone)]
 pub struct SelectionCriteria {
@@ -109,6 +122,8 @@ pub struct SelectionCriteria {
     pub needs_vision: bool,
     /// Per-request routing preferences (SP-ROUTE-1). `None` ⇒ default routing.
     pub preferences: Option<RoutingPreferences>,
+    /// Per-caller credential scope (gh#240), read by the caller-credential gate.
+    pub caller_credentials: CallerCredentialScope,
 }
 
 /// The `"{router}:{model}"` key every read/write performance, health, cooldown,
@@ -171,13 +186,14 @@ pub struct SelectionResult {
 /// Resolves which model(s) to use for a given request via 3-tier resolution
 /// (direct, named chain, capability). Structural resolution (router/model
 /// lookup) happens per path; the shared admission pipeline then runs the
-/// ordered [`AdmissionGate`]s (routing policy, capability, connection cooldown,
+/// ordered [`AdmissionGate`]s (routing policy, capability, caller credential, connection cooldown,
 /// circuit breaker, model lockout, budget, context window) and the
 /// [`RoutingStrategy`] orders the admitted candidates. The list below is the one
 /// place these are registered — keep every enumeration in this file in step with it.
 pub struct ModelSelectionService<'a> {
     config: &'a GatewayConfig,
-    /// Ordered admission gates: routing policy, capability, connection cooldown,
+    /// Ordered admission gates: routing policy, capability, caller credential,
+    /// connection cooldown,
     /// circuit breaker, model lockout, budget, context window.
     gates: Vec<Box<dyn AdmissionGate>>,
     /// Endpoint health read port (the circuit breaker implements it).
@@ -231,6 +247,15 @@ impl<'a> ModelSelectionService<'a> {
                 // FIRST, deliberately — see `RoutingPolicyGate`'s doc comment.
                 Box::new(crate::gates::routing_policy::RoutingPolicyGate),
                 Box::new(CapabilityGate),
+                // Ahead of the three HEALTH gates, deliberately — an exception to
+                // the health-first rule the ContextWindowGate comment below states.
+                // That rule exists because a breaker closes by itself, so reporting
+                // the Timed reason wakes the caller when the candidate becomes
+                // servable unaided. A candidate without a caller credential never
+                // becomes servable by waiting, so reporting a timed pause for it
+                // would wake the caller for nothing (gh#240). Pinned by
+                // `the_caller_credential_gate_reports_ahead_of_the_health_gates`.
+                Box::new(crate::gates::credential::CallerCredentialGate),
                 Box::new(ConnectionCooldownGate),
                 Box::new(CircuitBreakerGate),
                 Box::new(crate::gates::lockout::ModelLockoutGate),
@@ -262,7 +287,9 @@ impl<'a> ModelSelectionService<'a> {
                 // is "either structural or health", and that is simply false: `OverBudget`
                 // is `Terminal(RaiseBudget)` and a `CreditsExhausted`/auth lockout is
                 // `Terminal(TopUpCredits/RotateCredential)`. `all_gated_error` keeps the
-                // FIRST terminal remedy it meets, so a request that is over budget AND
+                // FIRST terminal remedy it meets (the one exception is
+                // `ProvideCredential`, which yields to any other remedy — gh#240 S3c),
+                // so a request that is over budget AND
                 // over every window is reported as `RaiseBudget` and says nothing about
                 // the window: the operator raises the cap, retries, and only then learns
                 // the prompt does not fit. Accepted deliberately — money is the
@@ -421,6 +448,7 @@ impl<'a> ModelSelectionService<'a> {
             router_health: self.router_health,
             model_lockout: self.model_lockout,
             preferences: criteria.preferences.as_ref(),
+            caller_credentials: &criteria.caller_credentials,
         };
         for gate in &self.gates {
             if let GateVerdict::Skip(reason) = gate.evaluate(&cand, &ctx) {
@@ -502,8 +530,8 @@ impl<'a> ModelSelectionService<'a> {
     /// `RouterDisabled`), then the model (missing → `ModelNotFound`). No
     /// provider fallback. `priority = 1`; `api_model_id` is 2-level
     /// (model_config override else model id). The shared gate pipeline
-    /// (routing policy, capability, connection cooldown, circuit breaker, model
-    /// lockout, budget, context window) runs in [`Self::admit`].
+    /// (routing policy, capability, caller credential, connection cooldown,
+    /// circuit breaker, model lockout, budget, context window) runs in [`Self::admit`].
     fn validate_direct(
         &self,
         router_name: &str,
@@ -699,9 +727,9 @@ impl<'a> ModelSelectionService<'a> {
     /// (falling back to the model's provider), then validate it (missing →
     /// `RouterNotFound`, disabled → `RouterDisabled`). `priority = entry.priority`;
     /// `api_model_id` is 3-level (entry override → model_config → model id). The
-    /// shared gate pipeline (routing policy, capability, connection cooldown,
-    /// circuit breaker, model lockout, budget, context window) runs in
-    /// [`Self::admit`].
+    /// shared gate pipeline (routing policy, capability, caller credential,
+    /// connection cooldown, circuit breaker, model lockout, budget, context
+    /// window) runs in [`Self::admit`].
     fn validate_chain_entry(
         &self,
         entry: &ChainEntry,
@@ -815,6 +843,7 @@ mod tests {
         routers.insert(
             "ollama".to_string(),
             RouterConfig {
+                adapter: None,
                 url: "http://localhost:11434".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -827,6 +856,7 @@ mod tests {
         routers.insert(
             "anthropic".to_string(),
             RouterConfig {
+                adapter: None,
                 url: "https://api.anthropic.com".to_string(),
                 api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
                 api_key: None,
@@ -891,6 +921,7 @@ mod tests {
                     output_per_1k: 0.004,
                     per_request: None,
                     cached_input_per_1k: None,
+                    cache_write_per_1k: None,
                 }),
                 catalog: None,
                 supports_structured_output: true,
@@ -975,6 +1006,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert!(result.selected.is_some());
@@ -1004,6 +1036,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert!(result.selected.is_none());
@@ -1035,6 +1068,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert_eq!(result.all_candidates.len(), 2);
@@ -1066,6 +1100,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert!(result.selected.is_some());
@@ -1113,6 +1148,7 @@ mod tests {
                 needs_tool_calling: false,
                 needs_vision: false,
                 preferences: None,
+                caller_credentials: Default::default(),
             });
             assert_eq!(result.chain.as_ref().unwrap().id, "aaa_chain");
         }
@@ -1140,6 +1176,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert!(result.selected.is_some());
@@ -1174,6 +1211,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert!(result.selected.is_none());
@@ -1214,6 +1252,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert!(result.selected.is_some());
@@ -1249,6 +1288,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         // gemma3:27b has no pricing -> unpriced is unknown, not free: with
@@ -1285,6 +1325,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert!(result.selected.is_some());
@@ -1313,6 +1354,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert!(result.selected.is_none());
@@ -1340,6 +1382,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert!(result.selected.is_none());
@@ -1368,6 +1411,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert!(result.selected.is_none());
@@ -1400,6 +1444,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert!(result.selected.is_none());
@@ -1440,6 +1485,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert!(result.selected.is_none());
@@ -1472,6 +1518,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert!(result.selected.is_none());
@@ -1504,6 +1551,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert!(result.selected.is_none());
@@ -1537,6 +1585,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         assert_eq!(result.all_candidates.len(), 1);
@@ -1590,6 +1639,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         // ghost_model should be skipped, gemma3:27b should be selected
@@ -1648,6 +1698,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
 
         // gemma3:27b with nonexistent router should be skipped
@@ -1682,6 +1733,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
         // Current behavior: direct validates the router first.
         assert!(matches!(
@@ -1710,6 +1762,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         });
         // Direct does NOT provider-fallback today → empty router → "router not found".
         assert!(result.selected.is_none());
@@ -1740,6 +1793,7 @@ mod tests {
         routers.insert(
             "r".to_string(),
             RouterConfig {
+                adapter: None,
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -1829,6 +1883,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         }
     }
 
@@ -1962,6 +2017,48 @@ mod tests {
         );
     }
 
+    /// The caller-credential gate sits ahead of the HEALTH gates (gh#240):
+    /// a candidate that is circuit-open AND has no caller credential under
+    /// `CallerOnly` reports `CallerCredentialRequired`. That placement is a
+    /// deliberate exception to the health-first rule below: a breaker closes
+    /// by itself, so reporting it wakes the caller for nothing when the
+    /// candidate could never have been served anyway — without a caller
+    /// credential it never becomes servable by waiting.
+    #[test]
+    fn the_caller_credential_gate_reports_ahead_of_the_health_gates() {
+        let config = two_model_chain_windows(128_000, 8_192);
+        let cb = test_cb();
+        cb.can_execute("r:small");
+        for _ in 0..5 {
+            cb.record_failure("r:small");
+        }
+        assert!(
+            !cb.can_execute("r:small"),
+            "the fixture needs the breaker genuinely open"
+        );
+        let cooldown = crate::gates::cooldown::ConnectionCooldownStore::new();
+        let lockout = crate::gates::lockout::ModelLockoutStore::new();
+        let svc = ModelSelectionService::new(&config, &cb, &cooldown, &lockout);
+
+        let result = svc.select_all(&SelectionCriteria {
+            caller_credentials: CallerCredentialScope {
+                routers: HashSet::new(),
+                policy: CredentialPolicy::CallerOnly,
+            },
+            ..criteria_with_pessimistic(None)
+        });
+        let small = result
+            .skipped
+            .iter()
+            .find(|s| s.model == "small")
+            .expect("`small` is skipped and must be recorded");
+        assert!(
+            matches!(small.reason, SkipReason::CallerCredentialRequired),
+            "the caller-credential gate must win over the open breaker: {:?}",
+            small.reason
+        );
+    }
+
     /// The budget half of the same ordering, pinned because it is a JUDGEMENT rather
     /// than a forced move.
     ///
@@ -1984,6 +2081,7 @@ mod tests {
                 output_per_1k: 1.0,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             });
         }
         let cb = test_cb();
@@ -2087,6 +2185,7 @@ mod tests {
                 }),
                 ..Default::default()
             }),
+            caller_credentials: Default::default(),
         });
 
         let skipped = result
@@ -2146,6 +2245,7 @@ mod tests {
                 }),
                 ..Default::default()
             }),
+            caller_credentials: Default::default(),
         });
 
         assert!(result.all_candidates.is_empty());
@@ -2242,6 +2342,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         };
 
         let bare = ModelSelectionService::new(&config, &cb, &cooldown, &lockout);
@@ -2341,6 +2442,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         };
 
         let rng = crate::random::SplitMix64::seeded(4242);
@@ -2444,6 +2546,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: None,
+            caller_credentials: Default::default(),
         };
         let _ = svc.select_all(&criteria);
 
@@ -2481,6 +2584,7 @@ mod tests {
                 sort: Some(crate::types::request::SortKey::Price),
                 ..Default::default()
             }),
+            caller_credentials: Default::default(),
             ..criteria
         });
         assert_eq!(
@@ -2536,6 +2640,7 @@ mod tests {
             routers.insert(
                 id.to_string(),
                 RouterConfig {
+                    adapter: None,
                     url: "http://localhost".to_string(),
                     api_key_env: None,
                     api_key: None,
@@ -2569,6 +2674,7 @@ mod tests {
                         output_per_1k: price,
                         per_request: None,
                         cached_input_per_1k: None,
+                        cache_write_per_1k: None,
                     }),
                     catalog: None,
                     supports_structured_output: true,
@@ -2648,6 +2754,7 @@ mod tests {
             needs_tool_calling: false,
             needs_vision: false,
             preferences: prefs,
+            caller_credentials: Default::default(),
         }
     }
 
@@ -2981,6 +3088,7 @@ mod tests {
             routers.insert(
                 id.to_string(),
                 RouterConfig {
+                    adapter: None,
                     url: "http://localhost".to_string(),
                     api_key_env: None,
                     api_key: None,
@@ -3070,6 +3178,7 @@ mod tests {
                     order: Some(vec![router_ref("named")]),
                     ..Default::default()
                 }),
+                caller_credentials: Default::default(),
             })
             .all_candidates
             .iter()
@@ -3316,6 +3425,7 @@ mod tests {
                 needs_tool_calling: false,
                 needs_vision: false,
                 preferences: None,
+                caller_credentials: Default::default(),
             })
         };
 

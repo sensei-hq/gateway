@@ -211,6 +211,9 @@ async fn a_paid_react_turn_whose_spend_was_not_journaled_is_never_redispatched_b
         input_tokens: 10,
         output_tokens: 295,
         total_tokens: 305,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     };
     let with_usage = |mut r: kernel::types::io::ChatResponse| {
         r.usage = Some(usage.clone());
@@ -231,6 +234,7 @@ async fn a_paid_react_turn_whose_spend_was_not_journaled_is_never_redispatched_b
                 agent: AgentRef("a".into()),
                 input: serde_json::json!("hi"),
                 phase: None,
+                approvers: None,
             },
             deps: vec![],
         }],
@@ -463,6 +467,9 @@ async fn masking_map_fixture() -> (Executor, CallLog, Arc<FailMaskedMapChildren>
         input_tokens: 10,
         output_tokens: 295,
         total_tokens: 305,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     };
     let with_usage = |mut r: kernel::types::io::ChatResponse| {
         r.usage = Some(usage.clone());
@@ -778,6 +785,7 @@ async fn a_selectors_later_fault_does_not_overwrite_its_unrecorded_spend() {
                 money_budget: Some(MoneyBudget {
                     total_micro_usd: CAP,
                 }),
+                issuer: None,
             },
         )
         .await

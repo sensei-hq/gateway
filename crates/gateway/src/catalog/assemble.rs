@@ -6,7 +6,9 @@ use kernel::types::config::{
     ModelConfig, RouterConfig,
 };
 
-use super::tiers::{AssembleError, TierConfig, order_members, tier_members};
+use crate::store::UsageTotals;
+
+use super::tiers::{AssembleError, TierConfig, order_members_with_usage, tier_members};
 
 /// Authoring-time catalog: routers, models (with optional `CatalogMeta`), named
 /// tiers, and tier-ref chains. [`assemble`] expands it into a runtime
@@ -43,7 +45,8 @@ pub enum ChainRef {
 ///
 /// For each chain (walked in **sorted id order** for deterministic error
 /// output), each `ref` is resolved in order:
-/// * `Tier(id)` → `order_members(tier_members(id, …), strategy)`; a missing tier
+/// * `Tier(id)` → [`order_members_with_usage`](super::tiers::order_members_with_usage)
+///   (`None` here — [`assemble_with_usage`] supplies a snapshot); a missing tier
 ///   yields [`AssembleError::UnknownTierRef`], a curated member absent from the
 ///   catalog yields [`AssembleError::UnknownModelInTier`], and a tier resolving
 ///   to zero members yields [`AssembleError::EmptyTierAfterResolution`].
@@ -60,6 +63,19 @@ pub enum ChainRef {
 /// the whole catalog (mirrors `GatewayBuilder::validate`), never early-returning
 /// on the first problem.
 pub fn assemble(catalog: CatalogConfig) -> Result<GatewayConfig, Vec<AssembleError>> {
+    assemble_with_usage(catalog, None)
+}
+
+/// Expand an authoring [`CatalogConfig`] into a runtime [`GatewayConfig`],
+/// like [`assemble`], but ordering `Headroom`/`LeastUsed` tiers against a
+/// usage snapshot (gh#208) — typically one read of
+/// [`crate::store::GatewayStore::get_usage_by_model_since`]. `None` degrades
+/// the dynamic strategies to `Priority` exactly as [`assemble`] always did,
+/// so `assemble` is `assemble_with_usage(catalog, None)`, byte for byte.
+pub fn assemble_with_usage(
+    catalog: CatalogConfig,
+    usage: Option<&HashMap<String, UsageTotals>>,
+) -> Result<GatewayConfig, Vec<AssembleError>> {
     let mut errors: Vec<AssembleError> = Vec::new();
     let mut chains: HashMap<String, FallbackChainConfig> = HashMap::new();
 
@@ -74,7 +90,7 @@ pub fn assemble(catalog: CatalogConfig) -> Result<GatewayConfig, Vec<AssembleErr
         // Resolve each ref; a bad ref records ONE error and contributes no
         // entries (assemble collects all errors — never early-returns).
         for r in &tc.refs {
-            match resolve_ref(&catalog, r) {
+            match resolve_ref(&catalog, r, usage) {
                 Ok(mut resolved) => entries.append(&mut resolved),
                 Err(e) => errors.push(e),
             }
@@ -109,7 +125,11 @@ pub fn assemble(catalog: CatalogConfig) -> Result<GatewayConfig, Vec<AssembleErr
 /// (unknown tier / bad curated member / empty-after-resolution each fail loud); a
 /// `Model` passes through if it exists in the catalog. Entry `priority` is left 0
 /// here — [`assemble`] reassigns it by final position.
-fn resolve_ref(catalog: &CatalogConfig, r: &ChainRef) -> Result<Vec<ChainEntry>, AssembleError> {
+fn resolve_ref(
+    catalog: &CatalogConfig,
+    r: &ChainRef,
+    usage: Option<&HashMap<String, UsageTotals>>,
+) -> Result<Vec<ChainEntry>, AssembleError> {
     match r {
         ChainRef::Model(entry) => {
             if catalog.models.contains_key(&entry.model) {
@@ -124,7 +144,7 @@ fn resolve_ref(catalog: &CatalogConfig, r: &ChainRef) -> Result<Vec<ChainEntry>,
                 .get(tier_id)
                 .ok_or_else(|| AssembleError::UnknownTierRef(tier_id.clone()))?;
             let members = tier_members(tier_id, tier, &catalog.models)?;
-            let ordered = order_members(members, &catalog.models, tier.strategy);
+            let ordered = order_members_with_usage(members, &catalog.models, tier.strategy, usage);
             if ordered.is_empty() {
                 return Err(AssembleError::EmptyTierAfterResolution(tier_id.clone()));
             }
@@ -621,6 +641,7 @@ mod tests {
     #[test]
     fn no_tiers_all_concrete_equals_hand_authored_gateway_config() {
         let router = RouterConfig {
+            adapter: None,
             url: "http://localhost".into(),
             api_key_env: None,
             api_key: None,
@@ -739,6 +760,81 @@ mod tests {
         );
     }
 
+    // ---- Usage-aware assembly (gh#208) -------------------------------------
+
+    /// A free-tier model with a monthly allowance of `monthly` tokens.
+    fn free_with_allowance(id: &str, monthly: u64) -> ModelConfig {
+        ModelConfig {
+            catalog: Some(CatalogMeta {
+                free: Some(FreeTier {
+                    free_type: FreeType::RecurringMonthly,
+                    monthly_tokens: Some(monthly),
+                    credit_tokens: None,
+                    pool_key: None,
+                    tos: TosVerdict::Ok,
+                    trains_on_prompts: false,
+                }),
+                ..Default::default()
+            }),
+            ..model(id, "p")
+        }
+    }
+
+    /// gh#208 — with a usage snapshot, a `Headroom` tier assembles in
+    /// headroom order (most remaining quota first), not membership order.
+    #[test]
+    fn assemble_with_usage_orders_headroom_tier_by_remaining_quota() {
+        use crate::store::UsageTotals;
+
+        let headroom_tier = TierConfig {
+            strategy: IntraTierStrategy::Headroom,
+            members: vec!["f1".into(), "f2".into()],
+            derive: None,
+        };
+        let catalog = CatalogConfig {
+            routers: HashMap::new(),
+            models: map(vec![
+                ("f1", free_with_allowance("f1", 1000)),
+                ("f2", free_with_allowance("f2", 1000)),
+            ]),
+            tiers: map(vec![("free", headroom_tier)]),
+            chains: map(vec![(
+                "research_bulk",
+                chain(Capability::TextChat, vec![tier("free")]),
+            )]),
+            constraints: Default::default(),
+        };
+        // f1: 900/1000 used (10% headroom); f2: 200/1000 used (80% headroom).
+        let usage: HashMap<String, UsageTotals> = [
+            (
+                "f1",
+                UsageTotals {
+                    requests: 9,
+                    total_tokens: 900,
+                    ..Default::default()
+                },
+            ),
+            (
+                "f2",
+                UsageTotals {
+                    requests: 2,
+                    total_tokens: 200,
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+
+        let cfg = assemble_with_usage(catalog, Some(&usage)).expect("assembles");
+        assert_eq!(
+            chain_shape(&cfg, "research_bulk"),
+            vec![("f2", 1), ("f1", 2)],
+            "the 80%-headroom model leads despite being second in membership"
+        );
+    }
+
     // ---- End-to-end: assembled config drives real SP-0 selection -----------
 
     #[tokio::test]
@@ -747,6 +843,7 @@ mod tests {
         // `research_bulk` chain. `provider = "noop"` makes the engine resolve the
         // (router: None) chain entries to the "noop" router → the NoopAdapter.
         let router = RouterConfig {
+            adapter: None,
             url: "http://localhost".into(),
             api_key_env: None,
             api_key: None,
@@ -802,6 +899,8 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -809,9 +908,12 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
 
         let response = gw.execute(&request).await.expect("executes");

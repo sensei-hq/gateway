@@ -1,38 +1,32 @@
-# Checkpoint
+# Checkpoint — 2026-12-18
 
-**Slice:** resolve GitHub issues #36, #37, #38, #88. **Branch:** merged to `main`.
-**Release:** v0.15.0 tagged on `main` (PR #121 + #132).
+Slice: 0.17.0 release — bump cut, docs fix riding release branch.
 
 ## Done
 
-- #37 (PR #134): Plane on ChainEntry + ExecutionLocation on
-  Attempt/ExecutionTrace.
-- #38 (PR #133): vault epic done in-repo (V1–V5 verified); per-use
-  decrypt audit hook added. V6 is sensei-plane.
-- #88: split into #135–#168 (34 sub-issues); 4 bullets already done.
-- #36 (PR #169): RouterConfig.bearer_token + GatewayError::TokenExpired
-  (refresh signal, no fallback/lockout) for bearer-marked routers;
-  BYOK unchanged. Also fixed CI concurrency: per-event groups (push and
-  pull_request runs were cancelling each other).
+- All stacks merged to main: #242 foundation, #240 stack (#243–#246),
+  #247 (PR-5), #249 (PR-6), #248 (PR-7), #251 (PR-9), #252 (PR-10),
+  #253 (PR-11 docs), #250 (PR-8) — merge 55ffa15b.
+- `make bump v=minor` on release-0.17.0: full check green, bump commit
+  1ca0ca0e, annotated tag v0.17.0 pushed, 11.1GiB target reclaimed.
+- Fix edits: quickstart + observability pins → v0.17.0, CHANGELOG
+  headed `## 0.17.0 (2026-12-18)`. docs_sync gate 3/3 green.
 
-## Open
+## Next command
 
-- Backlog: #135–#168 (AG-8 sub-issues, lower priority). No blocking
-  original issues remain.
-
-## Next
-
-Pick an AG-8 sub-issue when ready, or work the audit RUSTSECs
-(serde_json, url, tokio, rustix — check for patched releases).
+Push release-0.17.0 fix commit, PR → main, merge on green CI. Then
+verify shipped artifact (release-build a bin from tag v0.17.0, run
+--version), confirm main CI green, close #239/#240/#241. Sensei
+consumer re-pin to v0.17.0 pending (bump reminder).
 
 ## Open questions
 
-- None blocking. MCP server in repo is a mock; real-server
-  integration not exercised.
+- Owner may revisit 9be58dd (throttled poll waits out the throttle).
+- Relay lane init blocked on user "Deliver account key" click +
+  muse key deposit; then coordinate with StorySmith (rainy-radiance).
 
 ## Known-broken
 
-- `cargo audit` fails (pre-existing ecosystem RUSTSECs), same on
-  `main` pre-slice. Required checks do not include audit.
-- `--all-features` fails on deferred fastembed feature (gh#7).
-- macOS CI jobs intermittently cancel (runner flakiness); rerun works.
+- Tag v0.17.0 tree: docs_sync red (quickstart pin lags) until fix
+  commit reaches main — same wart as v0.16.0 (d21f9a47). Harmless.
+- Site client browser tests need Playwright Chromium; CI provides it.

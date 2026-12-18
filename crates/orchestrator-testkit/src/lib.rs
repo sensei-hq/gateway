@@ -28,9 +28,9 @@
 
 use chrono::{DateTime, Duration, Utc};
 use orchestrator_core::{
-    ConfigStore, ContentStore, ContextKey, ContextStore, ExecutionJournal, Graph, JournalEvent,
-    NodeId, OrchestratorError, RegistryConfig, RunId, RunStatus, SchedulerStore, Scope, SkillDef,
-    Snapshot, WakeAttempt, digest_of,
+    ConfigStore, ContentStore, ContextKey, ContextStore, ExecutionJournal, GateOption, GateOutcome,
+    Graph, JournalEvent, Node, NodeId, NodeKind, OrchestratorError, Principal, RegistryConfig,
+    RunId, RunStatus, SchedulerStore, Scope, SkillDef, Snapshot, WakeAttempt, digest_of,
 };
 
 fn fresh_run() -> RunId {
@@ -48,6 +48,7 @@ fn started(version: &str) -> JournalEvent {
         version: version.into(),
         budget: None,
         money_budget: None,
+        issuer: None,
     }
 }
 
@@ -62,7 +63,8 @@ fn node_started(node: &str) -> JournalEvent {
 // ---------------------------------------------------------------------------------------------
 
 /// [`ExecutionJournal`]: append-only, per-run, folded in `Seq` order; tail loads; latest-wins
-/// snapshots; compaction removes exactly the named seqs and appends the manifest.
+/// snapshots that round-trip the tail-fold state and version; the signal payload cap enforced
+/// at append; compaction removes exactly the named seqs and appends the manifest.
 pub async fn journal(j: &dyn ExecutionJournal) {
     let a = fresh_run();
     let b = fresh_run();
@@ -103,6 +105,23 @@ pub async fn journal(j: &dyn ExecutionJournal) {
         b_loaded.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
         vec![b_seq],
         "journal: runs are isolated — another run's events never appear"
+    );
+
+    // #193: a RunStarted carrying an issuer round-trips through the store —
+    // the answer APIs read the issuer back off the journal.
+    let issued = JournalEvent::RunStarted {
+        version: "v1".into(),
+        budget: None,
+        money_budget: None,
+        issuer: Some(Principal::with_role("jana", "ops")),
+    };
+    let c = fresh_run();
+    j.append(c, issued.clone()).await.expect("append");
+    let c_loaded = j.load(c).await.expect("load");
+    assert_eq!(
+        c_loaded.iter().map(|(_, e)| enc(e)).collect::<Vec<_>>(),
+        vec![enc(&issued)],
+        "journal: a RunStarted carrying an issuer loads exactly as appended"
     );
 
     // Tail load: strictly greater than `since`.
@@ -169,6 +188,70 @@ pub async fn journal(j: &dyn ExecutionJournal) {
         "journal: snapshots are per run"
     );
 
+    // AG-8 #148 (gateway#199): a tail-only resume reads the executor's folded state and the
+    // version that wrote it back from the snapshot. A backend that keeps only the columns it
+    // knew drops both, and every resume silently falls back to the full fold.
+    let t = fresh_run();
+    let t_seq = j.append(t, started("v1")).await.expect("append");
+    let state = serde_json::json!({"fold": {"completed": ["n1"], "memo": [1, 2, 3]}});
+    j.snapshot(
+        t,
+        Snapshot {
+            seq: t_seq,
+            version: "exec-v1".into(),
+            state: Some(state.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("snapshot with state");
+    let snap = j
+        .latest_snapshot(t)
+        .await
+        .expect("latest_snapshot")
+        .expect("journal: a written snapshot must be returned");
+    assert_eq!(
+        (snap.version.as_str(), snap.state.as_ref()),
+        ("exec-v1", Some(&state)),
+        "journal: a snapshot round-trips its tail-fold state and version (AG-8 #148)"
+    );
+
+    // AG-8 #138 (gateway#199): the signal payload cap is enforced AT APPEND, by the journal
+    // calling `JournalEvent::check_caps`. An over-cap payload is refused and nothing is
+    // written — never truncated, never stored.
+    let c = fresh_run();
+    j.append(c, started("v1")).await.expect("append");
+    let before = j.load(c).await.expect("load");
+    let oversized =
+        serde_json::Value::String("x".repeat(orchestrator_core::MAX_SIGNAL_PAYLOAD_BYTES + 1));
+    for event in [
+        JournalEvent::SignalReceived {
+            node: NodeId("n1".into()),
+            payload: oversized.clone(),
+            actor: None,
+        },
+        JournalEvent::SignalReceivedKey {
+            key: "k1".into(),
+            payload: oversized.clone(),
+            actor: None,
+        },
+    ] {
+        let refused = j.append(c, event).await;
+        assert!(
+            matches!(
+                refused,
+                Err(orchestrator_core::JournalError::PayloadTooLarge { .. })
+            ),
+            "journal: an over-cap signal payload must be refused with PayloadTooLarge \
+             (call JournalEvent::check_caps before any write), got {refused:?}"
+        );
+    }
+    assert_eq!(
+        enc(&j.load(c).await.expect("load")),
+        enc(&before),
+        "journal: a refused over-cap append writes nothing"
+    );
+
     // AG-12: the money cap, a call's priced cost and a money raise round-trip EXACTLY — a
     // backend that drops an unknown jsonb key, or writes `null` where the field was absent,
     // either loses a run's dollar cap on resume or changes a money-free journal's bytes.
@@ -180,6 +263,7 @@ pub async fn journal(j: &dyn ExecutionJournal) {
             money_budget: Some(orchestrator_core::MoneyBudget {
                 total_micro_usd: 100_000,
             }),
+            issuer: None,
         },
         JournalEvent::EffectRecorded {
             node: NodeId("n1".into()),
@@ -498,7 +582,8 @@ async fn status_of(s: &dyn SchedulerStore, run: RunId) -> Option<RunStatus> {
 }
 
 /// [`SchedulerStore`] + [`RunLock`](orchestrator_core::RunLock), including AG-3's wake-attempt
-/// counting and backoff (`begin_wake_attempt` / `record_wake_failed`). **Needs a fresh store with
+/// counting and backoff (`begin_wake_attempt` / `record_wake_failed`), and every
+/// [`RunStatus`] in [`RunStatus::ALL`] reading back as written. **Needs a fresh store with
 /// no rows** — `claim_due`, `list_paused` and pruning are store-wide.
 pub async fn scheduler(s: &dyn SchedulerStore) {
     let t0 = base_time();
@@ -794,6 +879,116 @@ pub async fn scheduler(s: &dyn SchedulerStore) {
     );
 
     wake_attempts(s, t2 + Duration::days(30), lease).await;
+
+    // AG-8 #164: a store that exposes a subscription must signal when a row becomes
+    // claimable, so a hint-driven driver stays live without polling. The default
+    // subscription never signals — a store that overrides nothing here fails this clause,
+    // exactly like the wake-attempt clause above: the suite is what forces the override.
+    // (`enqueue_pending` is the clause's probe: it lands due-immediately, and a backend
+    // without an `enqueue_pending` override lands `waking` instead — also no hint — so
+    // this clause pins BOTH overrides at once. The generous timeout is a hang guard, not
+    // a performance bound: hint delivery is immediate when present.)
+    let hint = s.subscribe();
+    let th = t2 + Duration::days(40);
+    s.enqueue_pending(fresh_run(), &empty_graph(), th)
+        .await
+        .expect("enqueue_pending");
+    tokio::time::timeout(std::time::Duration::from_secs(10), hint.changed())
+        .await
+        .expect("scheduler: a wake hint follows enqueue_pending")
+        .expect("scheduler: the wake hint resolves");
+
+    // AG-8 #165: renewing a waking row pushes the stale-lease reclaim out to the renewed
+    // deadline — a live-but-slow drive is not reclaimed mid-drive. The default (no-op)
+    // fails this clause, exactly like the clauses above: the suite is what forces the
+    // override. (Membership asserts: the sweeps here are store-wide and earlier clauses'
+    // rows are legitimately claimable.)
+    let rl = fresh_run();
+    let tr = t2 + Duration::days(50);
+    s.enqueue(rl, &empty_graph(), tr).await.unwrap(); // waking, claimed_at = tr
+    s.renew_lease(rl, tr + lease - Duration::seconds(1))
+        .await
+        .expect("renew_lease");
+    assert!(
+        !claimed_runs(
+            s.claim_due(tr + lease + Duration::seconds(1), lease, 100)
+                .await
+                .unwrap()
+        )
+        .contains(&rl),
+        "scheduler: a renewed row is not reclaimed past its ORIGINAL deadline"
+    );
+    assert!(
+        claimed_runs(
+            s.claim_due(tr + lease + lease + Duration::seconds(1), lease, 100)
+                .await
+                .unwrap()
+        )
+        .contains(&rl),
+        "scheduler: a lapsed RENEWED lease is reclaimable again"
+    );
+    // Conditional on waking, like every other transition: unknown and paused rows are no-ops.
+    s.renew_lease(fresh_run(), tr)
+        .await
+        .expect("renew_lease on unknown");
+    let rp = fresh_run();
+    s.enqueue(rp, &empty_graph(), tr).await.unwrap();
+    s.record_paused(rp, Some(tr), "gated").await.unwrap();
+    s.renew_lease(rp, tr + Duration::seconds(1))
+        .await
+        .expect("renew_lease on paused");
+    assert_eq!(
+        status_of(s, rp).await,
+        Some(RunStatus::Paused),
+        "scheduler: renewing a paused row changes nothing"
+    );
+
+    // #193: a graph carrying approver lists round-trips intact through
+    // enqueue/claim — the list the answer APIs read back is the one the
+    // author submitted. Last, because the sweeps above are store-wide and
+    // exact-counted: a live or terminal extra row earlier would break them
+    // for a reason unrelated to this clause.
+    let approver_graph = Graph {
+        nodes: vec![
+            Node {
+                id: NodeId("gate".into()),
+                kind: NodeKind::HumanGate {
+                    options: vec![GateOption {
+                        name: "ship".into(),
+                        outcome: GateOutcome::Complete,
+                    }],
+                    timeout: None,
+                    approvers: Some(vec![Principal::with_role("jana", "ops")]),
+                },
+                deps: vec![],
+            },
+            Node {
+                id: NodeId("wait".into()),
+                kind: NodeKind::AwaitSignal {
+                    timeout: None,
+                    key: None,
+                    approvers: Some(vec![Principal::new("piotr")]),
+                },
+                deps: vec![],
+            },
+        ],
+    };
+    let r1b = fresh_run();
+    s.enqueue(r1b, &approver_graph, t0).await.expect("enqueue");
+    let claimed = s
+        .claim_due(t0 + Duration::seconds(61), lease, 10)
+        .await
+        .expect("claim");
+    let mine = claimed
+        .iter()
+        .find(|(r, _)| *r == r1b)
+        .map(|(_, g)| g)
+        .expect("our run is claimed");
+    assert_eq!(
+        enc(mine),
+        enc(&approver_graph),
+        "scheduler: a claim returns the run's graph with its approver lists intact"
+    );
 }
 
 fn claimed_runs(v: Vec<(RunId, Graph)>) -> Vec<RunId> {
@@ -991,6 +1186,47 @@ async fn wake_attempts(s: &dyn SchedulerStore, ta: DateTime<Utc>, lease: Duratio
         attempt(2, None),
         "scheduler: enqueue starts the count at 1 — submit's drive was the first attempt"
     );
+
+    // gateway#200: every status the engine can write reads back as itself. A backend whose
+    // schema predates a status either folds it onto an older one or never lands it.
+    let far = tx + Duration::days(365);
+    for status in RunStatus::ALL {
+        let run = fresh_run();
+        reach(s, run, *status, far).await;
+        assert_eq!(
+            status_of(s, run).await.map(|st| st.as_str()),
+            Some(status.as_str()),
+            "scheduler: every RunStatus reads back as written: {}",
+            status.as_str()
+        );
+    }
+}
+
+/// Drive a fresh `run` to `status` through the store's own transitions.
+async fn reach(s: &dyn SchedulerStore, run: RunId, status: RunStatus, now: DateTime<Utc>) {
+    if status == RunStatus::Pending {
+        s.enqueue_pending(run, &empty_graph(), now)
+            .await
+            .expect("enqueue_pending");
+        return;
+    }
+    s.enqueue(run, &empty_graph(), now).await.expect("enqueue");
+    match status {
+        RunStatus::Waking => {}
+        RunStatus::Paused => s
+            .record_paused(run, None, "conformance")
+            .await
+            .expect("record_paused"),
+        RunStatus::Cancelled => s.cancel(run).await.expect("cancel"),
+        RunStatus::Completed | RunStatus::Failed | RunStatus::Rejected => s
+            .record_terminal(run, status, None)
+            .await
+            .expect("record_terminal"),
+        other => panic!(
+            "scheduler: the conformance suite does not know how to reach status {}; teach `reach`",
+            other.as_str()
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

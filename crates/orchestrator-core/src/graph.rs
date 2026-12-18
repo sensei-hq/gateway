@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::OrchestratorError;
 use crate::ids::NodeId;
+use crate::principal::Principal;
 
 /// The kind of work a node performs. Two variants: a raw `ModelCall` that
 /// compiles directly into an `InferenceRequest` (slice 1), and an `Agent` node
@@ -19,6 +20,15 @@ pub enum NodeKind {
         /// `None` resolves via the agent's explicit `chain` or its `(area,kind)`
         /// binding. A node attribute, fixed for the run — not a mid-loop transition.
         phase: Option<String>,
+        /// Who may answer a human-backed agent node's question (`#193`): `None`
+        /// (and any pre-#193 graph) is OPEN — any answer is accepted, today's
+        /// behavior exactly. `Some(list)` admits only principals exactly matching
+        /// an entry on both id and role, plus the run's issuer (by id); a
+        /// `Some(vec![])` therefore admits ONLY the issuer. Read by the
+        /// executor's `answer_agent`/`answer_tool_confirm`; a model-backed
+        /// agent has no human answer, so the field is inert there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approvers: Option<Vec<Principal>>,
     },
     /// A single DAG node that fans out INTERNALLY over `over`, running `body`
     /// once per item concurrently (bounded by `concurrency`), then folding the
@@ -48,11 +58,23 @@ pub enum NodeKind {
     /// (`ModelCall`/`Agent`) or a whole graph (`Subgraph`/`Expand`, SP-3 s5) per
     /// iteration; the gate is a pure predicate, a journaled gate-agent, or — since
     /// SP-6 s4 — a PERSON picking from an enumerated menu ([`GateSpec`]).
+    ///
+    /// AG-8 #143: an OPTIONAL money budget backstop on the coordinator
+    /// (`Loop` + `Expand`): once the run's money spend crosses
+    /// `budget_micro_usd - synthesis_reserve_micro_usd`, iteration stops
+    /// best-effort (`converged: false`) and exactly one finalize turn runs at
+    /// `"{loop}/finalize"` from the accumulated output — the reserve is what
+    /// guarantees that turn has calls left. Both fields are `#[serde(default)]`:
+    /// unbudgeted loops behave exactly as before.
     Loop {
         body: LoopBody,
         input: serde_json::Value,
         gate: GateSpec,
         max_iters: usize,
+        #[serde(default)]
+        budget_micro_usd: Option<u64>,
+        #[serde(default)]
+        synthesis_reserve_micro_usd: Option<u64>,
     },
     /// A node whose work is a whole nested DAG, driven under this node's path in
     /// the SAME run (SP-3). `Box` breaks the recursive type (NodeKind → Graph →
@@ -91,7 +113,27 @@ pub enum NodeKind {
     /// at first execution, and journals it (`SignalAwaited`). On the deadline with no
     /// signal the node FAILS — never a silent self-approval, which is why there is no
     /// default-payload option (spec §4).
-    AwaitSignal { timeout: Option<chrono::Duration> },
+    ///
+    /// `key` (AG-8 #136) is an OPTIONAL business-level address: when set, a
+    /// `SignalReceivedKey` naming this key answers the node the same way a
+    /// `SignalReceived` naming the node id does — the producer targets a business
+    /// entity (an order, a case) instead of a node id. `None` = node-addressed, the
+    /// pre-key behavior. At most ONE `AwaitSignal` may declare a given key
+    /// (single subscriber; `validate_dag` rejects a shared key at load), and a node-
+    /// addressed signal still wins over a keyed one when both are folded.
+    AwaitSignal {
+        timeout: Option<chrono::Duration>,
+        #[serde(default)]
+        key: Option<String>,
+        /// Who may answer this node (`#193`): `None` (and any pre-#193 graph)
+        /// is OPEN — any answer is accepted, today's behavior exactly.
+        /// `Some(list)` admits only principals exactly matching an entry on
+        /// both id and role, plus the run's issuer (by id); a `Some(vec![])`
+        /// therefore admits ONLY the issuer. Read by the executor's
+        /// `answer_signal`/`answer_signal_key`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approvers: Option<Vec<Principal>>,
+    },
     /// SP-6 s2: ask a human to pick one of an enumerated `options` menu — the TYPED
     /// layer over `AwaitSignal`, the way `Branch` layers a decision over an arbitrary
     /// predecessor output.
@@ -110,17 +152,29 @@ pub enum NodeKind {
     /// the `AwaitSignal` answer — does NOT complete a gate, because it carries no menu
     /// choice to resolve against `Complete`/`Fail`.
     ///
-    /// **`actor` is ATTRIBUTION, not AUTHENTICATION** (spec §7). It is whatever string the
-    /// caller supplied (`torii run gate --as`, defaulting to `$USER`), so the output field
-    /// records who CLAIMED to decide — anyone who can reach the journal can write any
-    /// actor. It must NOT be branched on as an access control: nothing stops
-    /// `BranchCond::FieldEquals("actor", "alice")`, and the `2b-quater` exhaustiveness
-    /// check filters arms on `field == "decision"` only, so an actor-keyed arm validates
-    /// silently and would give an author a two-person sign-off they do not have. Only
-    /// `decision` is a decision.
+    /// **`actor` is the authenticated decider when the answer came through
+    /// `Executor::answer_gate`** (`#193`): the engine checks the principal
+    /// against this node's approver list (and the run's issuer) BEFORE
+    /// journaling, and records the principal's id as `actor`. A raw journal
+    /// append is still free text — anyone who can reach the journal can write
+    /// any `actor` — so the guarantee is scoped to the answer APIs, not to
+    /// the field. It must NOT be branched on as an access control by
+    /// downstream readers either way: nothing stops
+    /// `BranchCond::FieldEquals("actor", "alice")`, and the `2b-quater`
+    /// exhaustiveness check filters arms on `field == "decision"` only, so an
+    /// actor-keyed arm validates silently. Only `decision` is a decision.
+    ///
+    /// `approvers` (`#193`): `None` (and any pre-#193 graph) is OPEN — any
+    /// answer is accepted, today's behavior exactly. `Some(list)` admits only
+    /// principals exactly matching an entry on both id and role, plus the
+    /// run's issuer (by id); a `Some(vec![])` therefore admits ONLY the
+    /// issuer. An empty menu's hygiene is separate — see
+    /// [`Graph::validate_dag`].
     HumanGate {
         options: Vec<GateOption>,
         timeout: Option<chrono::Duration>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approvers: Option<Vec<Principal>>,
     },
 }
 
@@ -231,6 +285,32 @@ pub enum GateSpec {
         agent: crate::registry::AgentRef,
         stop_when: LoopGate,
     },
+    /// AG-8 #139: free-text reasoning gate. The gate agent drives over the iteration
+    /// output exactly like [`GateSpec::Agent`], but instead of a pure `stop_when`
+    /// predicate the stop verdict is a `stop_marker` substring of the agent's
+    /// reasoning text: the agent writes its working (the auditable artifact,
+    /// memoized under the `__gate__` path) and the loop stops iff the marker
+    /// appears. Purely additive — `GateSpec::Agent` and its JSON are untouched.
+    AgentReasoning {
+        agent: crate::registry::AgentRef,
+        stop_marker: String,
+    },
+    /// AG-8 #140: ask-once-per-loop. A person is asked ONCE for the whole loop (at the
+    /// Loop node's own id, not a per-iteration `__gate__` path), and the free text
+    /// they answer with is the stop condition the loop re-evaluates against every
+    /// iteration's output — a substring read, like [`LoopGate::TextContains`], but
+    /// over the current iteration's output rather than a fixed answer.
+    HumanOnce {
+        agent: crate::registry::AgentRef,
+        /// Who may name the stop condition (`#193`): `None` (and any
+        /// pre-#193 graph) is OPEN — any answer is accepted, today's behavior
+        /// exactly. `Some(list)` admits only principals exactly matching an
+        /// entry on both id and role, plus the run's issuer (by id); a
+        /// `Some(vec![])` therefore admits ONLY the issuer. Read by the
+        /// executor's `answer_loop_once`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approvers: Option<Vec<Principal>>,
+    },
     /// SP-6 s4. The `AgentRef` supplies the QUESTION (its `system_prompt` and activated
     /// skills) and the SLA (its `backed_by: human { timeout }`); the `menu` supplies the
     /// DECISION and lives on the graph, not the registry, so `validate_dag` can reject a
@@ -244,6 +324,14 @@ pub enum GateSpec {
     Human {
         agent: crate::registry::AgentRef,
         menu: Vec<LoopGateOption>,
+        /// Who may pick from this menu (`#193`): `None` (and any pre-#193
+        /// graph) is OPEN — any answer is accepted, today's behavior
+        /// exactly. `Some(list)` admits only principals exactly matching an
+        /// entry on both id and role, plus the run's issuer (by id); a
+        /// `Some(vec![])` therefore admits ONLY the issuer. Read by the
+        /// executor's `answer_loop_gate`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approvers: Option<Vec<Principal>>,
     },
 }
 
@@ -487,6 +575,16 @@ impl Graph {
     /// is the trivial DAG that [`validate_linear`](Self::validate_linear) also
     /// accepts.
     pub fn validate_dag(&self) -> Result<(), OrchestratorError> {
+        self.validate_dag_into(&mut std::collections::HashSet::new())
+    }
+
+    /// [`Self::validate_dag`]'s body, with the AwaitSignal signal-key set (AG-8
+    /// #136) threaded through the nested-graph recursion so a business-level key
+    /// resolves to one subscriber per RUN, not per nesting level.
+    fn validate_dag_into(
+        &self,
+        signal_keys: &mut std::collections::HashSet<String>,
+    ) -> Result<(), OrchestratorError> {
         use std::collections::{HashMap, HashSet};
 
         // 1. Distinct node ids.
@@ -626,6 +724,44 @@ impl Graph {
             }
         }
 
+        // 2b-quart. AG-8 #143: a Loop budget needs its reserve (a reserve with no
+        // budget defines the backstop threshold against nothing) and the reserve
+        // must be smaller than the budget (a reserve ≥ budget trips the backstop
+        // before iteration 0 — the same degenerate shape as `max_iters == 0`).
+        for node in &self.nodes {
+            let NodeKind::Loop {
+                budget_micro_usd,
+                synthesis_reserve_micro_usd,
+                ..
+            } = &node.kind
+            else {
+                continue;
+            };
+            match (budget_micro_usd, synthesis_reserve_micro_usd) {
+                (Some(0), _) => {
+                    return Err(OrchestratorError::InvalidGraph(format!(
+                        "loop node {:?} has a zero budget (must be >= 1)",
+                        node.id
+                    )));
+                }
+                (None, Some(_)) => {
+                    return Err(OrchestratorError::InvalidGraph(format!(
+                        "loop node {:?} has a synthesis reserve but no budget to reserve against",
+                        node.id
+                    )));
+                }
+                (Some(budget), Some(reserve)) if reserve >= budget => {
+                    return Err(OrchestratorError::InvalidGraph(format!(
+                        "loop node {:?} has a synthesis reserve ({reserve} micro-USD) at or \
+                         above its budget ({budget} micro-USD), so the backstop would trip \
+                         before iteration 0",
+                        node.id
+                    )));
+                }
+                _ => {}
+            }
+        }
+
         // 2b-bis. SP-6 s1: an `AwaitSignal`'s timeout is a DURATION, and
         // `chrono::Duration` happily represents zero and negatives (they even
         // round-trip through serde). `now + (-1h)` is a deadline already in the past,
@@ -643,26 +779,44 @@ impl Graph {
         // caller-controlled bytes (`torii run submit <graph.json>`, and an untrusted
         // `Expand` planner's plan via `plan::feasible`), so it is refused here, before
         // anything durable exists.
+        // AG-8 #136: business-level signal keys are single-subscriber — a key
+        // collected here twice is two nodes on one business address, which a
+        // keyed signal could not route unambiguously. The SET is the one
+        // validate_dag allocated and the nested recursion shares.
         for node in &self.nodes {
-            let NodeKind::AwaitSignal {
-                timeout: Some(timeout),
-            } = &node.kind
-            else {
+            let NodeKind::AwaitSignal { timeout, key, .. } = &node.kind else {
                 continue;
             };
-            if *timeout <= chrono::Duration::zero() {
-                return Err(OrchestratorError::InvalidGraph(format!(
-                    "await_signal node {:?} has a non-positive timeout ({timeout}); \
-                     use `None` to wait indefinitely",
-                    node.id
-                )));
+            if let Some(timeout) = timeout {
+                if *timeout <= chrono::Duration::zero() {
+                    return Err(OrchestratorError::InvalidGraph(format!(
+                        "await_signal node {:?} has a non-positive timeout ({timeout}); \
+                         use `None` to wait indefinitely",
+                        node.id
+                    )));
+                }
+                if *timeout > MAX_AWAIT_SIGNAL_TIMEOUT {
+                    return Err(OrchestratorError::InvalidGraph(format!(
+                        "await_signal node {:?} has a timeout ({timeout}) beyond the \
+                         {MAX_AWAIT_SIGNAL_TIMEOUT} maximum; use `None` to wait indefinitely",
+                        node.id
+                    )));
+                }
             }
-            if *timeout > MAX_AWAIT_SIGNAL_TIMEOUT {
-                return Err(OrchestratorError::InvalidGraph(format!(
-                    "await_signal node {:?} has a timeout ({timeout}) beyond the \
-                     {MAX_AWAIT_SIGNAL_TIMEOUT} maximum; use `None` to wait indefinitely",
-                    node.id
-                )));
+            if let Some(key) = key {
+                if key.is_empty() {
+                    return Err(OrchestratorError::InvalidGraph(format!(
+                        "await_signal node {:?} has an empty signal key; \
+                         omit `key` to wait for a node-addressed signal",
+                        node.id
+                    )));
+                }
+                if !signal_keys.insert(key.clone()) {
+                    return Err(OrchestratorError::InvalidGraph(format!(
+                        "await_signal key {key:?} is declared by more than one node; \
+                         a business-level signal key has exactly one subscriber",
+                    )));
+                }
             }
         }
 
@@ -689,7 +843,10 @@ impl Graph {
         // every other run in that batch. Defence in depth is cheap; a poisoned worker is
         // not.
         for node in &self.nodes {
-            let NodeKind::HumanGate { options, timeout } = &node.kind else {
+            let NodeKind::HumanGate {
+                options, timeout, ..
+            } = &node.kind
+            else {
                 continue;
             };
             // Empty / empty-name / duplicate — the rules every enumerated menu obeys,
@@ -801,6 +958,28 @@ impl Graph {
             }
         }
 
+        // 2b-ter-ter. AG-8 #139: an `AgentReasoning` marker must be non-empty. An
+        // empty string is a substring of EVERY text, so the loop would stop on
+        // iteration 0 whatever the reasoning said — silently. Same degenerate-node
+        // principle as `max_iters == 0` above: reject loudly up front.
+        for node in &self.nodes {
+            let NodeKind::Loop {
+                gate: GateSpec::AgentReasoning { stop_marker, .. },
+                ..
+            } = &node.kind
+            else {
+                continue;
+            };
+            if stop_marker.is_empty() {
+                return Err(OrchestratorError::InvalidGraph(format!(
+                    "loop node {:?} has an empty reasoning stop marker, which appears in \
+                     every text, so the loop would stop on iteration 0 regardless of the \
+                     reasoning; name the marker the agent writes to converge",
+                    node.id
+                )));
+            }
+        }
+
         // 2b-quater. SP-6 s2: CONDITIONAL exhaustiveness. Only when the author has
         // already coupled a `Branch` to a `HumanGate` do we require the arms to cover
         // every `Complete` option, and forbid an arm naming an option that was never
@@ -901,14 +1080,14 @@ impl Graph {
         // into it (a `LoopBody::Expand` has no static graph, so no recursion).
         for node in &self.nodes {
             if let NodeKind::Subgraph { graph } = &node.kind {
-                graph.validate_dag()?;
+                graph.validate_dag_into(signal_keys)?;
             }
             if let NodeKind::Loop {
                 body: LoopBody::Subgraph(graph),
                 ..
             } = &node.kind
             {
-                graph.validate_dag()?;
+                graph.validate_dag_into(signal_keys)?;
             }
         }
 
@@ -931,9 +1110,9 @@ impl Graph {
                     )));
                 }
                 for (_, g) in arms {
-                    g.validate_dag()?;
+                    g.validate_dag_into(signal_keys)?;
                 }
-                default.validate_dag()?;
+                default.validate_dag_into(signal_keys)?;
             }
         }
 
@@ -1025,6 +1204,8 @@ mod tests {
                         input: serde_json::json!({}),
                         gate: GateSpec::Pure(LoopGate::TextContains("x".into())),
                         max_iters: 3,
+                        budget_micro_usd: None,
+                        synthesis_reserve_micro_usd: None,
                     },
                     deps: vec![],
                 }],
@@ -1147,6 +1328,8 @@ mod tests {
                         input: serde_json::json!({}),
                         gate: GateSpec::Pure(LoopGate::TextContains("x".into())),
                         max_iters: 3,
+                        budget_micro_usd: None,
+                        synthesis_reserve_micro_usd: None,
                     },
                     deps: vec![],
                 }],
@@ -1230,6 +1413,8 @@ mod tests {
                     input: serde_json::json!({}),
                     gate: GateSpec::Pure(LoopGate::TextContains("x".into())),
                     max_iters: 0,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![],
             }],
@@ -1246,6 +1431,248 @@ mod tests {
     /// That is a confusing failure for what is really an authoring mistake, so it is
     /// rejected loudly up front, exactly as `max_iters == 0` is.
     #[test]
+    fn validate_dag_rejects_an_empty_await_signal_key() {
+        let graph = Graph {
+            nodes: vec![Node {
+                id: NodeId("gate".into()),
+                kind: NodeKind::AwaitSignal {
+                    timeout: None,
+                    key: Some("".into()),
+                    approvers: None,
+                },
+                deps: vec![],
+            }],
+        };
+        let err = graph
+            .validate_dag()
+            .expect_err("an empty key would be a meaningless business-level signal");
+        assert!(
+            matches!(err, OrchestratorError::InvalidGraph(_)),
+            "expected InvalidGraph, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_dag_rejects_two_await_signal_nodes_sharing_a_key() {
+        // Single subscriber per key: an ambiguous key is a malformed graph, not a
+        // runtime surprise.
+        let mk = |id: &str| Node {
+            id: NodeId(id.into()),
+            kind: NodeKind::AwaitSignal {
+                timeout: None,
+                key: Some("order-42".into()),
+                approvers: None,
+            },
+            deps: vec![],
+        };
+        let graph = Graph {
+            nodes: vec![mk("a"), mk("b")],
+        };
+        let err = graph.validate_dag().expect_err("two nodes on one key");
+        assert!(
+            matches!(err, OrchestratorError::InvalidGraph(_)),
+            "expected InvalidGraph, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_dag_accepts_distinct_keys_and_node_addressed_nodes() {
+        let mk = |id: &str, key: Option<&str>| Node {
+            id: NodeId(id.into()),
+            kind: NodeKind::AwaitSignal {
+                timeout: None,
+                key: key.map(str::to_string),
+                approvers: None,
+            },
+            deps: vec![],
+        };
+        let graph = Graph {
+            nodes: vec![mk("a", Some("k1")), mk("b", Some("k2")), mk("c", None)],
+        };
+        graph
+            .validate_dag()
+            .expect("distinct keys and a node-addressed node coexist");
+    }
+
+    #[test]
+    fn await_signal_key_defaults_to_none_and_roundtrips() {
+        // Graphs submitted before the key existed have no `key` field — they parse
+        // as node-addressed, exactly today's behavior.
+        let old: NodeKind = serde_json::from_str(r#"{"AwaitSignal":{"timeout":null}}"#).unwrap();
+        assert!(matches!(
+            old,
+            NodeKind::AwaitSignal {
+                timeout: None,
+                key: None,
+                approvers: None
+            }
+        ));
+
+        let keyed = NodeKind::AwaitSignal {
+            timeout: None,
+            key: Some("order-42".into()),
+            approvers: None,
+        };
+        let back: NodeKind = serde_json::from_str(&serde_json::to_string(&keyed).unwrap()).unwrap();
+        assert!(matches!(
+            back,
+            NodeKind::AwaitSignal { timeout: None, key: Some(ref k), approvers: None } if k == "order-42"
+        ));
+    }
+
+    #[test]
+    fn validate_dag_rejects_an_empty_agent_reasoning_stop_marker() {
+        let graph = Graph {
+            nodes: vec![Node {
+                id: NodeId("lp".into()),
+                kind: NodeKind::Loop {
+                    body: LoopBody::Subgraph(Box::new(Graph {
+                        nodes: vec![Node {
+                            id: NodeId("inner".into()),
+                            kind: NodeKind::ModelCall {
+                                chain: "c".into(),
+                                payload: serde_json::json!({}),
+                            },
+                            deps: vec![],
+                        }],
+                    })),
+                    input: serde_json::json!({}),
+                    gate: GateSpec::AgentReasoning {
+                        agent: crate::registry::AgentRef("a".into()),
+                        stop_marker: "".into(),
+                    },
+                    max_iters: 3,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
+                },
+                deps: vec![],
+            }],
+        };
+        let err = graph
+            .validate_dag()
+            .expect_err("an empty marker stops every loop on iteration 0");
+        assert!(
+            matches!(err, OrchestratorError::InvalidGraph(_)),
+            "expected InvalidGraph, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn agent_reasoning_serde_roundtrips_and_agent_stays_parseable() {
+        let g = GateSpec::AgentReasoning {
+            agent: crate::registry::AgentRef("a".into()),
+            stop_marker: "STOP".into(),
+        };
+        let s = serde_json::to_string(&g).unwrap();
+        let back: GateSpec = serde_json::from_str(&s).unwrap();
+        assert!(matches!(
+            back,
+            GateSpec::AgentReasoning { ref stop_marker, .. } if stop_marker == "STOP"
+        ));
+        // The pre-existing Agent variant's JSON still parses untouched.
+        let old: GateSpec =
+            serde_json::from_str(r#"{"Agent":{"agent":"a","stop_when":{"TextContains":"STOP"}}}"#)
+                .unwrap();
+        assert!(matches!(old, GateSpec::Agent { .. }));
+    }
+
+    #[test]
+    fn validate_dag_rejects_a_reserve_without_a_budget() {
+        let graph = Graph {
+            nodes: vec![Node {
+                id: NodeId("lp".into()),
+                kind: NodeKind::Loop {
+                    body: LoopBody::ModelCall { chain: "c".into() },
+                    input: serde_json::json!({}),
+                    gate: GateSpec::Pure(LoopGate::FieldTrue("halt".into())),
+                    max_iters: 3,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: Some(1_000),
+                },
+                deps: vec![],
+            }],
+        };
+        let err = graph
+            .validate_dag()
+            .expect_err("a reserve with no budget defines nothing");
+        assert!(
+            matches!(err, OrchestratorError::InvalidGraph(_)),
+            "expected InvalidGraph, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_dag_rejects_a_reserve_at_or_above_the_budget() {
+        let mk = |budget: u64, reserve: u64| Graph {
+            nodes: vec![Node {
+                id: NodeId("lp".into()),
+                kind: NodeKind::Loop {
+                    body: LoopBody::ModelCall { chain: "c".into() },
+                    input: serde_json::json!({}),
+                    gate: GateSpec::Pure(LoopGate::FieldTrue("halt".into())),
+                    max_iters: 3,
+                    budget_micro_usd: Some(budget),
+                    synthesis_reserve_micro_usd: Some(reserve),
+                },
+                deps: vec![],
+            }],
+        };
+        for (b, r) in [(1_000, 1_000), (1_000, 2_000)] {
+            assert!(
+                mk(b, r)
+                    .validate_dag()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("reserve"),
+                "reserve {r} ≥ budget {b} must reject"
+            );
+        }
+        mk(10_000, 1_000)
+            .validate_dag()
+            .expect("a reserve smaller than the budget validates");
+    }
+
+    #[test]
+    fn validate_dag_rejects_a_zero_budget() {
+        let graph = Graph {
+            nodes: vec![Node {
+                id: NodeId("lp".into()),
+                kind: NodeKind::Loop {
+                    body: LoopBody::ModelCall { chain: "c".into() },
+                    input: serde_json::json!({}),
+                    gate: GateSpec::Pure(LoopGate::FieldTrue("halt".into())),
+                    max_iters: 3,
+                    budget_micro_usd: Some(0),
+                    synthesis_reserve_micro_usd: None,
+                },
+                deps: vec![],
+            }],
+        };
+        let err = graph
+            .validate_dag()
+            .expect_err("a zero budget is a degenerate node");
+        assert!(
+            matches!(err, OrchestratorError::InvalidGraph(_)),
+            "expected InvalidGraph, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn loop_budget_defaults_to_none_and_roundtrips() {
+        // Pre-#143 graphs have no budget fields and parse exactly as unbudgeted.
+        let old: NodeKind =
+            serde_json::from_str(r#"{"Loop":{"body":{"ModelCall":{"chain":"c"}},"input":{},"gate":{"Pure":{"FieldTrue":"halt"}},"max_iters":3}}"#).unwrap();
+        assert!(matches!(
+            old,
+            NodeKind::Loop {
+                budget_micro_usd: None,
+                synthesis_reserve_micro_usd: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn validate_dag_rejects_a_non_positive_await_signal_timeout() {
         for bad in [
             chrono::Duration::seconds(-3600),
@@ -1255,7 +1682,11 @@ mod tests {
             let graph = Graph {
                 nodes: vec![Node {
                     id: NodeId("gate".into()),
-                    kind: NodeKind::AwaitSignal { timeout: Some(bad) },
+                    kind: NodeKind::AwaitSignal {
+                        timeout: Some(bad),
+                        key: None,
+                        approvers: None,
+                    },
                     deps: vec![],
                 }],
             };
@@ -1323,6 +1754,8 @@ mod tests {
                         input: serde_json::json!({}),
                         gate: GateSpec::Pure(LoopGate::TextContains("x".into())),
                         max_iters: 3,
+                        budget_micro_usd: None,
+                        synthesis_reserve_micro_usd: None,
                     },
                     deps: vec![],
                 }],
@@ -1349,7 +1782,11 @@ mod tests {
             let graph = Graph {
                 nodes: vec![Node {
                     id: NodeId("gate".into()),
-                    kind: NodeKind::AwaitSignal { timeout: ok },
+                    kind: NodeKind::AwaitSignal {
+                        timeout: ok,
+                        key: None,
+                        approvers: None,
+                    },
                     deps: vec![],
                 }],
             };
@@ -1364,7 +1801,11 @@ mod tests {
         Graph {
             nodes: vec![Node {
                 id: NodeId("release".into()),
-                kind: NodeKind::HumanGate { options, timeout },
+                kind: NodeKind::HumanGate {
+                    options,
+                    timeout,
+                    approvers: None,
+                },
                 deps: vec![],
             }],
         }
@@ -1385,6 +1826,7 @@ mod tests {
                     kind: NodeKind::HumanGate {
                         options,
                         timeout: None,
+                        approvers: None,
                     },
                     deps: vec![],
                 },
@@ -1687,6 +2129,8 @@ mod tests {
                         input: serde_json::json!({}),
                         gate: GateSpec::Pure(LoopGate::TextContains("x".into())),
                         max_iters: 3,
+                        budget_micro_usd: None,
+                        synthesis_reserve_micro_usd: None,
                     },
                     deps: vec![],
                 }],
@@ -1739,6 +2183,7 @@ mod tests {
                     stops: true,
                 },
             ],
+            approvers: None,
         };
         let json = serde_json::to_string(&gate).expect("serialises");
         // Pin the wire bytes, not just the round-trip: a round-trip alone is invariant
@@ -1754,7 +2199,11 @@ mod tests {
         );
         let back: GateSpec = serde_json::from_str(&json).expect("deserialises");
         match back {
-            GateSpec::Human { agent, menu } => {
+            GateSpec::Human {
+                agent,
+                menu,
+                approvers: None,
+            } => {
                 assert_eq!(agent.0, "reviewer");
                 assert_eq!(menu.len(), 2);
                 assert!(!menu[0].stops, "keep-going must not stop the loop");
@@ -1800,8 +2249,11 @@ mod tests {
                     gate: GateSpec::Human {
                         agent: crate::registry::AgentRef("reviewer".into()),
                         menu,
+                        approvers: None,
                     },
                     max_iters: 3,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![],
             }],
@@ -1979,6 +2431,8 @@ mod tests {
                         // thing 2b-ter-bis can complain about is the inner one.
                         gate: GateSpec::Pure(LoopGate::TextContains("x".into())),
                         max_iters: 3,
+                        budget_micro_usd: None,
+                        synthesis_reserve_micro_usd: None,
                     },
                     deps: vec![],
                 }],
@@ -2226,6 +2680,8 @@ mod tests {
                     input: serde_json::json!({}),
                     gate: GateSpec::Pure(LoopGate::TextContains("x".into())),
                     max_iters: 1,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![],
             }],
@@ -2310,6 +2766,51 @@ mod tests {
         assert_eq!(serde_json::from_str::<PlannerRef>(&s).unwrap(), r);
     }
 
+    /// #193: an old graph (no `approvers` anywhere) loads as OPEN — every one
+    /// of the five answerable variants — which is today's behavior exactly.
+    #[test]
+    fn an_old_graph_without_approvers_loads_as_open() {
+        let cases = [
+            r#"{"AwaitSignal":{"timeout":null,"key":null}}"#,
+            r#"{"HumanGate":{"options":[],"timeout":null}}"#,
+            r#"{"Agent":{"agent":"a","input":null,"phase":null}}"#,
+            r#"{"Loop":{"body":{"ModelCall":{"chain":"c"}},"input":null,"gate":{"Human":{"agent":"r","menu":[]}},"max_iters":1}}"#,
+            r#"{"Loop":{"body":{"ModelCall":{"chain":"c"}},"input":null,"gate":{"HumanOnce":{"agent":"r"}},"max_iters":1}}"#,
+        ];
+        for json in cases {
+            let kind: NodeKind = serde_json::from_str(json).expect("old graph still loads");
+            let approvers = match &kind {
+                NodeKind::AwaitSignal { approvers, .. }
+                | NodeKind::HumanGate { approvers, .. }
+                | NodeKind::Agent { approvers, .. } => approvers,
+                NodeKind::Loop {
+                    gate: GateSpec::Human { approvers, .. } | GateSpec::HumanOnce { approvers, .. },
+                    ..
+                } => approvers,
+                other => panic!("wrong variant: {other:?}"),
+            };
+            assert!(approvers.is_none(), "absent approvers read as open: {json}");
+        }
+    }
+
+    /// #193: a graph WITH approver lists round-trips intact.
+    #[test]
+    fn approver_lists_round_trip_through_serde() {
+        let kind = NodeKind::HumanGate {
+            options: vec![],
+            timeout: None,
+            approvers: Some(vec![crate::principal::Principal::with_role("alice", "ops")]),
+        };
+        let back: NodeKind = serde_json::from_str(&serde_json::to_string(&kind).unwrap()).unwrap();
+        match back {
+            NodeKind::HumanGate { approvers, .. } => assert_eq!(
+                approvers,
+                Some(vec![crate::principal::Principal::with_role("alice", "ops")])
+            ),
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
     /// SP-6 s1: confirms (by actually round-tripping, not just compiling) that
     /// `chrono::Duration` serializes/deserializes under `serde_json` given this crate's
     /// `chrono = { features = ["serde"] }` — the fact `AwaitSignal.timeout` relies on.
@@ -2317,21 +2818,36 @@ mod tests {
     fn await_signal_timeout_roundtrips_as_a_chrono_duration() {
         let k = NodeKind::AwaitSignal {
             timeout: Some(chrono::Duration::seconds(3600)),
+            key: None,
+            approvers: None,
         };
         let s = serde_json::to_string(&k).unwrap();
         let back: NodeKind = serde_json::from_str(&s).unwrap();
         match back {
-            NodeKind::AwaitSignal { timeout } => {
+            NodeKind::AwaitSignal {
+                timeout,
+                key,
+                approvers: None,
+            } => {
                 assert_eq!(timeout, Some(chrono::Duration::seconds(3600)));
+                assert_eq!(key, None);
             }
             other => panic!("expected AwaitSignal, got {other:?}"),
         }
 
-        let none = NodeKind::AwaitSignal { timeout: None };
+        let none = NodeKind::AwaitSignal {
+            timeout: None,
+            key: None,
+            approvers: None,
+        };
         let s = serde_json::to_string(&none).unwrap();
         assert!(matches!(
             serde_json::from_str::<NodeKind>(&s).unwrap(),
-            NodeKind::AwaitSignal { timeout: None }
+            NodeKind::AwaitSignal {
+                timeout: None,
+                key: None,
+                approvers: None
+            }
         ));
     }
 
@@ -2540,7 +3056,7 @@ mod tests {
             .collect();
         assert_eq!(
             variants,
-            vec!["Pure", "Agent", "Human"],
+            vec!["Pure", "Agent", "AgentReasoning", "HumanOnce", "Human"],
             "the variant scrape broke, or a gate kind was added/renamed — update this \
              expectation together with the feature doc"
         );

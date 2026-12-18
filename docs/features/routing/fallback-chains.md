@@ -3,18 +3,18 @@ title: Fallback Chains
 doctype: feature
 module: routing
 status: implemented
-source: crates/gateway/src/engine.rs, crates/kernel/src/types/config.rs
+source: crates/gateway/src/engine/mod.rs, crates/kernel/src/types/config.rs
 ---
 
 # Feature: Fallback Chains
 
 - **Crate:** `gateway`
 - **Primary source:**
-  - `crates/gateway/src/types/config.rs` — `FallbackChainConfig`, `ChainEntry`, `FallbackTrigger`
-  - `crates/gateway/src/types/error.rs` — `GatewayError::should_trigger_fallback`
-  - `crates/gateway/src/engine.rs` — `Gateway::execute` (the candidate walk)
+  - `crates/kernel/src/types/config.rs` — `FallbackChainConfig`, `ChainEntry`, `FallbackTrigger`
+  - `crates/kernel/src/types/error.rs` — `GatewayError::should_trigger_fallback`
+  - `crates/gateway/src/engine/mod.rs` — `Gateway::execute` (the candidate walk)
   - `crates/gateway/src/selection.rs` — candidate resolution / ordering
-  - `crates/gateway/src/types/trace.rs` — `Attempt`
+  - `crates/kernel/src/types/trace.rs` — `Attempt`
 
 ---
 
@@ -174,11 +174,13 @@ Which errors can vs. cannot advance the walk:
 | `NotConfigured`         | **never** | Raised before the walk. |
 | `AllAttemptsFailed`     | **never** | This *is* the terminal error the walk produces. |
 | `InvalidRequest`        | **never** | Raised before the walk: the request is malformed for every candidate (e.g. a decision call with no questions). Not retryable either. |
-| `Unsupported`           | **never** | The adapter cannot perform the sub-operation (e.g. streaming); not a provider fault. |
+| `Unsupported`           | **always** | The adapter cannot perform the sub-operation (e.g. streaming, or a structured-output dialect it does not take); the next candidate may support it (gh#103). Advances whatever `fallback_triggers` holds; not a provider fault. |
+| `StructuredOutputInvalid` | **never** | The provider answered and billed, but the reply does not satisfy the request's `response_format` (gh#239). Falling back would spend again without recording the first reply's charge in the call's single ledger row, so the rejection is terminal whatever the triggers say; a caller retry sets `routing.ignore` from the error's adapter/model. Never retryable. |
 | `QuotaExceeded`         | **never** | A per-subject hard stop, not a provider fault. |
 | `ModelNotReady`         | **never** | A still-provisioning model, not a provider fault. |
 | `AllGated`              | **never** | Raised before the walk: every candidate was gated (cooldown, breaker, lockout, budget, window). |
 | `InvalidConfig`         | **never** | A configuration error; no candidate can fix it. |
+| `WorkflowAborted`       | **never** | A whole-workflow outcome (gh#241 S18): a consensus/purpose run stopped mid-flight, naming the source failure and every leg already paid for. Not a candidate fault to elect fallback on; its retryability delegates to the source. |
 
 Two guards to keep in mind:
 
@@ -193,16 +195,22 @@ Two guards to keep in mind:
   stays retryable. It is never recorded by the circuit breaker, lockout,
   cooldown or performance recorders, and its stream error code is
   `"input_rejected"`.
-- **`Authentication` is the canonical stop.** Even with all five triggers
-  listed, an auth error breaks the loop immediately. This is asserted directly
-  by `auth_error_never_triggers_fallback` in `error.rs` and
-  `execute_stops_on_auth_error` in `engine.rs`.
+- **`Authentication` is scoped to its router, not a chain-wide stop (gh#196).**
+  `should_trigger_fallback` still returns false for auth (asserted by
+  `auth_error_never_triggers_fallback` in `error.rs`), but the walk classifies
+  first: a terminal limit (401 / credits) dead-routers its own router —
+  same-router candidates are skipped un-attempted — and walks on to candidates
+  on other routers with their own credentials, on both the unary walk
+  (`StepOutcome::DeadRouter`) and the streaming pre-first-byte walk
+  (`execute_stream`). A chain entirely on the dead router exhausts as gated
+  with a rotate-the-credential remedy (see `execute_stops_on_auth_error` and
+  the streaming gh#196 tests in `engine/tests.rs`).
 
 ---
 
 ## 4. How the engine walks candidates
 
-`Gateway::execute` (`engine.rs`) is the orchestrator. In order:
+`Gateway::execute` (`engine/mod.rs`) is the orchestrator. In order:
 
 1. **Guard.** Clone the config; if `routers`, `models`, and `chains` are all
    empty, return `GatewayError::NotConfigured`.
@@ -255,11 +263,12 @@ Two guards to keep in mind:
 
 ### Model injection during the walk
 
-If the caller did **not** pin `request.model`, the engine clones the request and
-sets `model = Some(candidate.api_model_id)` before handing it to the adapter, so
-chain/registry selection actually drives the provider model. A caller-pinned
-`request.model` takes precedence and is passed through unchanged
-(`chain_selection_injects_resolved_api_model_id` covers this).
+Every candidate is sent its own resolved `api_model_id`, so chain/registry
+selection drives the provider model
+(`chain_selection_injects_resolved_api_model_id` covers this). A request that
+walks a chain cannot also carry `request.model`: with no `router`, the pair is
+refused as `InvalidRequest` before the walk starts
+(`a_chain_request_cannot_pin_a_different_model`).
 
 ### Fall-through vs. break — summary
 

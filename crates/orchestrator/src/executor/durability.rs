@@ -1,10 +1,11 @@
 //! Durability hooks on the executor: round-boundary snapshots (`write_snapshot`,
-//! §5.2) and post-Consolidate compaction (`compact_map`, §5.3). Split out of
-//! `super` for readability; both are `impl Executor` methods sharing its state.
+//! §5.2), post-Consolidate compaction (`compact_map`, §5.3) and the
+//! completed-agent compaction (`compact_agent`, AG-8 #149). Split out of
+//! `super` for readability; all are `impl Executor` methods sharing its state.
 
 use orchestrator_core::{
     ChildStatus, CompactChild, EffectOutput, JournalEvent, NodeId, OrchestratorError, RunId,
-    Snapshot,
+    Snapshot, effect_id,
 };
 
 use super::{Executor, RunOutcome};
@@ -128,6 +129,92 @@ impl Executor {
             .map_err(OrchestratorError::Journal)
     }
 
+    /// Compact a completed `Agent` node's Pure model-turn records into an
+    /// [`JournalEvent::AgentCompacted`] manifest (AG-8 #149): the turn records
+    /// at `effect_id(node, k, 0)` for `k < max_steps` are dropped, their
+    /// content becomes addressable in the CAS, and the manifest keeps
+    /// `{index, digest, input_hash, usage}` per turn so the fold rebuilds the
+    /// memo and the spend survives. Tool effects (the `k+1` ids) and any
+    /// other node kind stay verbatim: a tool's side effects must remain
+    /// addressable for reconcile-on-resume.
+    ///
+    /// Without a content store this is a no-op (nowhere to keep the content
+    /// addressable) — the same rule `compact_map` follows. A completed agent
+    /// with no pure turns (a human-backed agent) compacts to nothing.
+    pub(super) async fn compact_agent(
+        &self,
+        run: RunId,
+        agent: &NodeId,
+    ) -> Result<(), OrchestratorError> {
+        let Some(content) = &self.content else {
+            return Ok(());
+        };
+        // The exact effect ids of the node's model turns. Tool effects sit at
+        // `effect_id(node, k, j+1)`, so the `j == 0` turn ids alone are what
+        // compaction may remove — a tool's record can never be matched here.
+        let turn_ids: std::collections::HashMap<orchestrator_core::EffectId, usize> = (0..self
+            .max_steps)
+            .map(|k| (effect_id(&agent.0, k as u64, 0), k))
+            .collect();
+        let events = self
+            .journal
+            .load(run)
+            .await
+            .map_err(OrchestratorError::Journal)?;
+
+        let mut remove_seqs = Vec::new();
+        // Keyed by turn index, last-wins like `compact_map`'s children (a
+        // duplicated `Confirmed` reconcile collapses to one entry rather than
+        // double-counting the turn's spend).
+        let mut turns: std::collections::BTreeMap<usize, CompactChild> =
+            std::collections::BTreeMap::new();
+        for (seq, event) in &events {
+            let JournalEvent::EffectRecorded {
+                effect_id: eid,
+                input_hash,
+                output,
+                usage,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            let Some(&index) = turn_ids.get(eid) else {
+                continue;
+            };
+            remove_seqs.push(*seq);
+            let digest = match output {
+                EffectOutput::Ref(r) => r.digest.clone(),
+                EffectOutput::Inline(value) => content.put(&serde_json::to_vec(value)?).await?,
+            };
+            turns.insert(
+                index,
+                CompactChild {
+                    index,
+                    status: ChildStatus::Ok,
+                    digest: Some(digest),
+                    input_hash: Some(input_hash.clone()),
+                    usage: *usage,
+                },
+            );
+        }
+        let turns: Vec<CompactChild> = turns.into_values().collect();
+        if remove_seqs.is_empty() {
+            return Ok(()); // nothing to collapse (e.g. a human-backed agent)
+        }
+        self.journal
+            .compact(
+                run,
+                &remove_seqs,
+                JournalEvent::AgentCompacted {
+                    node: agent.clone(),
+                    turns,
+                },
+            )
+            .await
+            .map_err(OrchestratorError::Journal)
+    }
+
     /// Write a round-boundary [`Snapshot`] of the current outcome to the journal's
     /// snapshot store (§5.2). Its `seq` is the current max journal `Seq` — the
     /// boundary a resume folds past; each completed node's output is carried as a
@@ -143,15 +230,31 @@ impl Executor {
         outcome: &RunOutcome,
         fold: &super::Fold,
     ) -> Result<(), OrchestratorError> {
-        let seq = self
+        let events = self
             .journal
             .load(run)
             .await
-            .map_err(OrchestratorError::Journal)?
+            .map_err(OrchestratorError::Journal)?;
+        let seq = events.iter().map(|(seq, _)| *seq).max().unwrap_or(0);
+        // AG-8 #148: reach the fold this snapshot must store. `fold` is the
+        // DRIVE-START fold (shared immutably, never mutated by the drive), so
+        // it covers only through `covered_seq` — fold this drive's own journaled
+        // events past that point onto a clone. The delta is the drive's live
+        // events, small by construction; the load itself is the pre-existing
+        // one this function already paid for `seq`.
+        let mut snapshot_fold = fold.clone();
+        let covered = fold.covered_seq;
+        let delta: Vec<_> = events
             .iter()
-            .map(|(seq, _)| *seq)
-            .max()
-            .unwrap_or(0);
+            .filter(|(s, _)| covered.is_none_or(|c| *s > c))
+            .cloned()
+            .collect();
+        super::support::fold_into(&mut snapshot_fold, &delta);
+        let state = serde_json::to_value(&snapshot_fold).map_err(|e| {
+            OrchestratorError::Journal(orchestrator_core::JournalError::Backend(format!(
+                "snapshot state for {run:?} does not serialize: {e}"
+            )))
+        })?;
         let mut outputs = Vec::with_capacity(outcome.outputs.len());
         for (node, value) in &outcome.outputs {
             outputs.push((node.clone(), self.split_output(value).await?));
@@ -169,6 +272,12 @@ impl Executor {
             // AG-12: the money half, same live-inclusive total the money gate reads.
             spent_micro_usd: fold.money_spent(),
             money_budget_micro_usd: fold.money_budget(),
+            // The executor version fences a tail resume (AG-8 #148) — and a
+            // same-binary writer always sets it, so an empty version means a
+            // pre-#148 row and refuses (in `snapshot_tail_fold`) rather than
+            // resuming across a seam.
+            version: self.version.clone(),
+            state: Some(state),
         };
         self.journal
             .snapshot(run, snap)

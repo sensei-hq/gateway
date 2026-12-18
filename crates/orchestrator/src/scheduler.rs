@@ -7,6 +7,11 @@
 //! `claim_due` prevents a thundering herd while a crash between drive and record self-heals on the next
 //! tick.
 //!
+//! AG-8 #164: a store may also PUSH a wake hint (see [`WakeReceiver`]) whenever a row becomes
+//! claimable, so a driver can block on the next hint instead of polling to the next deadline.
+//! Hints never replace the poll interval — they are advisory only — but on stores that send
+//! them [`wait_for_wake`](Scheduler::wait_for_wake) returns at the hint, not at the interval.
+//!
 //! AG-3: a wake that keeps failing is not re-driven forever — each claimed wake is counted, a failed
 //! or lost one is backed off ([`WakeRetryPolicy`]), and past `max_attempts` the run is filed `Failed`.
 //!
@@ -24,12 +29,15 @@
 use crate::executor::{Executor, RunOutcome};
 use orchestrator_core::{
     Clock, ExecutionJournal, Graph, JournalError, JournalEvent, OrchestratorError, RunBudget,
-    RunId, RunStatus, ScheduledRun, SchedulerStore, Seq, TokenBudget, WakeAttempt,
+    RunId, RunStatus, ScheduledRun, SchedulerStore, Seq, TokenBudget, WakeAttempt, WakeReceiver,
 };
 use std::sync::Arc;
 
 const DEFAULT_LEASE_SECS: i64 = 60;
 const CLAIM_BATCH: usize = 64;
+/// AG-8 #166: the default supervisor poll interval — on a store without wake hints this is
+/// also the wake-latency bound (deadlines emit nothing; see [`WakeReceiver`]).
+const DEFAULT_POLL_INTERVAL_SECS: i64 = 5;
 
 /// AG-3: how [`Scheduler::tick`] retries a wake that failed, and when it gives up.
 ///
@@ -138,6 +146,49 @@ fn is_retryable(e: &OrchestratorError) -> bool {
     )
 }
 
+/// AG-8 #166: how [`Scheduler::run_forever`] supervises the tick loop, and when it gives up.
+///
+/// The supervisor loops [`wait_for_wake`](Scheduler::wait_for_wake) until `shutdown` signals.
+/// A STORE failure is the only thing that can end the loop loudly (a drive's own failure is
+/// recorded by `tick`, not propagated): after `max_consecutive_failures` consecutive tick
+/// failures — a success resets the count — `run_forever` returns that store error instead of
+/// looping against a down store forever. This is the give-up contract torii's `worker serve`
+/// has today (`MAX_CONSECUTIVE_FAILURES`), moved behind a policy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SupervisorPolicy {
+    /// How long [`wait_for_wake`](Scheduler::wait_for_wake) blocks when no hint arrives — the
+    /// poll fallback. Also paces a retry after a tick failure (one interval, shutdown-aware),
+    /// so a down store is never retried in a hot loop. Default 5s.
+    pub poll_interval: chrono::Duration,
+    /// Consecutive tick (store) failures tolerated before `run_forever` exits with the last
+    /// one (a successful tick resets the count; `0` fails on the first store error).
+    /// Default 5.
+    pub max_consecutive_failures: u32,
+}
+
+impl Default for SupervisorPolicy {
+    fn default() -> Self {
+        Self {
+            poll_interval: chrono::Duration::seconds(DEFAULT_POLL_INTERVAL_SECS),
+            max_consecutive_failures: 5,
+        }
+    }
+}
+
+/// AG-8 #165: the renewal ticker's RAII handle. Dropping aborts the task, so EVERY exit
+/// path out of a drive — return, `?` propagation, panic — stops renewals. A renewal landing
+/// a hair after the abort is a conditional no-op in the store (the row is no longer `waking`
+/// or no longer ours), so an abort that races a renewal cannot extend a lease we handed off.
+struct RenewalGuard {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RenewalGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
 /// Drives paused runs to their durable wakes over a [`SchedulerStore`].
 pub struct Scheduler {
     store: Arc<dyn SchedulerStore>,
@@ -146,6 +197,7 @@ pub struct Scheduler {
     clock: Arc<dyn Clock>,
     lease: chrono::Duration,
     retry: WakeRetryPolicy,
+    supervisor: SupervisorPolicy,
 }
 
 impl Scheduler {
@@ -173,9 +225,12 @@ impl Scheduler {
             clock,
             lease: chrono::Duration::seconds(DEFAULT_LEASE_SECS),
             retry: WakeRetryPolicy::default(),
+            supervisor: SupervisorPolicy::default(),
         }
     }
 
+    /// AG-8 #165: set the stale-`waking` reclaim window — it is also the renewal timescale
+    /// (leases renew at third-lease cadence while a batch drives; see [`tick`](Self::tick)).
     pub fn with_lease(mut self, lease: chrono::Duration) -> Self {
         self.lease = lease;
         self
@@ -184,6 +239,12 @@ impl Scheduler {
     /// AG-3: replace the default [`WakeRetryPolicy`].
     pub fn with_wake_retry(mut self, retry: WakeRetryPolicy) -> Self {
         self.retry = retry;
+        self
+    }
+
+    /// AG-8 #166: replace the default [`SupervisorPolicy`].
+    pub fn with_supervisor(mut self, supervisor: SupervisorPolicy) -> Self {
+        self.supervisor = supervisor;
         self
     }
 
@@ -246,6 +307,9 @@ impl Scheduler {
                 run.0
             )));
         };
+        // AG-8 #165: renew the inline drive's lease at third-lease cadence while it runs —
+        // a submit whose drive outlives the lease is otherwise reclaimable as stale.
+        let _renewing = self.renewal_guard(&[run]);
         let outcome = self.executor.run_with_budget(run, &graph, budget).await;
         let recorded = self.record(run, since, &outcome).await;
         lock.release().await?;
@@ -253,8 +317,153 @@ impl Scheduler {
         outcome
     }
 
+    /// AG-8 #162: enqueue WITHOUT driving — land the row `Pending` and return
+    /// it (the caller then observes via [`status`](Self::status); a later
+    /// [`tick`](Self::tick) drives it as a fresh run). The mirror of
+    /// [`submit`](Self::submit): same once-per-run loudness, but no journal is
+    /// touched and no gateway is called here.
+    pub async fn submit_detached(
+        &self,
+        run: RunId,
+        graph: Graph,
+    ) -> Result<orchestrator_core::ScheduledRun, OrchestratorError> {
+        self.store
+            .enqueue_pending(run, &graph, self.clock.now())
+            .await?;
+        Ok(self
+            .store
+            .status(run)
+            .await?
+            .expect("just enqueued — the row exists"))
+    }
+
+    /// AG-8 #164: subscribe to wake hints (see [`WakeReceiver`]). Subscribe BEFORE the first
+    /// [`tick`](Self::tick) so a hint generated between that tick and the wait is observed, not
+    /// lost; a hint generated before the subscription is covered by the tick that follows it.
+    pub fn subscribe(&self) -> Box<dyn WakeReceiver> {
+        self.store.subscribe()
+    }
+
+    /// AG-8 #165: spawn the renewal ticker for `runs` at third-lease cadence (floored at
+    /// 100ms so a degenerate lease cannot spin it). Delivery is best-effort: a renewal error
+    /// stops the ticker rather than churning a down store — the drive's own record will
+    /// surface the store fault, and the run's lock keeps excluding other drivers either way.
+    fn renewal_guard(&self, runs: &[RunId]) -> RenewalGuard {
+        let store = self.store.clone();
+        let clock = self.clock.clone();
+        let runs = runs.to_vec();
+        let interval =
+            std::time::Duration::from_millis((self.lease.num_milliseconds() / 3).max(100) as u64);
+        RenewalGuard {
+            handle: tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    for run in &runs {
+                        if store.renew_lease(*run, clock.now()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }),
+        }
+    }
+
+    /// AG-8 #164: the event-driven counterpart of the poll loop — one [`tick`](Self::tick),
+    /// then block until the next wake hint or `poll_interval`, whichever comes first. Returns
+    /// the runs the tick drove; loop to drain hints (a hint means "re-check", so the CALLER
+    /// ticks again — this returns without re-driving what the hint announced).
+    ///
+    /// The subscription happens BEFORE the tick, so a hint landing mid-tick is buffered and
+    /// ends this wait immediately (the next iteration drives it at once). A hint the store
+    /// never sends — a store without hints, or a wake that is merely a deadline passing —
+    /// degrades to the poll interval, which therefore bounds how late a deadline can fire:
+    /// pick it no larger than your lateness tolerance.
+    pub async fn wait_for_wake(
+        &self,
+        poll_interval: chrono::Duration,
+    ) -> Result<usize, OrchestratorError> {
+        let rx = self.subscribe();
+        let driven = self.tick().await?;
+        // Hints are advisory (see [`WakeReceiver`]): a hint error degrades to the poll
+        // interval exactly like a timeout does — the next tick re-checks either way.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(poll_interval.num_milliseconds().max(0) as u64),
+            rx.changed(),
+        )
+        .await;
+        Ok(driven)
+    }
+
+    /// AG-8 #166: loop [`wait_for_wake`](Self::wait_for_wake) at the
+    /// [`SupervisorPolicy`] poll interval until `shutdown` signals `true`.
+    /// This is the supervisor loop a `worker serve` process would run — the event-driven
+    /// counterpart of polling [`tick`](Self::tick) from an ad-hoc loop.
+    ///
+    /// Termination:
+    /// - **shutdown** (`Ok`): a pre-signaled `true` exits before the first tick; a signal
+    ///   arriving mid-wait ends the loop without driving further; a `false` send is ignored
+    ///   (only `true` stops). A dropped sender also stops the loop (no shutdown is coming,
+    ///   and spinning on a permanently-erroring `changed()` would hot-loop).
+    /// - **loud exit** (`Err`): after `max_consecutive_failures` consecutive STORE failures
+    ///   the last one is returned. A successful tick resets the count, and a failed tick is
+    ///   paced at one poll interval (shutdown-aware) so a down store is never retried hot.
+    ///   Drive errors never reach this loop — `tick` records them.
+    pub async fn run_forever(
+        &self,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), OrchestratorError> {
+        let poll = self.supervisor.poll_interval;
+        let mut failures = 0u32;
+        loop {
+            // A pre-signaled shutdown never ticks (the receiver's initial value IS the
+            // signal, so a caller can pre-load `true`).
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            let wait = self.wait_for_wake(poll);
+            // `stop`: shutdown signaled (or its sender dropped); `ticked`: the tick outcome.
+            let (stop, ticked) = tokio::select! {
+                changed = shutdown.changed() => {
+                    // A send changed the value: stop iff it is now true. A false send
+                    // keeps going. A sender drop (Err) stops too — see above.
+                    let stop = *shutdown.borrow() || changed.is_err();
+                    (stop, None)
+                }
+                res = wait => (false, Some(res)),
+            };
+            if stop {
+                return Ok(());
+            }
+            let Some(ticked) = ticked else {
+                // A false send: keep the schedule — loop and re-tick.
+                continue;
+            };
+            match ticked {
+                Ok(_) => failures = 0,
+                Err(e) => {
+                    failures += 1;
+                    if failures >= self.supervisor.max_consecutive_failures {
+                        return Err(e);
+                    }
+                    // Pace the retry at one poll interval, shutdown-aware: a false send
+                    // or timeout both land here and the loop top re-checks the signal.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(poll.num_milliseconds().max(0) as u64),
+                        shutdown.changed(),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
     /// Claim due wakes and re-drive each via `Executor::start`; record each outcome; return the count
     /// woken. A STORE failure aborts loudly; a drive's own failure is recorded, not propagated.
+    ///
+    /// AG-8 #165: the claimed batch's leases are renewed at third-lease cadence until the tick
+    /// drains — covering both the queue wait (a batch tail whose drive has not started yet)
+    /// and every serial drive, so no live drive ages past its lease and is reclaimed as stale
+    /// mid-drive.
     ///
     /// AG-3: every claimed wake is counted ([`SchedulerStore::begin_wake_attempt`]) before it is
     /// driven, arming a retry deadline so a drive whose worker dies is reclaimed only after its
@@ -268,6 +477,11 @@ impl Scheduler {
             .store
             .claim_due(self.clock.now(), self.lease, CLAIM_BATCH)
             .await?;
+        // AG-8 #165: one guard per tick renewing the whole claimed batch until the batch
+        // drains — not one per run, and not started per drive: a batch tail waiting behind
+        // slow head drives must not age past its lease before its drive starts either.
+        let runs: Vec<RunId> = due.iter().map(|(run, _)| *run).collect();
+        let _renewing = (!runs.is_empty()).then(|| self.renewal_guard(&runs));
         let mut driven = 0usize;
         for (run, graph) in due {
             // SP-OPS-1.4: the exclusive hold, taken BEFORE any drive work. `None` ⇒ another
@@ -312,7 +526,8 @@ impl Scheduler {
             // CLAIMED batch on one bad run: the run was never recorded terminal, so
             // `claim_due` left its `next_wake` in the past and reclaimed its stale `waking`
             // lease on every later tick — a poison pill — while every run behind it in the
-            // batch sat undriven and `worker serve` exited on `MAX_CONSECUTIVE_FAILURES`.
+            // batch sat undriven and a supervisor's consecutive-failure exit (torii's
+            // `worker serve`, or [`run_forever`](Self::run_forever) behind its policy) fired.
             // One run whose durable `format_version` a rolling deploy had bumped therefore
             // stalled the whole paused fleet, which is the same blast radius the same
             // fence produced in `torii run list-paused`.
@@ -427,14 +642,17 @@ impl Scheduler {
                     .await
             }
             Err(e) => {
-                let reason = if matches!(e, OrchestratorError::VersionFenceMismatch { .. }) {
-                    format!("stale: config changed ({e})")
+                // A version-fence mismatch is a REJECTION, not a failure: the run
+                // never executed because its config moved. `RunStatus::Rejected`
+                // carries that distinction to `status`/`list_paused` instead of a
+                // "stale:" reason hack on `Failed`.
+                let status = if matches!(e, OrchestratorError::VersionFenceMismatch { .. }) {
+                    RunStatus::Rejected
                 } else {
-                    e.to_string()
+                    RunStatus::Failed
                 };
-                self.store
-                    .record_terminal(run, RunStatus::Failed, Some(&reason))
-                    .await
+                let reason = e.to_string();
+                self.store.record_terminal(run, status, Some(&reason)).await
             }
         }
     }

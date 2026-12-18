@@ -36,7 +36,7 @@ traces its claims to source, with a **Notes** section for quirks.
 | [observability](observability/README.md) | Implemented | tracing & attempts · persistence store (`GatewayStore`) |
 | [vault](vault/README.md) | Implemented | BYOK envelope-encrypted credential vault (`crates/vault`) |
 
-### Orchestrator (Phase 3 — planned)
+### Orchestrator (Phase 3 — implemented)
 | Module | Status | Covers |
 |---|---|---|
 | [orchestrator](orchestrator/README.md) | Implemented | execution graph · durable journal · agents/skills/tools · shared context · hooks |

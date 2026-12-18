@@ -27,19 +27,20 @@ use futures::{Stream, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::base::{build_client, error_from_response, resolve_api_key};
+use crate::base::{
+    bounded_stream, build_client, build_streaming_client, error_from_response, resolve_api_key,
+    resolve_timeout,
+};
 use kernel::types::config::RouterConfig;
 use kernel::types::cost::TokenUsage;
 use kernel::types::error::GatewayError;
-use kernel::types::io::{ChatRequest, ChatResponse, EmbedRequest, EmbedResponse};
+use kernel::types::io::{ChatRequest, ChatResponse, EmbedRequest, EmbedResponse, FinishReason};
 use kernel::types::request::{
     MediaAttachment, MediaSource, Message, MessageContent, MessageRole, StreamChunk, ToolCall,
     ToolDefinition,
 };
 
 const ADAPTER_ID: &str = "gemini";
-const DEFAULT_MODEL: &str = "gemini-2.0-flash";
-const DEFAULT_EMBED_MODEL: &str = "text-embedding-004";
 const DEFAULT_MAX_TOKENS: u32 = 1024;
 
 // ---------------------------------------------------------------------------
@@ -144,6 +145,12 @@ struct GeminiGenerationConfig {
 }
 
 #[derive(Debug, Serialize)]
+struct GeminiThinkingConfig {
+    #[serde(rename = "thinkingBudget")]
+    thinking_budget: u32,
+}
+
+#[derive(Debug, Serialize)]
 struct GeminiToolConfig {
     #[serde(rename = "functionCallingConfig")]
     function_calling_config: GeminiFunctionCallingConfig,
@@ -163,6 +170,10 @@ struct GeminiChatRequest {
     system_instruction: Option<GeminiSystemInstruction>,
     #[serde(rename = "generationConfig", skip_serializing_if = "Option::is_none")]
     generation_config: Option<GeminiGenerationConfig>,
+    /// Extended thinking budget (gh#203): top-level GenerateContent
+    /// field, sibling of `generationConfig`.
+    #[serde(rename = "thinkingConfig", skip_serializing_if = "Option::is_none")]
+    thinking_config: Option<GeminiThinkingConfig>,
     /// Tool definitions for this turn. Gemini wraps function lists
     /// inside `{functionDeclarations: [...]}` envelopes — typically
     /// one envelope per request. We always emit a single envelope.
@@ -190,12 +201,18 @@ fn to_tool_config(choice: &kernel::types::request::ToolChoice) -> GeminiToolConf
     }
 }
 
-/// Build `(generation_config, tool_config)` from a `ChatRequest`, including
-/// structured output and sampling (gh#97).
+/// Build `(generation_config, tool_config, thinking_config)` from a
+/// `ChatRequest`, including structured output and sampling (gh#97).
+/// `thinking_config` is a top-level GenerateContent field (not inside
+/// `generation_config`), mapped from [`ThinkingConfig::Budget`] (gh#203).
 fn build_gemini_configs(
     req: &ChatRequest,
-) -> (Option<GeminiGenerationConfig>, Option<GeminiToolConfig>) {
-    use kernel::types::request::ResponseFormat;
+) -> (
+    Option<GeminiGenerationConfig>,
+    Option<GeminiToolConfig>,
+    Option<GeminiThinkingConfig>,
+) {
+    use kernel::types::request::{ResponseFormat, ThinkingConfig};
     let (mime, schema) = match &req.response_format {
         Some(ResponseFormat::JsonObject) => (Some("application/json"), None),
         Some(ResponseFormat::JsonSchema { schema, .. }) => {
@@ -217,7 +234,13 @@ fn build_gemini_configs(
         response_schema: schema,
     });
     let tool_cfg = req.tool_choice.as_ref().map(to_tool_config);
-    (gen_cfg, tool_cfg)
+    let thinking_cfg = match &req.thinking {
+        Some(ThinkingConfig::Budget { budget_tokens }) => Some(GeminiThinkingConfig {
+            thinking_budget: *budget_tokens,
+        }),
+        _ => None,
+    };
+    (gen_cfg, tool_cfg, thinking_cfg)
 }
 
 #[derive(Debug, Serialize)]
@@ -271,6 +294,12 @@ struct GeminiUsageMetadata {
     candidates_token_count: u32,
     #[serde(rename = "totalTokenCount", default)]
     total_token_count: u32,
+    /// Cached-content reads (gh#203), when the provider reports them.
+    #[serde(rename = "cachedContentTokenCount", default)]
+    cached_content_token_count: u32,
+    /// Thinking tokens (gh#203), when the provider reports them.
+    #[serde(rename = "thoughtsTokenCount", default)]
+    thoughts_token_count: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -551,13 +580,36 @@ fn extract_text(resp: &GeminiChatResponse) -> String {
 fn usage_from_gemini(usage: &Option<GeminiUsageMetadata>) -> Option<TokenUsage> {
     usage.as_ref().map(|u| TokenUsage {
         input_tokens: u.prompt_token_count,
-        output_tokens: u.candidates_token_count,
+        // #241 S3a: thoughtsTokenCount sits OUTSIDE candidatesTokenCount on
+        // this wire shape (totalTokenCount = prompt + candidates +
+        // thoughts), so thinking tokens are output tokens — priced, not
+        // merely reported in reasoning_tokens.
+        output_tokens: u.candidates_token_count + u.thoughts_token_count,
         total_tokens: if u.total_token_count > 0 {
             u.total_token_count
         } else {
-            u.prompt_token_count + u.candidates_token_count
+            u.prompt_token_count + u.candidates_token_count + u.thoughts_token_count
         },
+        // gh#203: cached reads are a subset of promptTokenCount on this
+        // wire shape; no separate cache-write count exists.
+        cached_read_tokens: u.cached_content_token_count,
+        cache_write_tokens: 0,
+        reasoning_tokens: u.thoughts_token_count,
     })
+}
+
+/// Whether the request asked for a cache/thinking mode this wire shape
+/// cannot honour (gh#203) — the caller records it on the response's
+/// `degraded` flag instead of silently dropping it. `Budget` thinking
+/// maps to `thinkingBudget`; `cacheable` has no request-level
+/// equivalent (context caching is a separate Gemini API), and an
+/// [`Effort`](kernel::types::request::ThinkingConfig::Effort) has none.
+fn cache_thinking_loss(req: &ChatRequest) -> bool {
+    req.cacheable
+        || matches!(
+            req.thinking,
+            Some(kernel::types::request::ThinkingConfig::Effort { .. })
+        )
 }
 
 /// Run a JSON POST against a Gemini endpoint with the `x-goog-api-key`
@@ -685,6 +737,10 @@ impl GeminiAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for GeminiAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         ADAPTER_ID
     }
@@ -698,19 +754,25 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
         req: &ChatRequest,
     ) -> Result<ChatResponse, GatewayError> {
         let api_key = resolve_api_key(config).ok_or_else(Self::missing_key_err)?;
-        let model = normalize_model_id(req.model.as_deref().unwrap_or(DEFAULT_MODEL)).to_string();
+        let model = normalize_model_id(
+            req.model
+                .as_deref()
+                .ok_or_else(|| crate::base::missing_model_error(ADAPTER_ID, "chat"))?,
+        )
+        .to_string();
         let url = format!(
             "{}/models/{}:generateContent",
             config.url.trim_end_matches('/'),
             model
         );
 
-        let (generation_config, tool_config) = build_gemini_configs(req);
+        let (generation_config, tool_config, thinking_config) = build_gemini_configs(req);
 
         let body = GeminiChatRequest {
             contents: build_contents(&req.messages),
             system_instruction: extract_system_instruction(&req.messages, &req.system),
             generation_config,
+            thinking_config,
             tools: build_tools(&req.tools),
             tool_config,
         };
@@ -721,6 +783,16 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
         let content = extract_text(&resp);
         let tool_calls = extract_tool_calls(&resp);
         let usage = usage_from_gemini(&resp.usage_metadata);
+        // gh#202: normalise the wire `finishReason` (`STOP`/`MAX_TOKENS`/
+        // `SAFETY`…) so a token-cap truncation is visible non-streaming.
+        // Gemini has no tool-call token — `STOP` beside function-call parts
+        // classifies as `ToolCalls` via the calls flag.
+        let finish_reason = FinishReason::classify(
+            resp.candidates
+                .first()
+                .and_then(|c| c.finish_reason.as_deref()),
+            !tool_calls.is_empty(),
+        );
 
         Ok(ChatResponse {
             content: if content.is_empty() {
@@ -731,7 +803,12 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
             tool_calls,
             usage,
             model: Some(model),
-            degraded: false,
+            finish_reason,
+            // gh#203: a requested prompt cache or effort-mode think
+            // request has no request-level wire equivalent here — the
+            // reply is complete, but the loss is recorded rather than
+            // silently dropped.
+            degraded: cache_thinking_loss(req),
         })
     }
 
@@ -742,25 +819,38 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, GatewayError>> + Send>>, GatewayError>
     {
         let api_key = resolve_api_key(config).ok_or_else(Self::missing_key_err)?;
-        let model = normalize_model_id(req.model.as_deref().unwrap_or(DEFAULT_MODEL)).to_string();
+        let model = normalize_model_id(
+            req.model
+                .as_deref()
+                .ok_or_else(|| crate::base::missing_model_error(ADAPTER_ID, "chat"))?,
+        )
+        .to_string();
         let url = format!(
             "{}/models/{}:streamGenerateContent?alt=sse",
             config.url.trim_end_matches('/'),
             model
         );
 
-        let (generation_config, tool_config) = build_gemini_configs(req);
+        // NOTE (gh#203): streamed chunks carry no capability-loss channel,
+        // so an unhonoured cache/effort request is unmarked here. The
+        // unary `chat` path records it.
+        let (generation_config, tool_config, thinking_config) = build_gemini_configs(req);
 
         let body = GeminiChatRequest {
             contents: build_contents(&req.messages),
             system_instruction: extract_system_instruction(&req.messages, &req.system),
             generation_config,
+            thinking_config,
             tools: build_tools(&req.tools),
             tool_config,
         };
 
-        let mut request = self
-            .client
+        // Per-call streaming client (gh#194): the resolved timeout bounds
+        // connect, first byte, and inter-chunk idle — never the whole
+        // stream. `self.client` stays for the unary path.
+        let timeout = resolve_timeout(config);
+        let client = build_streaming_client(config)?;
+        let mut request = client
             .post(&url)
             .header("x-goog-api-key", &api_key)
             .header("content-type", "application/json")
@@ -769,7 +859,13 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
             request = request.header(k.as_str(), v.as_str());
         }
 
-        let response = request.send().await?;
+        let response = tokio::time::timeout(timeout, request.send())
+            .await
+            .map_err(|_| GatewayError::Timeout {
+                adapter: ADAPTER_ID.into(),
+                model: model.clone(),
+                duration_ms: timeout.as_millis() as u64,
+            })??;
         let status = response.status();
         if !status.is_success() {
             return Err(error_from_response(ADAPTER_ID, response).await);
@@ -790,7 +886,12 @@ impl kernel::adapters::capability::ChatModel for GeminiAdapter {
             })
             .flatten();
 
-        Ok(Box::pin(stream))
+        Ok(bounded_stream(
+            Box::pin(stream),
+            timeout,
+            ADAPTER_ID,
+            &model,
+        ))
     }
 }
 
@@ -809,8 +910,12 @@ impl kernel::adapters::capability::EmbedModel for GeminiAdapter {
                 degraded: false,
             });
         }
-        let model =
-            normalize_model_id(req.model.as_deref().unwrap_or(DEFAULT_EMBED_MODEL)).to_string();
+        let model = normalize_model_id(
+            req.model
+                .as_deref()
+                .ok_or_else(|| crate::base::missing_model_error(ADAPTER_ID, "embed"))?,
+        )
+        .to_string();
         let url = format!(
             "{}/models/{}:batchEmbedContents",
             config.url.trim_end_matches('/'),
@@ -980,6 +1085,8 @@ mod tests {
             prompt_token_count: 3,
             candidates_token_count: 5,
             total_token_count: 0,
+            cached_content_token_count: 0,
+            thoughts_token_count: 0,
         });
         let got = usage_from_gemini(&u).unwrap();
         assert_eq!(got.input_tokens, 3);
@@ -993,9 +1100,97 @@ mod tests {
             prompt_token_count: 3,
             candidates_token_count: 5,
             total_token_count: 9, // includes overhead the response decided to attribute
+            cached_content_token_count: 0,
+            thoughts_token_count: 0,
         });
         let got = usage_from_gemini(&u).unwrap();
         assert_eq!(got.total_tokens, 9);
+    }
+
+    #[test]
+    fn usage_from_gemini_carries_cached_and_thinking_counts() {
+        // gh#203: Gemini reports cached content and thinking tokens in
+        // usageMetadata.
+        let json = r#"{
+            "promptTokenCount": 1000,
+            "candidatesTokenCount": 500,
+            "totalTokenCount": 1600,
+            "cachedContentTokenCount": 800,
+            "thoughtsTokenCount": 100
+        }"#;
+        let u: GeminiUsageMetadata = serde_json::from_str(json).unwrap();
+        let got = usage_from_gemini(&Some(u)).unwrap();
+        assert_eq!(got.input_tokens, 1000);
+        assert_eq!(
+            got.output_tokens, 600,
+            "candidates 500 + thoughts 100 (#241 S3a)"
+        );
+        assert_eq!(got.total_tokens, 1600);
+        assert_eq!(got.cached_read_tokens, 800);
+        assert_eq!(got.reasoning_tokens, 100);
+        // Gemini reports no separate cache-write count.
+        assert_eq!(got.cache_write_tokens, 0);
+    }
+
+    #[test]
+    fn thinking_tokens_are_part_of_output() {
+        // #241 S3a: Gemini counts thoughtsTokenCount OUTSIDE
+        // candidatesTokenCount, and totalTokenCount is their sum with the
+        // prompt — thinking tokens are output tokens and must be priced.
+        let json = r#"{
+            "promptTokenCount": 200,
+            "candidatesTokenCount": 100,
+            "totalTokenCount": 340,
+            "thoughtsTokenCount": 40
+        }"#;
+        let u: GeminiUsageMetadata = serde_json::from_str(json).unwrap();
+        let got = usage_from_gemini(&Some(u)).unwrap();
+        assert_eq!(got.output_tokens, 140, "candidates + thoughts");
+        assert_eq!(got.reasoning_tokens, 40);
+        assert_eq!(got.total_tokens, 340, "prompt + candidates + thoughts");
+    }
+
+    #[test]
+    fn budget_thinking_maps_to_thinking_budget_and_records_loss() {
+        use kernel::types::request::{ReasoningEffort, ThinkingConfig};
+        let budget = ChatRequest {
+            model: None,
+            messages: Vec::new(),
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: Some(ThinkingConfig::Budget {
+                budget_tokens: 2048,
+            }),
+        };
+        let (_gen, _tool, thinking) = build_gemini_configs(&budget);
+        let json = serde_json::to_value(thinking.unwrap()).unwrap();
+        assert_eq!(json["thinkingBudget"], 2048);
+        // Budget is honoured here; cacheable has no Gemini request
+        // equivalent (context caching is a separate API), so it is the
+        // loss.
+        assert!(!cache_thinking_loss(&budget));
+        let cacheable = ChatRequest {
+            cacheable: true,
+            thinking: None,
+            ..budget.clone()
+        };
+        assert!(cache_thinking_loss(&cacheable));
+        let effort = ChatRequest {
+            cacheable: false,
+            thinking: Some(ThinkingConfig::Effort {
+                effort: ReasoningEffort::High,
+            }),
+            ..budget.clone()
+        };
+        assert!(cache_thinking_loss(&effort));
     }
 
     #[test]
@@ -1110,6 +1305,7 @@ mod tests {
                 response_mime_type: None,
                 response_schema: None,
             }),
+            thinking_config: None,
             tools: Vec::new(),
             tool_config: None,
         };
@@ -1334,5 +1530,92 @@ mod tests {
         // Malformed JSON degrades to an empty object — Gemini requires
         // an object here, so this is the safest fallback.
         assert_eq!(parse_tool_input("not json"), serde_json::json!({}));
+    }
+
+    // gh#207: no baked-in fallback models — a call with no `model` is a
+    // clear `InvalidRequest` (chat and embed classes are distinct).
+    fn keyed_config() -> RouterConfig {
+        RouterConfig {
+            adapter: None,
+            url: "http://127.0.0.1:9".into(),
+            api_key_env: None,
+            api_key: Some("test-key".into()),
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: Some(1000),
+            headers: std::collections::HashMap::new(),
+        }
+    }
+
+    fn assert_missing_model(err: &GatewayError) {
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(message.contains("gemini"), "names the adapter: {message}");
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
+
+    fn none_chat() -> ChatRequest {
+        ChatRequest {
+            model: None,
+            messages: vec![user("Hello")],
+            system: None,
+            max_tokens: Some(64),
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let adapter = GeminiAdapter::new().unwrap();
+        let err = adapter
+            .chat(&keyed_config(), &none_chat())
+            .await
+            .unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let adapter = GeminiAdapter::new().unwrap();
+        let err = match adapter.chat_stream(&keyed_config(), &none_chat()).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected InvalidRequest, got Ok"),
+        };
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn embed_without_model_is_invalid_request() {
+        use kernel::adapters::capability::EmbedModel;
+        let adapter = GeminiAdapter::new().unwrap();
+        let req = EmbedRequest {
+            model: None,
+            texts: vec!["hi".into()],
+        };
+        let err = adapter.embed(&keyed_config(), &req).await.unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[test]
+    fn gemini_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = GeminiAdapter::new().expect("a gemini adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
     }
 }

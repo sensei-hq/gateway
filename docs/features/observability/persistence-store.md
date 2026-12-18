@@ -52,8 +52,8 @@ One accounting record per model invocation.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `id` | `Uuid` | Primary key for the call. |
-| `session_id` | `Option<Uuid>` | Owning session, if any (drives `get_inference_calls_by_session`). |
-| `project_id` | `Option<Uuid>` | Owning project, if any. |
+| `session_id` | `Option<Uuid>` | Owning session, copied from `InferenceRequest::session_id` by the engine (gh#208). `None` when the request sets none; drives `get_inference_calls_by_session`. |
+| `project_id` | `Option<Uuid>` | Owning project, copied from `InferenceRequest::project_id` by the engine (gh#208). `None` when the request sets none. |
 | `capability` | `Capability` | The capability requested (text chat, embed, etc.). |
 | `chain_id` | `Option<String>` | Fallback chain that produced the call, if selection went via a chain. |
 | `adapter` | `String` | Adapter / router id that served the call. |
@@ -62,11 +62,20 @@ One accounting record per model invocation.
 | `input_tokens` | `Option<u32>` | Input tokens (may be unknown). |
 | `output_tokens` | `Option<u32>` | Output tokens (may be unknown). |
 | `cost_usd` | `f64` | Cost of the call in USD. |
+| `cost_estimated` | `Option<f64>` | The selection-time USD estimate snapshotted alongside the actual, for estimate-vs-actual reconciliation (gh#208). `None` when no estimate was computed (unpriced model) or the path produced none. |
 | `duration_ms` | `u64` | Wall-clock duration of the **whole attempt** — from just before adapter dispatch to the point the result is complete. Identical in meaning on both paths: for a streamed call it covers acquisition *and* generation, not generation alone (see below). |
 | `status` | `CallStatus` | Success or failure. |
 | `error_type` | `Option<String>` | Error classification when failed. |
 | `fallback_sequence` | `u8` | Position in the fallback walk (0 = first candidate). |
 | `recorded_at` | `DateTime<Utc>` | When the call was recorded (the field spend queries filter on). |
+| `subject_id` | `Option<Uuid>` | Metering subject (team/tenant) from `request.auth`; `None` when unauthenticated. Quota folds under this key. |
+| `tier` | `Option<String>` | Subscription tier label at call time. |
+| `caller_id` | `Option<Uuid>` | Per-caller metering key (`auth.caller.id`, gh#241). A row folds under the caller **as well as** the subject: usage reads and reserves count it under both keys. |
+| `cost_basis` | `Option<CostBasis>` | How `cost_usd` was arrived at — `priced` / `unpriced` / `unmetered` / `presumed` / `unbilled` (gh#241). `None` only on rows written before gh#241. `Unpriced` rows carry `cost_usd: 0.0` with basis `unpriced` — unknown is never reported as a measured zero. |
+| `charged_usd_micros` | `Option<u64>` | What dollar caps were charged for this call, in micros, by the engine's costing rule (gh#241). For `unmetered`/`presumed` calls this is the serving candidate's presumption, not the priced cost. `None` on older rows; stores sum `coalesce(charged_usd_micros, ceil(cost_usd × 1e6))`. |
+| `reservations` | `Vec<Uuid>` | Quota holds this row settles (gh#241): inserting the row ends each named hold in the same atomic step, so a hold and its row never both count. Empty when the call held nothing. |
+| `credential_source` | `Option<CredentialSource>` | Whose credential the (last) attempt presented — `caller` or `operator` (gh#240). The credential value itself is never stored. |
+| `run_id` | `Option<Uuid>` | Orchestrator run the call was made inside, when a run-scoped store stamps it (the engine leaves it `None`). |
 
 #### Three things to know about streamed rows (SP-ROUTE-1.2)
 
@@ -90,8 +99,17 @@ their terminal `StreamEvent::Error`, mirroring `execute` field-for-field:
 | Outcome | Row | `output_tokens` | `cost_usd` |
 |---|---|---|---|
 | Stream completes | `Success` | reported usage | costed from usage |
-| Stream dies mid-generation | `Failed` | usage reported before the death | costed from that usage |
+| Stream completes but the reply is rejected | `Failed` | reported usage | costed from usage |
+| Stream dies mid-generation | `Failed` (basis `presumed`, gh#241) | usage reported before the death | caps charged the candidate's presumption; any reported-usage pricing stays as a lower bound |
 | Every candidate fails at setup | `Failed` | `None` — unknown, as `execute` writes | `0.0` |
+
+The rejected-reply row is a streamed structured-output refusal
+(gh#239): the stream completed and the provider billed the reply, but
+the text violated the request's `response_format`, so the row is
+`Failed` with `error_type` `structured_output_invalid: …` and the
+reported usage priced — the same shape `execute` writes for a unary
+rejection. The chunks themselves were held and never reached the
+consumer (see `docs/features/inference/streaming.md`).
 
 The middle row is the one that differs from `execute`, and only because
 `execute` has no partial-success concept: those tokens were generated and the
@@ -149,6 +167,14 @@ pub trait GatewayStore: Send + Sync {
     async fn get_inference_calls_by_session(&self, session_id: Uuid) -> Result<Vec<InferenceCall>, GatewayError>;
     async fn get_spend_since(&self, since: DateTime<Utc>) -> Result<f64, GatewayError>;
     async fn get_spend_by_model_since(&self, since: DateTime<Utc>) -> Result<Vec<(String, f64)>, GatewayError>;
+    async fn get_usage_by_model_since(&self, since: DateTime<Utc>) -> Result<Vec<(String, UsageTotals)>, GatewayError>; // defaulted: empty
+    async fn get_usage_since(&self, subject_id: Uuid, since: DateTime<Utc>) -> Result<UsageTotals, GatewayError>;
+
+    // Hard-cap seam (gh#241), all defaulted — see "Hard-cap contract" below.
+    fn enforces_hard_caps(&self) -> bool;                // default: false
+    async fn reserve(&self, subject: Uuid, deltas: &[(MeterUnit, Window, u64)], limits: &[QuotaLimit]) -> Result<Reservation, GatewayError>; // default: soft read-check, holds nothing
+    async fn commit(&self, reservation: &Reservation, actual: &UsageTotals) -> Result<(), GatewayError>;  // default: no-op
+    async fn release(&self, reservation: &Reservation) -> Result<(), GatewayError>;                        // default: no-op
 
     async fn insert_execution_trace(&self, trace: &StoredTrace) -> Result<Uuid, GatewayError>;
     async fn get_execution_trace(&self, id: Uuid) -> Result<Option<StoredTrace>, GatewayError>;
@@ -174,6 +200,19 @@ crate's error type.
   grouped by `model` for calls with `recorded_at >= since`, as `(model, cost)`
   pairs. The reference impl sorts alphabetically by model name; the trait itself
   does not mandate an order.
+- **`get_usage_by_model_since(&self, since) -> Vec<(String, UsageTotals)>`** —
+  Per-model usage totals (requests, input/output/total tokens, micro-USD in `cost_usd_micros`) for
+  calls with `recorded_at >= since`; a model with none is absent (readers
+  treat absent as zero). This is the usage-read port the dynamic intra-tier
+  strategies (`headroom` / `least-used`) order by (gh#208). Defaulted to
+  "no usage known" (empty), so pre-existing impls keep working: without an
+  override the two strategies degrade to `priority` order.
+- **`get_usage_since(&self, subject_id, since) -> UsageTotals`** — One key's
+  aggregated usage since `since`, for quota enforcement; an unknown key yields
+  zeroes. The key is a subject **or a caller**: a row counts when the key equals
+  its `subject_id` *or* its `caller_id` (gh#241). `cost_usd_micros` sums each
+  row's charged micros (`charged_usd_micros`, else `ceil(cost_usd × 1e6)` for
+  pre-gh#241 rows), so sub-milli calls accumulate instead of rounding away.
 
 ### Execution-trace methods
 
@@ -183,6 +222,33 @@ crate's error type.
   its own id; `None` if not found (a missing row is not an error).
 - **`get_traces_by_call(&self, inference_call_id) -> Vec<StoredTrace>`** — All
   traces whose `inference_call_id == Some(inference_call_id)`.
+
+### Hard-cap contract and conformance (gh#241)
+
+`enforces_hard_caps` may return `true` only when **all** of these hold:
+
+1. `reserve` is an atomic check-and-hold — concurrent reserves for one key cannot
+   jointly pass a limit.
+2. Rows count under both their `subject_id` and their `caller_id` (above).
+3. A hold counts as used until a row naming it in `reservations` is inserted,
+   `commit`/`release` ends it, it reaches `held_at + window` for the limit being
+   checked, or it reaches the store's configured hold TTL
+   (`InMemoryStore::with_hold_ttl`; default none — a hold counts until its window
+   passes).
+4. Inserting a row that names a hold ends it in the same atomic step; a later
+   `commit` for it is a no-op.
+5. `commit` and `release` are idempotent.
+6. A refusal is `QuotaExceeded` carrying the called key as `subject` and the delta
+   as `requested`.
+
+The engine refuses to engage a dollar limit or any per-caller limit on a store
+returning `false` (checked at build by `Gateway::try_new_with_store`, and per
+request with `InvalidConfig`); subject request/token caps keep the soft default
+behaviour. `gateway::store_conformance` (feature `conformance`) checks a store
+against the usage contract, clauses 1/2/4/5/6 (`hard_caps`) and clause 3
+(`holds_expire`, with a consumer-supplied `backdate` over its hold storage) —
+run it in your own test suite before claiming hard caps. A row write failure
+never commits the call's reservations: the engine releases them instead.
 
 ## What the crate ships
 
@@ -200,19 +266,19 @@ There is, however, one concrete implementation shipped: `InMemoryStore`, a
   inaccurate: it ships `InMemoryStore`. What it does not ship is any *persistent*
   store; that remains the consumer's responsibility.
 
-## Wiring note (surprise)
+## Wiring note (surprise, corrected)
 
-The store module is **decoupled from the engine**. `Gateway`
-(`crates/gateway/src/engine.rs`) holds only `config`, `adapters`, and
-`circuit_breaker` — it has no `GatewayStore` field and never calls the trait. A
-grep for store usage across `crates/gateway/src` finds references only in
-`store.rs` and its `pub mod store;` export in `lib.rs`.
-
-In other words, the gateway does not record calls or traces itself. It produces
-the `ExecutionTrace` (returned to the caller) and the accounting data; the
-consumer is responsible for constructing `InferenceCall` / `StoredTrace` values
-and calling `insert_*` on its own store. `GatewayStore` defines the shape of that
-persistence layer but is not invoked from inside the crate.
+The store module is **wired into the engine**. `Gateway`
+(`crates/gateway/src/engine/`) holds an `Option<Arc<dyn GatewayStore>>` set via
+`Gateway::with_store(...)` (or the checked `try_new_with_store`): on `execute`
+and `execute_stream` the engine itself constructs one `InferenceCall` per
+terminal call (success, failure, stream exhaustion — see above) and one
+`StoredTrace` per recorded call, and persists both through the attached store.
+`session_id` / `project_id` are copied from the request's attribution fields
+(gh#208); unattributed requests record `None` and match no session read.
+Without a store attached nothing is recorded, and quota limits configured
+without one fail closed rather than never engaging (see
+[subscription-quota](../governance/subscription-quota.md)).
 
 ## Scenarios
 

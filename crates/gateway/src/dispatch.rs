@@ -6,8 +6,8 @@
 use crate::types::error::GatewayError;
 use crate::types::io::{
     ChatRequest, ChatResponse, DecisionRequest, DecisionResponse, EmbedRequest, EmbedResponse,
-    ImageRequest, ImageResponse, SttRequest, SttResponse, TtsRequest, TtsResponse, VideoRequest,
-    VideoResponse,
+    ImageRequest, ImageResponse, RerankRequest, RerankResponse, SttRequest, SttResponse,
+    TtsRequest, TtsResponse, VideoRequest, VideoResponse,
 };
 use crate::types::request::{InferenceRequest, InferenceResponse, Payload};
 
@@ -23,6 +23,7 @@ fn wrong_payload(expected: &str) -> GatewayError {
 /// `attempts`/cost afterwards.
 fn empty_response() -> InferenceResponse {
     InferenceResponse {
+        attribution: None,
         success: true,
         content: None,
         embeddings: None,
@@ -31,11 +32,13 @@ fn empty_response() -> InferenceResponse {
         images: None,
         videos: None,
         decisions: None,
+        reranked: None,
         model: None,
         usage: None,
         tool_calls: Vec::new(),
         estimated_cost: None,
         actual_cost: None,
+        finish_reason: None,
         attempts: Vec::new(),
         routing: None,
     }
@@ -56,6 +59,8 @@ pub fn to_chat_request(
         top_p,
         stop,
         seed,
+        cacheable,
+        thinking,
     } = &req.payload
     else {
         return Err(wrong_payload("chat"));
@@ -72,6 +77,8 @@ pub fn to_chat_request(
         top_p: *top_p,
         stop: stop.clone(),
         seed: *seed,
+        cacheable: *cacheable,
+        thinking: thinking.clone(),
     })
 }
 
@@ -82,6 +89,7 @@ pub fn from_chat_response(r: ChatResponse) -> InferenceResponse {
         tool_calls: r.tool_calls,
         usage: r.usage,
         model: r.model,
+        finish_reason: r.finish_reason,
         ..empty_response()
     }
 }
@@ -259,11 +267,43 @@ pub fn from_video_response(r: VideoResponse) -> InferenceResponse {
     }
 }
 
+pub fn to_rerank_request(
+    req: &InferenceRequest,
+    model: Option<String>,
+) -> Result<RerankRequest, GatewayError> {
+    let Payload::Rerank {
+        query,
+        documents,
+        top_n,
+    } = &req.payload
+    else {
+        return Err(wrong_payload("rerank"));
+    };
+    Ok(RerankRequest {
+        model: model.or_else(|| req.model.clone()),
+        query: query.clone(),
+        documents: documents.clone(),
+        top_n: *top_n,
+    })
+}
+
+pub fn from_rerank_response(r: RerankResponse) -> InferenceResponse {
+    InferenceResponse {
+        success: !r.degraded,
+        reranked: Some(r.ranked),
+        usage: r.usage,
+        ..empty_response()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::capability::Capability;
-    use crate::types::io::{ChatResponse, ImageResponse, SttResponse, TtsResponse, VideoResponse};
+    use crate::types::io::{
+        ChatResponse, ImageResponse, RerankResponse, RerankedDocument, SttResponse, TtsResponse,
+        VideoResponse,
+    };
     use crate::types::request::{AudioFormat, Message, MessageRole, Payload};
 
     fn chat_req(model: Option<&str>) -> InferenceRequest {
@@ -283,6 +323,8 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -290,9 +332,12 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         }
     }
 
@@ -311,10 +356,50 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         }
+    }
+
+    #[test]
+    fn to_chat_request_carries_response_format_and_tool_choice() {
+        use crate::types::request::{ResponseFormat, ToolChoice};
+        let mut ir = chat_req(None);
+        let Payload::Chat {
+            response_format,
+            tool_choice,
+            tools,
+            ..
+        } = &mut ir.payload
+        else {
+            panic!("expected chat payload");
+        };
+        *response_format = Some(ResponseFormat::JsonSchema {
+            name: "verdict".into(),
+            schema: serde_json::json!({"type": "object"}),
+            strict: true,
+        });
+        *tool_choice = Some(ToolChoice::Required);
+        *tools = vec![crate::types::request::ToolDefinition {
+            name: "ping".into(),
+            description: None,
+            input_schema: serde_json::json!({"type": "object"}),
+        }];
+        let cr = to_chat_request(&ir, None).unwrap();
+        assert_eq!(
+            cr.response_format,
+            Some(ResponseFormat::JsonSchema {
+                name: "verdict".into(),
+                schema: serde_json::json!({"type": "object"}),
+                strict: true,
+            })
+        );
+        assert_eq!(cr.tool_choice, Some(ToolChoice::Required));
+        assert_eq!(cr.tools.len(), 1);
     }
 
     #[test]
@@ -325,6 +410,32 @@ mod tests {
         assert_eq!(cr.messages.len(), 1);
         assert_eq!(cr.system.as_deref(), Some("sys"));
         assert_eq!(cr.max_tokens, Some(10));
+    }
+
+    #[test]
+    fn to_chat_request_carries_cache_and_thinking() {
+        use crate::types::request::{ReasoningEffort, ThinkingConfig};
+        let mut ir = chat_req(None);
+        let Payload::Chat {
+            cacheable,
+            thinking,
+            ..
+        } = &mut ir.payload
+        else {
+            panic!("expected chat payload");
+        };
+        *cacheable = true;
+        *thinking = Some(ThinkingConfig::Effort {
+            effort: ReasoningEffort::High,
+        });
+        let cr = to_chat_request(&ir, None).unwrap();
+        assert!(cr.cacheable);
+        assert_eq!(
+            cr.thinking,
+            Some(ThinkingConfig::Effort {
+                effort: ReasoningEffort::High,
+            })
+        );
     }
 
     #[test]
@@ -361,9 +472,12 @@ mod tests {
             consensus: None,
             allow_fallback: true,
             credentials: Default::default(),
+            credential_policy: Default::default(),
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            session_id: None,
+            project_id: None,
         };
         assert!(to_chat_request(&ir, None).is_err());
     }
@@ -379,6 +493,19 @@ mod tests {
         assert_eq!(ir.content.as_deref(), Some("hello"));
         assert!(ir.embeddings.is_none());
         assert!(ir.success);
+        assert_eq!(ir.finish_reason, None);
+    }
+
+    #[test]
+    fn from_chat_response_carries_finish_reason() {
+        use crate::types::io::FinishReason;
+        let resp = ChatResponse {
+            content: Some("cut off".into()),
+            finish_reason: Some(FinishReason::Length),
+            ..Default::default()
+        };
+        let ir = from_chat_response(resp);
+        assert_eq!(ir.finish_reason, Some(FinishReason::Length));
     }
 
     #[test]
@@ -523,5 +650,51 @@ mod tests {
         });
         assert!(ir.videos.is_some());
         assert!(ir.success);
+    }
+
+    #[test]
+    fn to_rerank_request_maps_query_documents_and_prefers_injected_model() {
+        let r = req_with(Payload::Rerank {
+            query: "cats".into(),
+            documents: vec!["a".into(), "cats".into()],
+            top_n: Some(1),
+        });
+        let rr = to_rerank_request(&r, Some("m".into())).unwrap();
+        assert_eq!(rr.model.as_deref(), Some("m"));
+        assert_eq!(rr.query, "cats");
+        assert_eq!(rr.documents, vec!["a".to_string(), "cats".to_string()]);
+        assert_eq!(rr.top_n, Some(1));
+        assert!(to_rerank_request(&chat_req(None), None).is_err());
+    }
+
+    #[test]
+    fn from_rerank_response_sets_ranked_and_degraded_maps_to_success() {
+        let ir = from_rerank_response(RerankResponse {
+            ranked: vec![
+                RerankedDocument {
+                    index: 1,
+                    score: 0.9,
+                },
+                RerankedDocument {
+                    index: 0,
+                    score: 0.2,
+                },
+            ],
+            usage: None,
+            degraded: false,
+        });
+        let ranked = ir.reranked.expect("reranked docs carried");
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].index, 1);
+        assert!((ranked[0].score - 0.9).abs() < 1e-9);
+        assert!(ir.success);
+        assert!(ir.content.is_none());
+
+        let degraded = from_rerank_response(RerankResponse {
+            ranked: Vec::new(),
+            usage: None,
+            degraded: true,
+        });
+        assert!(!degraded.success);
     }
 }

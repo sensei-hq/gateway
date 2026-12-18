@@ -14,9 +14,10 @@ use super::*;
 use serde::{Deserialize, Serialize};
 
 use kernel::types::cost::TokenUsage;
+use kernel::types::io::ChatRequest;
 use kernel::types::request::{
-    MediaAttachment, MediaSource, Message, MessageContent, MessageRole, ResponseFormat,
-    StreamingToolCall, ToolChoice, ToolDefinition,
+    MediaAttachment, MediaSource, Message, MessageContent, MessageRole, ReasoningEffort,
+    ResponseFormat, StreamingToolCall, ThinkingConfig, ToolChoice, ToolDefinition,
 };
 
 // ---------------------------------------------------------------------------
@@ -52,6 +53,11 @@ pub(super) struct ChatCompletionRequest {
     pub(super) tool_choice: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) response_format: Option<ResponseFormatWire>,
+    /// Reasoning effort (gh#203): OpenAI's `reasoning_effort` wire knob,
+    /// mapped from [`ThinkingConfig::Effort`] — the only thinking mode
+    /// this wire shape can express.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reasoning_effort: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -79,6 +85,34 @@ pub(super) struct JsonSchemaBody {
     schema: serde_json::Value,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     strict: bool,
+}
+
+/// Gateway `ThinkingConfig` → OpenAI `reasoning_effort` wire value (gh#203).
+/// Only [`ThinkingConfig::Effort`] maps; a [`ThinkingConfig::Budget`]
+/// has no equivalent here (`None` — the caller records the loss, see
+/// [`cache_thinking_loss`]).
+pub(super) fn to_reasoning_effort(thinking: &Option<ThinkingConfig>) -> Option<&'static str> {
+    match thinking {
+        Some(ThinkingConfig::Effort {
+            effort: ReasoningEffort::Low,
+        }) => Some("low"),
+        Some(ThinkingConfig::Effort {
+            effort: ReasoningEffort::Medium,
+        }) => Some("medium"),
+        Some(ThinkingConfig::Effort {
+            effort: ReasoningEffort::High,
+        }) => Some("high"),
+        _ => None,
+    }
+}
+
+/// Whether the request asked for a cache/thinking mode this wire shape
+/// cannot honour (gh#203) — the caller records it on the response's
+/// `degraded` flag instead of silently dropping it. `cacheable` alone
+/// is never a loss here: OpenAI-compatible endpoints cache eligible
+/// prefixes automatically, with no request knob.
+pub(super) fn cache_thinking_loss(req: &ChatRequest) -> bool {
+    matches!(req.thinking, Some(ThinkingConfig::Budget { .. }))
 }
 
 /// Gateway `ResponseFormat` → OpenAI `response_format` wire value.
@@ -208,8 +242,7 @@ pub(super) struct ChatCompletionResponse {
 #[derive(Debug, Deserialize)]
 pub(super) struct ChatChoice {
     pub(super) message: ChatResponseMessage,
-    #[allow(dead_code)]
-    finish_reason: Option<String>,
+    pub(super) finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -227,6 +260,24 @@ pub(super) struct UsageResponse {
     prompt_tokens: Option<u32>,
     completion_tokens: Option<u32>,
     total_tokens: Option<u32>,
+    /// Prompt-cache reads (gh#203), when the provider reports them.
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+    /// Reasoning-token breakdown (gh#203), when the provider reports it.
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -454,8 +505,50 @@ pub(super) fn usage_from_response(usage: &Option<UsageResponse>) -> Option<Token
             input_tokens: input,
             output_tokens: output,
             total_tokens: total,
+            // gh#203: prompt-cache reads are a subset of prompt_tokens
+            // on this wire shape; no separate cache-write count exists.
+            cached_read_tokens: u
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens)
+                .unwrap_or(0),
+            cache_write_tokens: 0,
+            reasoning_tokens: u
+                .completion_tokens_details
+                .as_ref()
+                .and_then(|d| d.reasoning_tokens)
+                .unwrap_or(0),
         }
     })
+}
+
+/// Build the [`ChatCompletionRequest`] both the unary and streaming
+/// entry points send — identical field-for-field apart from `stream` /
+/// `stream_options`, so the two paths cannot drift (gh#203 extracted
+/// this so the reasoning-effort wire test exercises the real builder).
+pub(super) fn build_chat_completion_request(
+    req: &ChatRequest,
+    model: String,
+    stream: bool,
+) -> ChatCompletionRequest {
+    ChatCompletionRequest {
+        model,
+        messages: build_chat_messages(&req.messages, &req.system),
+        max_tokens: req.max_tokens,
+        temperature: req.temperature,
+        top_p: req.top_p,
+        stop: req.stop.clone(),
+        seed: req.seed,
+        stream,
+        // Terminal streamed usage rides the last chunk (gh#103).
+        stream_options: stream.then_some(StreamOptions {
+            include_usage: true,
+        }),
+        tools: build_tools(&req.tools),
+        tool_choice: req.tool_choice.as_ref().map(to_tool_choice),
+        response_format: req.response_format.as_ref().map(to_response_format),
+        reasoning_effort: to_reasoning_effort(&req.thinking),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -596,6 +689,7 @@ mod tests {
             tools: Vec::new(),
             tool_choice: None,
             response_format: None,
+            reasoning_effort: None,
         };
 
         let json = serde_json::to_value(&body).unwrap();
@@ -619,6 +713,116 @@ mod tests {
         // tool_calls / tool_call_id omitted on plain messages
         assert!(msgs[1].get("tool_calls").is_none());
         assert!(msgs[1].get("tool_call_id").is_none());
+    }
+
+    #[test]
+    fn reasoning_effort_maps_from_thinking_config() {
+        use kernel::types::request::{ReasoningEffort, ThinkingConfig};
+        assert_eq!(
+            to_reasoning_effort(&Some(ThinkingConfig::Effort {
+                effort: ReasoningEffort::Low
+            })),
+            Some("low")
+        );
+        assert_eq!(
+            to_reasoning_effort(&Some(ThinkingConfig::Effort {
+                effort: ReasoningEffort::Medium
+            })),
+            Some("medium")
+        );
+        assert_eq!(
+            to_reasoning_effort(&Some(ThinkingConfig::Effort {
+                effort: ReasoningEffort::High
+            })),
+            Some("high")
+        );
+        // A token budget speaks Anthropic-style — the OpenAI wire knob
+        // cannot express it.
+        assert_eq!(
+            to_reasoning_effort(&Some(ThinkingConfig::Budget {
+                budget_tokens: 1024
+            })),
+            None
+        );
+        assert_eq!(to_reasoning_effort(&None), None);
+    }
+
+    #[test]
+    fn budget_thinking_records_capability_loss() {
+        use kernel::types::io::ChatRequest;
+        use kernel::types::request::ThinkingConfig;
+        let base = ChatRequest {
+            model: None,
+            messages: Vec::new(),
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: Some(ThinkingConfig::Budget {
+                budget_tokens: 1024,
+            }),
+        };
+        assert!(cache_thinking_loss(&base));
+        let effort = ChatRequest {
+            thinking: Some(ThinkingConfig::Effort {
+                effort: kernel::types::request::ReasoningEffort::High,
+            }),
+            ..base.clone()
+        };
+        assert!(!cache_thinking_loss(&effort));
+        // cacheable alone is no loss — OpenAI caches eligible prefixes
+        // automatically.
+        let cacheable = ChatRequest {
+            cacheable: true,
+            thinking: None,
+            ..base
+        };
+        assert!(!cache_thinking_loss(&cacheable));
+    }
+
+    #[test]
+    fn builder_passes_reasoning_effort_through() {
+        use kernel::types::request::{ReasoningEffort, ThinkingConfig};
+        let req = ChatRequest {
+            model: None,
+            messages: vec![Message::text(MessageRole::User, "hi")],
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: Some(ThinkingConfig::Effort {
+                effort: ReasoningEffort::High,
+            }),
+        };
+        let body = build_chat_completion_request(&req, "gpt-5".to_string(), false);
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(json["reasoning_effort"], "high");
+        assert_eq!(json["stream"], false);
+
+        // Unset ⇒ omitted entirely (byte-stable wire for non-thinking calls).
+        let plain = ChatRequest {
+            thinking: None,
+            ..req
+        };
+        let json = serde_json::to_value(build_chat_completion_request(
+            &plain,
+            "gpt-4o".to_string(),
+            false,
+        ))
+        .unwrap();
+        assert!(json.get("reasoning_effort").is_none());
     }
 
     #[test]
@@ -787,6 +991,7 @@ mod tests {
             tools: build_tools(&tools),
             tool_choice: None,
             response_format: None,
+            reasoning_effort: None,
         };
         let json = serde_json::to_value(&body).unwrap();
         let arr = json["tools"].as_array().unwrap();
@@ -871,6 +1076,36 @@ mod tests {
         assert_eq!(usage.input_tokens, 12);
         assert_eq!(usage.output_tokens, 8);
         assert_eq!(usage.total_tokens, 20);
+    }
+
+    #[test]
+    fn parse_chat_response_carries_cached_and_reasoning_tokens() {
+        // gh#203: OpenAI reports prompt-cache reads in
+        // prompt_tokens_details.cached_tokens and reasoning in
+        // completion_tokens_details.reasoning_tokens.
+        let json = r#"{
+            "choices": [{
+                "message": {"content": "Hello there!"},
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 500,
+                "total_tokens": 1500,
+                "prompt_tokens_details": {"cached_tokens": 800},
+                "completion_tokens_details": {"reasoning_tokens": 150}
+            }
+        }"#;
+
+        let resp: ChatCompletionResponse = serde_json::from_str(json).unwrap();
+        let usage = usage_from_response(&resp.usage).unwrap();
+        assert_eq!(usage.input_tokens, 1000);
+        assert_eq!(usage.output_tokens, 500);
+        assert_eq!(usage.total_tokens, 1500);
+        assert_eq!(usage.cached_read_tokens, 800);
+        assert_eq!(usage.reasoning_tokens, 150);
+        // OpenAI reports no separate cache-write count.
+        assert_eq!(usage.cache_write_tokens, 0);
     }
 
     #[test]

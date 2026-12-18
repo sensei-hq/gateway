@@ -17,6 +17,16 @@ enum Lossy {
     Rejects,
     /// Stores it with `effect_id` stripped.
     DropsEffectId,
+    /// Skips `JournalEvent::check_caps` (gateway#199): an over-cap signal payload is
+    /// truncated and stored instead of refused.
+    TruncatesOversizedSignal,
+    /// Keeps only the snapshot columns that predate AG-8 #148: `state` and `version`
+    /// are dropped on write (gateway#199).
+    DropsSnapshotState,
+}
+
+fn event_is_over_cap(payload: &serde_json::Value) -> bool {
+    payload.to_string().len() > orchestrator_core::MAX_SIGNAL_PAYLOAD_BYTES
 }
 
 /// A conforming in-memory journal except for its handling of `DecisionHookFired`.
@@ -41,6 +51,14 @@ impl ExecutionJournal for LossyJournal {
                     effect_id: None,
                 }
             }
+            (
+                Lossy::TruncatesOversizedSignal,
+                JournalEvent::SignalReceived { node, payload, .. },
+            ) if event_is_over_cap(&payload) => JournalEvent::SignalReceived {
+                node,
+                payload: serde_json::json!("truncated"),
+                actor: None,
+            },
             (_, other) => other,
         };
         self.inner.append(run, event).await
@@ -50,7 +68,11 @@ impl ExecutionJournal for LossyJournal {
         self.inner.load(run).await
     }
 
-    async fn snapshot(&self, run: RunId, snap: Snapshot) -> Result<(), JournalError> {
+    async fn snapshot(&self, run: RunId, mut snap: Snapshot) -> Result<(), JournalError> {
+        if matches!(self.mode, Lossy::DropsSnapshotState) {
+            snap.state = None;
+            snap.version = String::new();
+        }
         self.inner.snapshot(run, snap).await
     }
 
@@ -84,6 +106,26 @@ async fn the_testkit_fails_a_journal_that_drops_the_marker_effect_id() {
     let j = LossyJournal {
         inner: InMemoryJournal::default(),
         mode: Lossy::DropsEffectId,
+    };
+    orchestrator_testkit::journal(&j).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "an over-cap signal payload must be refused")]
+async fn the_testkit_fails_a_journal_that_stores_an_oversized_signal() {
+    let j = LossyJournal {
+        inner: InMemoryJournal::default(),
+        mode: Lossy::TruncatesOversizedSignal,
+    };
+    orchestrator_testkit::journal(&j).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "a snapshot round-trips its tail-fold state and version")]
+async fn the_testkit_fails_a_journal_that_drops_snapshot_state() {
+    let j = LossyJournal {
+        inner: InMemoryJournal::default(),
+        mode: Lossy::DropsSnapshotState,
     };
     orchestrator_testkit::journal(&j).await;
 }

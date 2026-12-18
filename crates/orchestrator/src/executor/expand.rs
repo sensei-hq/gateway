@@ -14,10 +14,38 @@
 //! the planner/selector is never re-invoked (deterministic).
 
 use orchestrator_core::{
-    JournalEvent, Node, NodeId, NodeKind, OrchestratorError, PlannedGraph, RunId,
+    Graph, JournalEvent, LoopBody, MapBody, Node, NodeId, NodeKind, OrchestratorError,
+    PlannedGraph, RunId,
 };
 
 use super::{AgentStep, Executor, Fold, NodeExec};
+
+/// AG-8 #146: rewrite every `ModelCall`-chained node in a produced graph to the
+/// resume tier chain — the four top-level chain positions (`ModelCall`, `Map`
+/// / `Consolidate` with a `ModelCall` body, `Loop` with a `ModelCall` body).
+/// Nested leaf graphs (`Subgraph` bodies, `Branch` arms) are the planner's own
+/// authored structure and keep their chains; `Agent` nodes resolve their chain
+/// through the registry, not this field, and are likewise untouched.
+fn retier(graph: &mut Graph, chain: &str) {
+    for node in &mut graph.nodes {
+        match &mut node.kind {
+            NodeKind::ModelCall { chain: c, .. }
+            | NodeKind::Loop {
+                body: LoopBody::ModelCall { chain: c },
+                ..
+            } => *c = chain.to_string(),
+            NodeKind::Map {
+                body: MapBody::ModelCall { chain: c },
+                ..
+            }
+            | NodeKind::Consolidate {
+                body: MapBody::ModelCall { chain: c },
+                ..
+            } => *c = chain.to_string(),
+            _ => {}
+        }
+    }
+}
 
 impl Executor {
     /// Drive a resolved planner agent's sub-run under `"{node}/__plan__"` and parse its
@@ -93,7 +121,9 @@ impl Executor {
         let NodeKind::Expand { input, planner } = &node.kind else {
             unreachable!("run_expand on non-Expand node");
         };
-        self.drive_expand_with(run, &node.id, input, planner, fold)
+        // A plain `Expand` NODE is not the coordinator: the resume tier never
+        // applies to it (AG-8 #146 is a Loop-body rule).
+        self.drive_expand_with(run, &node.id, input, planner, fold, None)
             .await
     }
 
@@ -102,6 +132,13 @@ impl Executor {
     /// produce (Injected/Agent/Select) → `feasible` → cap-check → journal
     /// `PlanExpanded{node: path}` → `drive_nested`. `run_expand` and a Loop-`Expand`
     /// body iteration share this.
+    ///
+    /// `resume_chain` is the lower tier (AG-8 #146): when a journal-continuation
+    /// drive produces a fresh graph for a coordinator iteration, every
+    /// `ModelCall`-chained node in it is rewritten to this chain BEFORE the
+    /// feasibility gate and journaling, so the journaled graph (which a later
+    /// resume replays verbatim) carries the tier. `None` — every caller but a
+    /// resumed Loop-`Expand` arm — leaves the planner's chains untouched.
     pub(super) async fn drive_expand_with(
         &self,
         run: RunId,
@@ -109,6 +146,7 @@ impl Executor {
         input: &serde_json::Value,
         planner: &orchestrator_core::PlannerRef,
         fold: &Fold,
+        resume_chain: Option<&str>,
     ) -> Result<NodeExec, OrchestratorError> {
         // RESUME: a path with a journaled `PlanExpanded` reuses that subgraph — the
         // planner is NOT re-invoked (determinism §4.4). FRESH: produce (the injected
@@ -117,7 +155,7 @@ impl Executor {
         let g = match fold.expansions.get(path) {
             Some(journaled) => journaled.clone(),
             None => {
-                let produced = match planner {
+                let mut produced = match planner {
                     orchestrator_core::PlannerRef::Injected => {
                         // Slice-3 path: the injected `Planner` trait (no metadata).
                         let Some(p) = &self.planner else {
@@ -266,6 +304,13 @@ impl Executor {
                         }
                     }
                 };
+                // AG-8 #146: the resume tier. Applied after production, before
+                // BOTH the feasibility gate and the journal append, so the
+                // journaled subgraph carries the fallback tier and every later
+                // resume replays it verbatim (tier stability across the seam).
+                if let Some(chain) = resume_chain {
+                    retier(&mut produced.graph, chain);
+                }
                 // Feasibility subsumes the slice-3 `validate_dag` (its Structural check),
                 // and additionally rejects reserved ids, over-cap plans, and dangling
                 // agent/skill/tool refs — the deterministic gate before journaling.

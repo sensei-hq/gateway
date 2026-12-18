@@ -28,7 +28,6 @@ struct StabilityJsonResponse {
 // ---------------------------------------------------------------------------
 
 const BASE_URL: &str = "https://api.stability.ai/v2beta";
-const DEFAULT_MODEL: &str = "sd3.5-large";
 
 fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
     crate::base::require_api_key(config, "stability")
@@ -78,6 +77,10 @@ impl StabilityAdapter {
 // ---------------------------------------------------------------------------
 
 impl Model for StabilityAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "stability"
     }
@@ -94,7 +97,7 @@ impl ImageModel for StabilityAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error("stability", "image"))?;
         let url_base = base_url(config);
         let aspect_ratio = size_to_aspect_ratio(&req.size);
 
@@ -207,6 +210,7 @@ mod tests {
     async fn generate_image_missing_api_key_returns_auth_error() {
         let adapter = StabilityAdapter::new().unwrap();
         let config = RouterConfig {
+            adapter: None,
             url: "https://api.stability.ai/v2beta".to_string(),
             api_key_env: Some("__NONEXISTENT_STABILITY_KEY_FOR_TEST__".to_string()),
             api_key: None,
@@ -231,6 +235,54 @@ mod tests {
         assert!(
             matches!(err, GatewayError::Authentication { .. }),
             "expected Authentication error, got: {err:?}",
+        );
+    }
+
+    // gh#207: no baked-in fallback model — a call with no `model` is a
+    // clear `InvalidRequest`. The keyed config passes the auth check so
+    // the model check fires pre-network.
+
+    #[tokio::test]
+    async fn image_without_model_is_invalid_request() {
+        let adapter = StabilityAdapter::new().unwrap();
+        let config = RouterConfig {
+            adapter: None,
+            url: "http://127.0.0.1:9".into(),
+            api_key_env: None,
+            api_key: Some("test-key".into()),
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: Some(1000),
+            headers: std::collections::HashMap::new(),
+        };
+        let req = ImageRequest {
+            model: None,
+            prompt: "A cat".into(),
+            size: None,
+            quality: None,
+            style: None,
+            n: 1,
+        };
+        let err = adapter.generate_image(&config, &req).await.unwrap_err();
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(
+                    message.contains("stability"),
+                    "names the adapter: {message}"
+                );
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stability_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = StabilityAdapter::new().expect("a stability adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
         );
     }
 }

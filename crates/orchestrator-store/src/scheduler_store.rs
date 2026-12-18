@@ -5,9 +5,17 @@
 use chrono::{DateTime, Duration, Utc};
 use orchestrator_core::graph::Graph;
 use orchestrator_core::ids::RunId;
-use orchestrator_core::{OrchestratorError, RunStatus, ScheduledRun, SchedulerStore, WakeAttempt};
+use orchestrator_core::{
+    OrchestratorError, RunStatus, ScheduledRun, SchedulerStore, WakeAttempt, WakeReceiver,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+/// AG-8 #164: the in-memory hint channel's backlog. A subscriber that lags past this many
+/// hints coalesces them into one re-check (hints are lossy by contract — see
+/// [`WakeReceiver`]); the capacity only bounds how many hints a live subscriber can skip,
+/// never correctness.
+const WAKE_HINT_CAPACITY: usize = 1024;
 
 #[derive(Clone)]
 struct Row {
@@ -25,7 +33,7 @@ struct Row {
 }
 
 /// In-memory durable-scheduler store. `Clone` shares one Arc-backed map.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct InMemorySchedulerStore {
     rows: Arc<Mutex<HashMap<RunId, Row>>>,
     /// SP-OPS-1.4: runs currently being driven. In-process, but NOT vacuous — one
@@ -33,6 +41,19 @@ pub struct InMemorySchedulerStore {
     /// clone this store across tasks, so two concurrent drives of one run are reachable
     /// here exactly as they are across processes.
     driving: Arc<Mutex<std::collections::HashSet<RunId>>>,
+    /// AG-8 #164: the hint channel behind `SchedulerStore::subscribe`. The sender is cloned
+    /// with the store (like the Arc-backed maps), so every clone signals every subscriber.
+    wakes: tokio::sync::broadcast::Sender<()>,
+}
+
+impl Default for InMemorySchedulerStore {
+    fn default() -> Self {
+        Self {
+            rows: Arc::new(Mutex::new(HashMap::new())),
+            driving: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            wakes: tokio::sync::broadcast::channel(WAKE_HINT_CAPACITY).0,
+        }
+    }
 }
 
 /// The in-memory hold: removes its run from `driving` on release, and on drop, so a panicking
@@ -58,12 +79,43 @@ impl Drop for MemRunLock {
     }
 }
 
+/// The in-memory [`WakeReceiver`]: hints sent after the subscription are buffered up to
+/// [`WAKE_HINT_CAPACITY`]; a flood beyond that coalesces into ONE re-check. `changed` takes
+/// `&self`, so the receiver is internally mutable behind a tokio `Mutex` (the async-aware one —
+/// `recv` borrows `&mut`, and a `std` mutex held across that await would trip the
+/// await-holding-lock lint).
+struct MemWakeReceiver {
+    rx: tokio::sync::Mutex<tokio::sync::broadcast::Receiver<()>>,
+}
+
+#[async_trait::async_trait]
+impl WakeReceiver for MemWakeReceiver {
+    async fn changed(&self) -> Result<(), OrchestratorError> {
+        match self.rx.lock().await.recv().await {
+            Ok(()) => Ok(()),
+            // The subscriber lagged: the missed hints collapse into this one re-check.
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Ok(()),
+            // Every sender dropped (the store itself): never signal again — the poll fallback
+            // owns liveness from here, rather than spinning on an immediately-resolving hint.
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+    }
+}
+
 impl InMemorySchedulerStore {
     pub fn new() -> Self {
         Self::default()
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RunId, Row>> {
         self.rows.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Signal every subscriber that a row became claimable. Fails (silently) when no receiver
+    /// exists — the common case — so this never errors a state transition.
+    fn hint(&self) {
+        let _ = self.wakes.send(());
     }
     fn observe(run: RunId, r: &Row) -> ScheduledRun {
         ScheduledRun {
@@ -126,6 +178,63 @@ impl SchedulerStore for InMemorySchedulerStore {
         Ok(())
     }
 
+    /// AG-8 #162: the detached mirror — same loudness, but `Pending` (a queued
+    /// row, never in-flight), due at the enqueue `now`, and zero attempts (no
+    /// drive has happened yet — the first claim's `begin_wake_attempt` is the
+    /// run's first attempt).
+    async fn enqueue_pending(
+        &self,
+        run: RunId,
+        graph: &Graph,
+        now: DateTime<Utc>,
+    ) -> Result<(), OrchestratorError> {
+        let mut m = self.lock();
+        if m.contains_key(&run) {
+            return Err(OrchestratorError::Store(format!(
+                "duplicate submit for run {run:?}"
+            )));
+        }
+        m.insert(
+            run,
+            Row {
+                graph: graph.clone(),
+                status: RunStatus::Pending,
+                next_wake: Some(now),
+                claimed_at: None,
+                reason: None,
+                updated_at: now,
+                attempts: 0,
+                last_wake_error: None,
+            },
+        );
+        drop(m);
+        // AG-8 #164: a fresh Pending row is due at `now` — hint immediately so a
+        // hint-driven driver does not wait out its poll interval to drive it.
+        self.hint();
+        Ok(())
+    }
+
+    /// AG-8 #164: the in-memory hint channel — every claimable transition hints (below).
+    fn subscribe(&self) -> Box<dyn WakeReceiver> {
+        Box::new(MemWakeReceiver {
+            rx: tokio::sync::Mutex::new(self.wakes.subscribe()),
+        })
+    }
+
+    /// AG-8 #165: bump `claimed_at` (and `updated_at` — it is a row change; the prune-age
+    /// stamp now measures from the last activity, as the module's parity note below says).
+    /// Conditional on `waking`, like every other transition.
+    async fn renew_lease(&self, run: RunId, now: DateTime<Utc>) -> Result<(), OrchestratorError> {
+        let mut m = self.lock();
+        if let Some(r) = m.get_mut(&run)
+            && r.status == RunStatus::Waking
+        {
+            r.claimed_at = Some(now);
+            r.updated_at = now;
+        }
+        Ok(())
+    }
+
     async fn record_paused(
         &self,
         run: RunId,
@@ -133,6 +242,7 @@ impl SchedulerStore for InMemorySchedulerStore {
         reason: &str,
     ) -> Result<(), OrchestratorError> {
         let mut m = self.lock();
+        let armed = next_wake.is_some();
         if let Some(r) = m.get_mut(&run)
             && r.status == RunStatus::Waking
         {
@@ -143,6 +253,16 @@ impl SchedulerStore for InMemorySchedulerStore {
             // A drive that recorded a pause SUCCEEDED: the consecutive-failure count restarts.
             r.attempts = 0;
             r.last_wake_error = None;
+        } else {
+            // Not a waking row — no transition, so no hint (a hint for a no-op would only
+            // wake every driver to re-check a state that did not change).
+            return Ok(());
+        }
+        drop(m);
+        // AG-8 #164: a deadline-armed pause is a scheduled wake. A null-deadline pause arms
+        // nothing — its wake is `force_wake` (which hints), so it signals nothing here.
+        if armed {
+            self.hint();
         }
         Ok(())
     }
@@ -179,12 +299,16 @@ impl SchedulerStore for InMemorySchedulerStore {
             }
             let due_paused =
                 r.status == RunStatus::Paused && r.next_wake.map(|w| w <= now).unwrap_or(false);
+            // AG-8 #162: a queued detached row is due when its `next_wake` arrives
+            // (enqueue stamps it `now`, so it is claimable from birth).
+            let due_pending =
+                r.status == RunStatus::Pending && r.next_wake.map(|w| w <= now).unwrap_or(true);
             // AG-3: on a `waking` row `next_wake` is the retry deadline `begin_wake_attempt`
             // armed — a lost drive is reclaimed only past BOTH its lease and its backoff.
             let stale_waking = r.status == RunStatus::Waking
                 && r.claimed_at.map(|c| now - c > lease).unwrap_or(false)
                 && r.next_wake.map(|w| w <= now).unwrap_or(true);
-            if due_paused || stale_waking {
+            if due_paused || due_pending || stale_waking {
                 r.status = RunStatus::Waking;
                 r.claimed_at = Some(now);
                 r.updated_at = now;
@@ -221,7 +345,7 @@ impl SchedulerStore for InMemorySchedulerStore {
         error: &str,
     ) -> Result<(), OrchestratorError> {
         let mut m = self.lock();
-        if let Some(r) = m.get_mut(&run)
+        let transitioned = if let Some(r) = m.get_mut(&run)
             && r.status == RunStatus::Waking
         {
             r.status = RunStatus::Paused;
@@ -229,6 +353,14 @@ impl SchedulerStore for InMemorySchedulerStore {
             r.claimed_at = None;
             r.reason = Some(error.to_string());
             r.last_wake_error = Some(error.to_string());
+            true
+        } else {
+            false
+        };
+        drop(m);
+        // AG-8 #164: a backed-off retry is a scheduled wake (at `retry_at`).
+        if transitioned {
+            self.hint();
         }
         Ok(())
     }
@@ -259,10 +391,18 @@ impl SchedulerStore for InMemorySchedulerStore {
 
     async fn force_wake(&self, run: RunId, now: DateTime<Utc>) -> Result<(), OrchestratorError> {
         let mut m = self.lock();
-        if let Some(r) = m.get_mut(&run)
+        let transitioned = if let Some(r) = m.get_mut(&run)
             && r.status == RunStatus::Paused
         {
             r.next_wake = Some(now);
+            true
+        } else {
+            false
+        };
+        drop(m);
+        // AG-8 #164: an operator's "wake now" is the most urgent hint there is.
+        if transitioned {
+            self.hint();
         }
         Ok(())
     }
@@ -287,13 +427,13 @@ impl SchedulerStore for InMemorySchedulerStore {
 /// the set that is ever considered — so no age, and no future status added to the enum,
 /// makes a live run eligible.
 ///
-/// PARITY NOTE: this store stamps `updated_at` only at `enqueue`/`claim_due` — its transition
-/// methods take no `now` and cannot read a clock — whereas torii's `PgSchedulerStore` sets
-/// `updated_at = now()` on every transition. So an in-memory row's age is measured from its
-/// last enqueue/claim rather than from the moment it went terminal, which can make it
-/// eligible slightly sooner. That gap is confined to the non-durable reference store (torii
-/// only ever prunes Postgres) and cannot affect the safety property, which is keyed on status
-/// alone.
+/// PARITY NOTE: this store stamps `updated_at` at `enqueue`/`claim_due`/`renew_lease` (AG-8
+/// #165 — a renewal IS a row change) — its OTHER transition methods take no `now` and cannot
+/// read a clock — whereas torii's `PgSchedulerStore` sets `updated_at = now()` on every
+/// transition. So an in-memory row's age is measured from its last enqueue/claim/renewal
+/// rather than from the moment it went terminal, which can make it eligible slightly sooner.
+/// That gap is confined to the non-durable reference store (torii only ever prunes Postgres)
+/// and cannot affect the safety property, which is keyed on status alone.
 fn prunable(r: &Row, before: DateTime<Utc>) -> bool {
     r.status.is_terminal() && r.updated_at < before
 }
@@ -333,6 +473,42 @@ mod tests {
             s.status(a).await.unwrap().unwrap().status,
             RunStatus::Waking,
             "claim flips to waking"
+        );
+    }
+
+    /// AG-8 #162: `enqueue_pending` lands a real Pending row (never a drive),
+    /// and `claim_due` picks it up once its `next_wake` has arrived.
+    #[tokio::test]
+    async fn enqueue_pending_lands_pending_and_claims_when_due() {
+        let s = InMemorySchedulerStore::new();
+        let (a, b) = (run(), run());
+        s.enqueue_pending(a, &g(), t(0)).await.unwrap();
+        s.enqueue_pending(b, &g(), t(0)).await.unwrap();
+        assert_eq!(
+            s.status(a).await.unwrap().unwrap().status,
+            RunStatus::Pending,
+            "a detached enqueue lands Pending, not Waking"
+        );
+        // Enqueue stamped next_wake = now, so both rows are due immediately — but a
+        // LATER enqueue isn't claimed before its own wake time.
+        let due = s.claim_due(t(0), lease(), 10).await.unwrap();
+        assert_eq!(due.len(), 2, "both pending rows are claimed when due");
+        assert_eq!(
+            s.status(a).await.unwrap().unwrap().status,
+            RunStatus::Waking,
+            "the claim flips a pending row to waking"
+        );
+        let _ = b;
+    }
+
+    #[tokio::test]
+    async fn enqueue_pending_is_a_loud_duplicate_like_enqueue() {
+        let s = InMemorySchedulerStore::new();
+        let a = run();
+        s.enqueue_pending(a, &g(), t(0)).await.unwrap();
+        assert!(
+            s.enqueue_pending(a, &g(), t(0)).await.is_err(),
+            "a second enqueue of the same run is loud"
         );
     }
 
@@ -394,9 +570,9 @@ mod tests {
 
     // ---- SP-DATA-4.1 #7: retention pruning -------------------------------------------
     //
-    // `updated_at` in THIS store is stamped at `enqueue`/`claim_due` only (its transition
-    // methods take no `now`), so these tests age a row by enqueuing it at `t(0)` and then
-    // pruning with a cutoff decades later — see `prune_terminal`'s impl comment.
+    // `updated_at` in THIS store is stamped at `enqueue`/`claim_due`/`renew_lease` only (its
+    // other transition methods take no `now`), so these tests age a row by enqueuing it at
+    // `t(0)` and then pruning with a cutoff decades later — see `prune_terminal`'s impl comment.
 
     /// A cutoff so far past every row's `updated_at` that age can never be the reason a
     /// row survives — ~31 years after `t(0)`. The safety tests below rely on this: if a
@@ -540,6 +716,132 @@ mod tests {
             s.status(a).await.unwrap().unwrap().status,
             RunStatus::Cancelled,
             "cancel wins; the row is not resurrected"
+        );
+    }
+
+    /// AG-8 #164: every transition that makes a row claimable signals the
+    /// subscribers, so a hint-driven driver wakes promptly instead of polling
+    /// to the next deadline.
+    #[tokio::test]
+    async fn a_claimable_transition_signals_subscribers() {
+        let s = InMemorySchedulerStore::new();
+        let hint = s.subscribe();
+        let timeout = std::time::Duration::from_secs(5);
+
+        // enqueue_pending lands due-immediately.
+        s.enqueue_pending(run(), &g(), t(0)).await.unwrap();
+        tokio::time::timeout(timeout, hint.changed())
+            .await
+            .expect("a hint follows enqueue_pending")
+            .expect("the hint resolves");
+
+        // record_paused with a deadline arms a wake.
+        let a = run();
+        s.enqueue(a, &g(), t(0)).await.unwrap();
+        s.record_paused(a, Some(t(10)), "gated").await.unwrap();
+        tokio::time::timeout(timeout, hint.changed())
+            .await
+            .expect("a hint follows record_paused")
+            .expect("the hint resolves");
+
+        // record_wake_failed backs off to a deadline.
+        let b = run();
+        s.enqueue(b, &g(), t(0)).await.unwrap();
+        s.record_wake_failed(b, t(20), "boom").await.unwrap();
+        tokio::time::timeout(timeout, hint.changed())
+            .await
+            .expect("a hint follows record_wake_failed")
+            .expect("the hint resolves");
+
+        // force_wake makes a null-deadline pause claimable.
+        let c = run();
+        s.enqueue(c, &g(), t(0)).await.unwrap();
+        s.record_paused(c, None, "in-doubt").await.unwrap();
+        s.force_wake(c, t(30)).await.unwrap();
+        tokio::time::timeout(timeout, hint.changed())
+            .await
+            .expect("a hint follows force_wake")
+            .expect("the hint resolves");
+    }
+
+    /// A null-deadline pause arms no wake, so it signals nothing — the poll
+    /// fallback and `force_wake` own that class.
+    #[tokio::test]
+    async fn a_null_deadline_pause_signals_nothing() {
+        let s = InMemorySchedulerStore::new();
+        let hint = s.subscribe();
+        let a = run();
+        s.enqueue(a, &g(), t(0)).await.unwrap();
+        s.record_paused(a, None, "in-doubt").await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), hint.changed())
+                .await
+                .is_err(),
+            "no hint is signalled for a null-deadline pause"
+        );
+    }
+
+    /// A subscriber that lags far behind collapses the backlog into one
+    /// re-check instead of panicking or replaying every hint.
+    #[tokio::test]
+    async fn a_lagging_subscriber_gets_one_collapsed_hint() {
+        let s = InMemorySchedulerStore::new();
+        let hint = s.subscribe();
+        for _ in 0..1100 {
+            s.enqueue_pending(run(), &g(), t(0)).await.unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), hint.changed())
+            .await
+            .expect("a collapsed hint follows a hint flood")
+            .expect("the hint resolves");
+    }
+
+    /// AG-8 #165: renewing a waking row pushes the stale-lease reclaim out to the renewed
+    /// deadline — the live-but-slow drive is not reclaimed mid-drive.
+    #[tokio::test]
+    async fn renew_lease_pushes_the_reclaim_past_the_renewed_deadline() {
+        let s = InMemorySchedulerStore::new();
+        let a = run();
+        s.enqueue(a, &g(), t(0)).await.unwrap(); // waking, claimed_at = t(0), lease 60s
+        s.renew_lease(a, t(59)).await.unwrap(); // claimed_at = t(59)
+        assert!(
+            s.claim_due(t(61), lease(), 100).await.unwrap().is_empty(),
+            "the renewed row is not reclaimed one second past its ORIGINAL deadline"
+        );
+        let due = s.claim_due(t(120), lease(), 100).await.unwrap();
+        assert_eq!(
+            due.len(),
+            1,
+            "once the RENEWED lease has lapsed, the row is reclaimable again"
+        );
+        assert_eq!(due[0].0, a);
+    }
+
+    /// Renewal is conditional on `waking`, like every other transition: unknown and paused
+    /// rows are a no-op (`Ok`), never an error and never a status change.
+    #[tokio::test]
+    async fn renew_lease_is_conditional_on_waking() {
+        let s = InMemorySchedulerStore::new();
+        let unknown = run();
+        s.renew_lease(unknown, t(10)).await.unwrap();
+        assert!(
+            s.status(unknown).await.unwrap().is_none(),
+            "renewing an unknown run creates nothing"
+        );
+        let a = run();
+        s.enqueue(a, &g(), t(0)).await.unwrap();
+        s.record_paused(a, Some(t(10)), "gated").await.unwrap();
+        s.renew_lease(a, t(20)).await.unwrap();
+        assert_eq!(
+            s.status(a).await.unwrap().unwrap().status,
+            RunStatus::Paused,
+            "renewing a paused row does not wake it"
+        );
+        let due = s.claim_due(t(11), lease(), 100).await.unwrap();
+        assert_eq!(
+            due.len(),
+            1,
+            "a paused row's own deadline still fires after a renewal no-op"
         );
     }
 }

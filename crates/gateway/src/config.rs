@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::types::config::{
     ConstraintsConfig, FallbackChainConfig, GatewayConfig, ModelConfig, RouterConfig,
+    TierConstraints,
 };
 use crate::types::error::GatewayError;
 
@@ -159,6 +160,68 @@ pub(crate) fn validate_config(config: &GatewayConfig) -> Result<(), GatewayError
     }
 }
 
+/// Does this constraint catalog actually declare any limits? A tier that is
+/// present but empty (no `quota`, no per-capability entries) enforces
+/// nothing, so it must not force a store.
+fn constraints_have_limits(constraints: &ConstraintsConfig) -> bool {
+    fn tier_has_limits(tier: &TierConstraints) -> bool {
+        !tier.quota.is_empty() || tier.per_capability.values().any(|v| !v.is_empty())
+    }
+    constraints.tiers.values().any(tier_has_limits)
+        || constraints.default.as_ref().is_some_and(tier_has_limits)
+}
+
+/// The quota/store tie (gh#198): quota limits WITHOUT a store fail open —
+/// the declared hard cap never engages — so the checked construction paths
+/// refuse the pairing. No limits at all stays legal without a store (the
+/// common store-less configuration). Checked ONLY where the store is known:
+/// [`Gateway::try_new_with_store`](crate::engine::Gateway::try_new_with_store).
+/// `Gateway::new` / `try_new` / `update_config` stay unchecked by documented
+/// design (they never see the store), and there `reserve_quota` fails
+/// closed at request time instead.
+pub(crate) fn validate_quota_store_pair(
+    constraints: &ConstraintsConfig,
+    store: Option<&dyn crate::store::GatewayStore>,
+) -> Result<(), GatewayError> {
+    if store.is_none() && constraints_have_limits(constraints) {
+        return Err(GatewayError::InvalidConfig(
+            "quota constraints are configured but no GatewayStore will be attached — a hard \
+             limit with nothing to enforce it against fails open silently; attach a store \
+             (with_store / try_new_with_store) or remove the limits"
+                .to_string(),
+        ));
+    }
+    // gh#241 S12: a DOLLAR limit also needs a store that holds — the
+    // soft check read-then-compares, so concurrent calls jointly
+    // overshoot it. Refused here at the checked build site; the
+    // request-time twin is `preflight_limits`.
+    if let Some(store) = store
+        && !store.enforces_hard_caps()
+        && constraints_have_dollar_limits(constraints)
+    {
+        return Err(GatewayError::InvalidConfig(
+            "a dollar (CostUsdMillis) quota limit requires a store that holds \
+             reservations atomically — this GatewayStore does not; attach a holding \
+             store or remove the dollar limits"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether any configured limit is dollar-denominated (gh#241 S12).
+fn constraints_have_dollar_limits(constraints: &ConstraintsConfig) -> bool {
+    fn tier_has_dollar(tier: &TierConstraints) -> bool {
+        let any_dollar = |ls: &[crate::types::config::QuotaLimit]| {
+            ls.iter()
+                .any(|l| l.unit == crate::types::config::MeterUnit::CostUsdMillis)
+        };
+        any_dollar(&tier.quota) || tier.per_capability.values().any(|v| any_dollar(v))
+    }
+    constraints.tiers.values().any(tier_has_dollar)
+        || constraints.default.as_ref().is_some_and(tier_has_dollar)
+}
+
 /// Fluent builder for constructing and validating a [`GatewayConfig`].
 pub struct GatewayBuilder {
     routers: HashMap<String, RouterConfig>,
@@ -254,6 +317,7 @@ mod tests {
 
     fn ollama_router() -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: "http://localhost:11434".to_string(),
             api_key_env: None,
             api_key: None,
@@ -299,6 +363,7 @@ mod tests {
                 },
             )]),
             default: None,
+            require_auth: false,
         };
         let config = GatewayBuilder::new()
             .add_router("ollama", ollama_router())
@@ -514,6 +579,7 @@ mod tests {
             output_per_1k: 0.004,
             per_request: Some(0.0),
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         });
 
         let mut config = GatewayBuilder::new()
@@ -532,6 +598,7 @@ mod tests {
             output_per_1k: 0.004,
             per_request: None,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         });
 
         match validate_config(&config) {

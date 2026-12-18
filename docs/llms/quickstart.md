@@ -6,7 +6,7 @@ in the environment.
 ## Dependencies
 
 ```toml
-gateway = { package = "sensei-gateway", git = "https://github.com/sensei-hq/gateway", tag = "v0.15.0" }
+gateway = { package = "sensei-gateway", git = "https://github.com/sensei-hq/gateway", tag = "v0.17.0" }
 tokio   = { version = "1", features = ["full"] }
 ```
 
@@ -27,6 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Config — one router (endpoint + credentials), one model.
     let config = GatewayBuilder::new()
         .add_router("openai", RouterConfig {
+            adapter: None, // adapter kind (defaults to the router id)
             url: "https://api.openai.com/v1".into(),
             api_key_env: Some("OPENAI_API_KEY".into()), // resolved from env at call time
             api_key: None,                              // or inject a literal key here
@@ -41,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             capabilities: vec![Capability::TextChat],
             context_window: 128_000,
             max_output_tokens: 4096,
-            pricing: None,                              // add ModelPricing to get cost figures
+            pricing: None,                              // unpriced ≠ free: set ModelPricing (even explicit zeros) to get cost figures; skipped under budgets/dollar caps otherwise
             family: None,                               // lineage for panel distinctness
             catalog: None,                              // free-tier terms + attribute tags
         })
@@ -79,6 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         consensus: None,        // not a consensus workflow request
         allow_fallback: true,   // walk the fallback chain on error
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,          // no per-request provider routing preferences
     };
 
@@ -103,6 +105,7 @@ let req = InferenceRequest {
     panel: None, consensus: None,
     allow_fallback: true,
     credentials: Default::default(),
+    credential_policy: Default::default(),
     routing: None,
 };
 let resp = gateway.execute(&req).await?;
@@ -141,6 +144,11 @@ call, raised before selection — never retried or fallen back), `Authentication
 `ProviderError`, `InputRejected` (this candidate cannot serve the request's input while its endpoint is healthy — it always falls back, is never retried and never counts toward the breaker), `BudgetExceeded`, `QuotaExceeded`, `AllAttemptsFailed { attempts_detail }`
 (carries every attempt's error). Prefer `Gateway::try_new(..)` over `new` to validate
 config up front.
+
+Quotas, per-caller caps and `require_auth` live in `constraints` (a governor over
+`AuthContext` on the request) — see [recipes](recipes.md);
+dollar limits need a store that holds reservations atomically
+(`enforces_hard_caps`), checked by `gateway::store_conformance`.
 
 Next: [configuration](configuration.md) for chains + pricing, [recipes](recipes.md)
 for streaming/cost/quotas.

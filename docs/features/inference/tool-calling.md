@@ -111,9 +111,21 @@ pub struct InferenceResponse {
     // ...
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<FinishReason>,
     // ...
 }
 ```
+
+`finish_reason` is the **normalised** finish reason for the turn (gh#202):
+`stop`, `length`, `tool_calls`, `content_filter`, or `other` — the same
+vocabulary the streaming path's terminal chunk carries, folded from each
+provider's native stop token. `None` means the provider reported no stop
+token (and old wire JSON without the field deserializes the same way). A
+`length` turn is a token-cap truncation, not a final answer: a non-streaming
+caller that finalises on empty `tool_calls` must check it, or it will present
+the partial text as a complete answer. The orchestrator's agent loop does —
+a `length`-terminated turn fails the node instead of completing.
 
 Empty when the model returned plain text. Per the field comment, the **caller is
 expected to dispatch each call and feed the results back** via a follow-up

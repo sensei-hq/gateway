@@ -10,6 +10,20 @@ fn default_true() -> bool {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RouterConfig {
+    /// Which wire implementation serves this router (gh#201): the adapter
+    /// kind the facade builds (`"openai"`, `"anthropic"`, `"openrouter"`,
+    /// …). `None` — and, in a config file, an absent key — means "the
+    /// router's own id", so configs authored before this field existed wire
+    /// exactly as before. Set it to share one adapter kind across several
+    /// router ids (`"groq"` and `"azure"` both with `adapter = "openai"`):
+    /// each router still registers its adapter under its own id, so each
+    /// keeps its own `url`/credentials while speaking the same wire.
+    /// Kinds whose adapter cannot register under a different id (every
+    /// fixed-id provider other than the OpenAI-compatible and System One
+    /// families) require the router id to equal the kind; the facade records
+    /// the mismatch in `BuildSkipped` instead of building it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
@@ -36,6 +50,13 @@ pub struct RouterConfig {
     /// (`cloud_providers::base::DEFAULT_TIMEOUT_SECS`, 120s) — every client
     /// is bounded; there is no unbounded path (gh#99).
     ///
+    /// Dual semantics (gh#194): on unary paths this is a **total deadline**
+    /// for the whole request. On streaming paths the same value is reused
+    /// as a **connect deadline**, a **time-to-first-byte bound**, and an
+    /// **inter-chunk idle bound** — so a stream that keeps producing
+    /// chunks outlives any total timeout, while a wedged or stalled stream
+    /// still ends with `GatewayError::Timeout`.
+    ///
     /// For mixed deadlines on one router, put the deadline on the request:
     /// `InferenceRequest::timeout_ms` (gh#96) bounds each candidate attempt
     /// with `tokio::time::timeout` and does not touch this config knob.
@@ -53,6 +74,7 @@ pub struct RouterConfig {
 impl std::fmt::Debug for RouterConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RouterConfig")
+            .field("adapter", &self.adapter)
             .field("url", &self.url)
             .field("api_key_env", &self.api_key_env)
             .field("api_key", &self.api_key.as_ref().map(|_| "***"))
@@ -104,12 +126,16 @@ pub struct ModelPricing {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_request: Option<f64>,
     /// Optional USD per 1,000 CACHED input tokens (prompt caching / prefix
-    /// cache). Considered (gh#107) but currently unused: `TokenUsage` reports
-    /// no cache-token count and providers do not consistently separate it, so
-    /// there is nothing to price yet. Carried so the config can be written
-    /// today and priced once usage reporting catches up.
+    /// cache). `Cost::from_usage_with_fee_and_cached` prices the cached-read
+    /// portion of `TokenUsage` at this rate when set; when `None`, cached
+    /// reads bill at the full input rate (gh#203 — before this, the field
+    /// existed in config but nothing reported cache tokens to price).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_per_1k: Option<f64>,
+    /// Optional USD per 1,000 cache-write tokens (#241 S3d). When `None`,
+    /// cache writes bill at the full input rate; when `Some`, at this rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_1k: Option<f64>,
 }
 
 /// Deserialization shadow for [`ModelPricing`], so [`ModelPricing::validate`]
@@ -124,6 +150,8 @@ struct ModelPricingRaw {
     per_request: Option<f64>,
     #[serde(default)]
     cached_input_per_1k: Option<f64>,
+    #[serde(default)]
+    cache_write_per_1k: Option<f64>,
 }
 
 impl TryFrom<ModelPricingRaw> for ModelPricing {
@@ -134,6 +162,7 @@ impl TryFrom<ModelPricingRaw> for ModelPricing {
             output_per_1k: raw.output_per_1k,
             per_request: raw.per_request,
             cached_input_per_1k: raw.cached_input_per_1k,
+            cache_write_per_1k: raw.cache_write_per_1k,
         };
         p.validate()?;
         Ok(p)
@@ -175,7 +204,21 @@ impl ModelPricing {
         if let Some(cached) = self.cached_input_per_1k {
             check("cached_input_per_1k", cached)?;
         }
+        if let Some(write) = self.cache_write_per_1k {
+            check("cache_write_per_1k", write)?;
+        }
         Ok(())
+    }
+
+    /// True when no token-denominated rate is non-zero (`input_per_1k`,
+    /// `output_per_1k`, `cached_input_per_1k`, and `cache_write_per_1k`
+    /// when set). The cost is then the flat `per_request` fee and needs
+    /// no usage.
+    pub fn is_flat(&self) -> bool {
+        self.input_per_1k == 0.0
+            && self.output_per_1k == 0.0
+            && self.cached_input_per_1k.is_none_or(|rate| rate == 0.0)
+            && self.cache_write_per_1k.is_none_or(|rate| rate == 0.0)
     }
 }
 
@@ -503,6 +546,16 @@ pub struct ConstraintsConfig {
     /// Applied when a request carries no tier, or a tier absent from `tiers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<TierConstraints>,
+    /// Require an `AuthContext` on every call (gh#241 S17): when set,
+    /// an anonymous request is refused (`InvalidRequest`) before any
+    /// provider call. Defaults off; the flag requires identity, not a
+    /// cap — an identified call with no limits still serves.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_auth: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -534,6 +587,7 @@ mod tests {
     #[test]
     fn router_config_debug_redacts_api_key() {
         let cfg = RouterConfig {
+            adapter: None,
             url: "https://x".into(),
             api_key_env: None,
             api_key: Some("sk-super-secret".into()),
@@ -556,6 +610,7 @@ mod tests {
     #[test]
     fn router_config_serde_roundtrip() {
         let config = RouterConfig {
+            adapter: None,
             url: "https://api.openai.com/v1".to_string(),
             api_key_env: Some("OPENAI_API_KEY".to_string()),
             api_key: None,
@@ -566,6 +621,12 @@ mod tests {
         };
 
         let json = serde_json::to_string(&config).unwrap();
+        // gh#201: `None` serializes absent, so a config without the field is
+        // byte-identical before and after deserialization.
+        assert!(
+            !json.contains("\"adapter\":"),
+            "a None adapter must be omitted: {json}"
+        );
         let deserialized: RouterConfig = serde_json::from_str(&json).unwrap();
 
         assert_eq!(deserialized.url, "https://api.openai.com/v1");
@@ -573,6 +634,33 @@ mod tests {
         assert!(deserialized.enabled);
         assert_eq!(deserialized.timeout_ms, Some(30000));
         assert_eq!(deserialized.headers.get("X-Custom").unwrap(), "value");
+        assert!(deserialized.adapter.is_none());
+    }
+
+    #[test]
+    fn router_config_adapter_kind_roundtrips() {
+        // gh#201: an explicit adapter kind — the second-router-per-kind case —
+        // serializes and deserializes faithfully.
+        let config = RouterConfig {
+            adapter: Some("openai".to_string()),
+            url: "https://api.groq.com/openai/v1".to_string(),
+            api_key_env: None,
+            api_key: None,
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: None,
+            headers: HashMap::new(),
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"adapter\":\"openai\""), "{json}");
+        let deserialized: RouterConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.adapter, Some("openai".to_string()));
+
+        // And in a config file: an absent key deserializes to None (the
+        // facade then treats the router id as the kind).
+        let legacy: RouterConfig =
+            serde_json::from_str(r#"{"url": "https://api.example.com"}"#).unwrap();
+        assert!(legacy.adapter.is_none());
     }
 
     #[test]
@@ -655,6 +743,7 @@ mod tests {
                 output_per_1k: 0.015,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }),
             catalog: None,
             supports_structured_output: true,
@@ -726,6 +815,7 @@ mod tests {
     #[test]
     fn router_config_api_key_field_serializes() {
         let config = RouterConfig {
+            adapter: None,
             url: "https://api.example.com".to_string(),
             api_key_env: None,
             api_key: Some("sk-literal".to_string()),
@@ -744,6 +834,7 @@ mod tests {
     #[test]
     fn router_config_omits_api_key_when_none() {
         let config = RouterConfig {
+            adapter: None,
             url: "https://api.example.com".to_string(),
             api_key_env: Some("X_KEY".to_string()),
             api_key: None,
@@ -876,6 +967,7 @@ mod tests {
             constraints: ConstraintsConfig {
                 tiers,
                 default: None,
+                require_auth: false,
             },
             ..Default::default()
         };
@@ -899,6 +991,7 @@ mod tests {
             output_per_1k: output,
             per_request,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         }
     }
 
@@ -996,11 +1089,34 @@ mod tests {
             output_per_1k: 0.004,
             per_request: None,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         };
         assert!(
             bad.validate().is_err(),
             "the rule, not the format, must reject an infinity"
         );
+    }
+
+    #[test]
+    fn pricing_is_flat_only_when_every_token_rate_is_zero() {
+        assert!(pricing(0.0, 0.0, Some(0.04)).is_flat());
+        assert!(
+            pricing(0.0, 0.0, None).is_flat(),
+            "an explicit zero is a flat fee of nothing"
+        );
+        assert!(!pricing(0.0008, 0.0, Some(0.04)).is_flat());
+        assert!(!pricing(0.0, 0.004, None).is_flat());
+
+        let cached = |rate: f64| ModelPricing {
+            cached_input_per_1k: Some(rate),
+            cache_write_per_1k: None,
+            ..pricing(0.0, 0.0, Some(0.04))
+        };
+        assert!(
+            !cached(0.0001).is_flat(),
+            "a cached-read rate is a token rate"
+        );
+        assert!(cached(0.0).is_flat());
     }
 
     /// Serialization is UNCHANGED — a valid pricing round-trips byte-identically.
@@ -1011,11 +1127,61 @@ mod tests {
             output_per_1k: 0.004,
             per_request: Some(0.01),
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         };
         let json = serde_json::to_string(&p).unwrap();
         let back: ModelPricing = serde_json::from_str(&json).unwrap();
         assert_eq!(back.input_per_1k, p.input_per_1k);
         assert_eq!(back.output_per_1k, p.output_per_1k);
         assert_eq!(back.per_request, p.per_request);
+    }
+
+    #[test]
+    fn require_auth_defaults_off_and_old_configs_load() {
+        // gh#241 S17: an old payload without the field loads as off.
+        let old: ConstraintsConfig =
+            serde_json::from_str(r#"{"tiers":{},"default":null}"#).unwrap();
+        assert!(!old.require_auth);
+        let absent: ConstraintsConfig = serde_json::from_str(r#"{"tiers":{}}"#).unwrap();
+        assert!(!absent.require_auth);
+        let on: ConstraintsConfig =
+            serde_json::from_str(r#"{"tiers":{},"require_auth":true}"#).unwrap();
+        assert!(on.require_auth);
+        // Off serialises by omission (byte-identical legacy shape).
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("require_auth"), "{json}");
+    }
+
+    #[test]
+    fn a_cache_write_rate_round_trips_and_is_validated() {
+        let mut p = pricing(0.010, 0.030, Some(0.0));
+        p.cache_write_per_1k = Some(0.0125);
+        let back: ModelPricing = serde_json::to_value(&p)
+            .and_then(serde_json::from_value)
+            .expect("cache-write rate round-trips");
+        assert_eq!(back.cache_write_per_1k, Some(0.0125));
+        assert!(back.validate().is_ok());
+
+        p.cache_write_per_1k = Some(-0.001);
+        let err = p
+            .validate()
+            .expect_err("negative cache-write rate rejected");
+        assert!(err.to_string().contains("cache_write_per_1k"), "{err}");
+
+        p.cache_write_per_1k = Some(f64::NAN);
+        let err = p.validate().expect_err("NaN cache-write rate rejected");
+        assert!(err.to_string().contains("cache_write_per_1k"), "{err}");
+    }
+
+    #[test]
+    fn an_old_pricing_without_it_still_loads() {
+        let json = r#"{
+            "input_per_1k": 0.010,
+            "output_per_1k": 0.030,
+            "per_request": 0.0,
+            "currency": "USD"
+        }"#;
+        let p: ModelPricing = serde_json::from_str(json).expect("old pricing JSON loads");
+        assert_eq!(p.cache_write_per_1k, None);
     }
 }

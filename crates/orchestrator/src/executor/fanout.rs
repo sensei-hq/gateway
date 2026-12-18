@@ -524,6 +524,8 @@ impl Executor {
             input,
             gate,
             max_iters,
+            budget_micro_usd,
+            synthesis_reserve_micro_usd,
         } = &loop_node.kind
         else {
             unreachable!("run_loop is only dispatched for a Loop node");
@@ -539,85 +541,70 @@ impl Executor {
         }
 
         let mut current_input = input.clone();
+        // AG-8 #145: the loop's original input, carried (for Expand) into every
+        // iteration's planner input; never mutated.
+        let original_input = input.clone();
         let mut last_output = serde_json::Value::Null;
         let mut converged = false;
-        let mut ran = 0usize;
+        let mut iterations = 0usize;
+        // AG-8 #144: whether any iteration succeeded, and the failure of the
+        // immediately preceding iteration (`None` after a success). A loop whose
+        // iterations were ALL consumed by failures has no output worth
+        // completing with — it fails instead (no silent finalize).
+        let mut succeeded_any = false;
+        let mut pending_failure: Option<String> = None;
+        // AG-8 #143: the money backstop threshold (budget minus the synthesis
+        // reserve). A budgeted loop with no reserve runs to its full budget — the
+        // run-level money cap still guards the finalize turn itself.
+        let backstop = budget_micro_usd.map(|b| b - synthesis_reserve_micro_usd.unwrap_or(0));
+        let mut backstopped = false;
         for i in 0..*max_iters {
+            // AG-8 #143: the backstop check sits BEFORE any spend of this iteration,
+            // so the finalize turn after it always has the reserve's calls left. Seated
+            // here rather than after the gate means an iteration never half-runs: the
+            // trip decision is a pure read of the journaled spend, identical on resume.
+            if let Some(threshold) = backstop
+                && fold.money_spent() >= threshold
+            {
+                backstopped = true;
+                break;
+            }
+            // A slot that executes counts, including (AG-8 #144) a failed Expand
+            // iteration that replans: `iterations` is work consumed, not successes.
+            iterations += 1;
             let path = format!("{}/{}", loop_node.id.0, i);
-            let output_res: Result<serde_json::Value, String> = match body {
-                LoopBody::ModelCall { chain } => {
-                    match self
-                        .run_map_child_modelcall(run, &path, chain, &current_input, fold)
-                        .await
-                    {
-                        Ok(inner) => inner,
-                        // SP-DATA-5: a `ModelCall` body shares the Map child's pause
-                        // channel (`MapChildPaused`). Pause the Loop — exactly like an
-                        // `Agent` body's `AgentStep::Paused` below — rather than
-                        // letting it escape `?` as a FATAL error, which would abort the
-                        // whole run instead of leaving it resumable.
-                        Err(OrchestratorError::MapChildPaused { reason, .. }) => {
-                            return Ok(NodeExec::Paused { reason });
-                        }
-                        Err(fatal) => return Err(fatal),
-                    }
-                }
-                LoopBody::Agent(agent_ref) => match self
-                    .drive_agent(
-                        run,
-                        &NodeId(path.clone()),
-                        agent_ref,
-                        &current_input,
-                        &[],
-                        fold,
-                        None,
-                        false,
-                    )
-                    .await?
-                {
-                    AgentStep::Completed(o) => Ok(o),
-                    AgentStep::Failed(m) => Err(m),
-                    AgentStep::Paused(reason) => return Ok(NodeExec::Paused { reason }),
-                },
-                // A graph body: drive the authored graph fresh under `"{loop}/{i}"`
-                // (its inner nodes journal there); the `Completed` sink map is this
-                // iteration's output, a failure fails the Loop, a pause pauses it.
-                LoopBody::Subgraph(g) => {
-                    match self.drive_nested(run, "loop", &path, g, fold).await? {
-                        NodeExec::Completed(o) => Ok(o),
-                        NodeExec::Failed { message, .. } => Err(message),
-                        NodeExec::Paused { reason } => return Ok(NodeExec::Paused { reason }),
-                    }
-                }
-                // An Expand body: plan+execute a fresh graph under `"{loop}/{i}"` each
-                // iteration (shared `drive_expand_with` — resume/cap/journal), the
-                // `Completed` sink map is this iteration's output; a failure fails the
-                // Loop, a pause pauses it.
-                LoopBody::Expand { planner } => {
-                    match self
-                        .drive_expand_with(
-                            run,
-                            &NodeId(path.clone()),
-                            &current_input,
-                            planner,
-                            fold,
-                        )
-                        .await?
-                    {
-                        NodeExec::Completed(o) => Ok(o),
-                        NodeExec::Failed { message, .. } => Err(message),
-                        NodeExec::Paused { reason } => return Ok(NodeExec::Paused { reason }),
-                    }
-                }
+            // AG-8 #145: an Expand planner reads the carried state (original +
+            // latest progress + pending failure); every other body keeps the
+            // raw threaded value in `current_input`.
+            let body_input = if matches!(body, LoopBody::Expand { .. }) {
+                carried_state(&original_input, &last_output, &pending_failure)
+            } else {
+                current_input.clone()
             };
-            let output = match output_res {
-                Ok(o) => o,
-                Err(message) => {
+            let output = match self
+                .run_loop_body(run, &path, body, &body_input, fold)
+                .await?
+            {
+                LoopBodyOutcome::Output(o) => {
+                    succeeded_any = true;
+                    pending_failure = None;
+                    o
+                }
+                LoopBodyOutcome::Failed(message) => {
+                    // AG-8 #144: an Expand body's failed iteration REPLANS — the
+                    // planner runs again with the failure in its input, bounded by
+                    // this loop's own iterations — instead of failing the Loop.
+                    // Any other body has nothing to replan with and keeps failing
+                    // the Loop exactly as before.
+                    if matches!(body, LoopBody::Expand { .. }) {
+                        pending_failure = Some(message);
+                        continue;
+                    }
                     let msg = format!("loop {:?} failed at iteration {i}: {message}", loop_node.id);
                     return self.fail_loop(run, &loop_node.id, msg, fold).await;
                 }
+                LoopBodyOutcome::Paused(reason) => return Ok(NodeExec::Paused { reason }),
             };
-            ran = i + 1;
             last_output = output.clone();
             let stop = match gate {
                 GateSpec::Pure(g) => g.should_stop(&output),
@@ -645,6 +632,32 @@ impl Executor {
                         AgentStep::Paused(reason) => return Ok(NodeExec::Paused { reason }),
                     }
                 }
+                // AG-8 #139: the reasoning gate. Same drive at the same marked path as
+                // `GateSpec::Agent` — the turn is memoized there, so a resume replays
+                // the identical Stop/Continue decision — but the stop read is the
+                // stop marker in the reasoning text, not a pure predicate.
+                GateSpec::AgentReasoning { agent, stop_marker } => {
+                    let gate_path = NodeId(format!("{path}/__gate__"));
+                    match self
+                        .drive_agent(run, &gate_path, agent, &output, &[], fold, None, false)
+                        .await?
+                    {
+                        AgentStep::Completed(ans) => ans
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|t| t.contains(stop_marker.as_str())),
+                        // A gate-agent failure fails the Loop (like a body-iteration failure).
+                        AgentStep::Failed(m) => {
+                            let msg = format!(
+                                "loop {:?} gate agent failed at iteration {i}: {m}",
+                                loop_node.id
+                            );
+                            return self.fail_loop(run, &loop_node.id, msg, fold).await;
+                        }
+                        // A gate-agent pause (in-doubt Mutation / quota) pauses the Loop.
+                        AgentStep::Paused(reason) => return Ok(NodeExec::Paused { reason }),
+                    }
+                }
                 // SP-6 s4: a PERSON decides. Same reserved `"{loop}/{i}/__gate__"` path as
                 // the gate-agent above, but no agent is driven at all —
                 // `run_human_loop_gate` resolves no chain and never reaches the gateway, so
@@ -656,7 +669,7 @@ impl Executor {
                 // the question's `## Context`); the graph's `menu` is passed for the first
                 // ask only — every later drive resolves the decision against the JOURNALED
                 // copy. See `run_human_loop_gate`.
-                GateSpec::Human { agent, menu } => {
+                GateSpec::Human { agent, menu, .. } => {
                     let gate_path = NodeId(format!("{path}/__gate__"));
                     match self
                         .run_human_loop_gate(run, &gate_path, agent, menu, &output, fold)
@@ -692,6 +705,29 @@ impl Executor {
                         }
                     }
                 }
+                // AG-8 #140: a person names the stop condition for the WHOLE loop, once.
+                // Same machinery as the Human arm (step 0 failure, SLA, settlement,
+                // hooks) but the ask and decision live at the Loop node's own id, and the
+                // step's `stop` is re-evaluated against each iteration's output rather
+                // than being a fixed menu `stops`.
+                GateSpec::HumanOnce { agent, .. } => {
+                    match self
+                        .run_human_loop_gate_once(run, &loop_node.id, agent, &output, fold)
+                        .await?
+                    {
+                        LoopGateStep::Decided { stop } => stop,
+                        LoopGateStep::Failed(message) => {
+                            let msg = format!(
+                                "loop {:?} human gate failed at iteration {i}: {message}",
+                                loop_node.id
+                            );
+                            return self.fail_loop(run, &loop_node.id, msg, fold).await;
+                        }
+                        LoopGateStep::Paused(reason) => {
+                            return Ok(NodeExec::Paused { reason });
+                        }
+                    }
+                }
             };
             if stop {
                 converged = true;
@@ -704,8 +740,8 @@ impl Executor {
             // object instead would leave a ModelCall body with no `prompt` (an
             // empty request every iteration) — a silent no-op refine. A `Subgraph`
             // body does not thread (each iteration is a fresh re-run over `input`);
-            // an `Expand` body threads the whole output (its sink map) as the next
-            // planner input.
+            // an `Expand` body does not read `current_input` at all (AG-8 #145):
+            // its planner input is the carried state built at the call site.
             let text = output
                 .get("text")
                 .cloned()
@@ -718,8 +754,64 @@ impl Executor {
             };
         }
 
+        // AG-8 #143: the finalize — exactly one last body turn from whatever the
+        // loop accumulated, at the reserved `{loop}/finalize` path (memoized like
+        // every iteration, so a resume replays the identical synthesis). Only the
+        // backstop trips it: a gate convergence or a `max_iters` exit keeps today's
+        // tail (no extra dispatch, no extra spend). A finalize failure fails the
+        // Loop — it IS a body turn; a finalize pause pauses it.
+        if backstopped {
+            // The finalize turn is a body turn, so it reads the same input the
+            // next iteration would have (carried state for Expand, raw thread
+            // otherwise).
+            let finalize_input = if matches!(body, LoopBody::Expand { .. }) {
+                carried_state(&original_input, &last_output, &pending_failure)
+            } else {
+                current_input.clone()
+            };
+            last_output = match self
+                .run_loop_body(
+                    run,
+                    &format!("{}/finalize", loop_node.id.0),
+                    body,
+                    &finalize_input,
+                    fold,
+                )
+                .await?
+            {
+                LoopBodyOutcome::Output(o) => o,
+                LoopBodyOutcome::Failed(message) => {
+                    let msg = format!(
+                        "loop {:?} finalize failed after the budget backstop: {message}",
+                        loop_node.id
+                    );
+                    return self.fail_loop(run, &loop_node.id, msg, fold).await;
+                }
+                LoopBodyOutcome::Paused(reason) => return Ok(NodeExec::Paused { reason }),
+            };
+        }
+
+        // AG-8 #144: every iteration the loop ran failed (each replanned in turn
+        // and each failed again). Completing here would report a Null output the
+        // loop never produced — the Loop fails with the last failure instead.
+        // (A loop with ≥1 success still completes unconverged: partial progress is
+        // the loop's existing best-effort contract, and `converged` says so.) The
+        // backstop finalize above is the exception: it ran on demand, its output
+        // counts as the loop's product, so reaching here with `backstopped` means
+        // at least the finalize succeeded.
+        if !succeeded_any
+            && !backstopped
+            && let Some(message) = pending_failure
+        {
+            let msg = format!(
+                "loop {:?} failed after {iterations} failed iterations (last failure: {message})",
+                loop_node.id
+            );
+            return self.fail_loop(run, &loop_node.id, msg, fold).await;
+        }
+
         let out = serde_json::json!({
-            "iterations": ran,
+            "iterations": iterations,
             "converged": converged,
             "output": last_output,
         });
@@ -812,5 +904,117 @@ impl Executor {
             }
             Err(error) => Ok(Err(error.to_string())),
         }
+    }
+}
+
+/// The outcome of one loop-body turn — one iteration, or the AG-8 #143 finalize
+/// turn. Extracted from `run_loop` so the finalize can drive the exact same
+/// dispatch at the exact same semantics (`ModelCall` map-child pause channel,
+/// `Agent`/`Subgraph`/`Expand` resume/fail propagation); the caller alone decides
+/// what a failure or pause means at ITS position.
+enum LoopBodyOutcome {
+    Output(serde_json::Value),
+    Failed(String),
+    Paused(String),
+}
+
+/// AG-8 #145 — the carried state an `Expand` planner sees on each iteration:
+/// the loop's ORIGINAL input (which a raw refine thread drops after the first
+/// iteration), the latest successful output as progress, and the failure text
+/// when the immediately preceding iteration failed (AG-8 #144's replan
+/// context). All three ride every iteration so the planner's input shape is
+/// uniform; `previous_output` is `Null` before the first success and
+/// `last_failure` is `Null` when the previous slot succeeded.
+fn carried_state(
+    original_input: &serde_json::Value,
+    previous_output: &serde_json::Value,
+    last_failure: &Option<String>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "original_input": original_input,
+        "previous_output": previous_output,
+        "last_failure": last_failure.as_ref().map_or(serde_json::Value::Null, |f| serde_json::Value::String(f.clone())),
+    })
+}
+
+impl Executor {
+    async fn run_loop_body(
+        &self,
+        run: RunId,
+        path: &str,
+        body: &LoopBody,
+        input: &serde_json::Value,
+        fold: &Fold,
+    ) -> Result<LoopBodyOutcome, OrchestratorError> {
+        Ok(match body {
+            LoopBody::ModelCall { chain } => {
+                match self
+                    .run_map_child_modelcall(run, path, chain, input, fold)
+                    .await
+                {
+                    Ok(Ok(o)) => LoopBodyOutcome::Output(o),
+                    Ok(Err(message)) => LoopBodyOutcome::Failed(message),
+                    // SP-DATA-5: a `ModelCall` body shares the Map child's pause
+                    // channel (`MapChildPaused`). Pause the Loop — exactly like an
+                    // `Agent` body's `AgentStep::Paused` — rather than letting it
+                    // escape `?` as a FATAL error, which would abort the whole run
+                    // instead of leaving it resumable.
+                    Err(OrchestratorError::MapChildPaused { reason, .. }) => {
+                        LoopBodyOutcome::Paused(reason)
+                    }
+                    Err(fatal) => return Err(fatal),
+                }
+            }
+            LoopBody::Agent(agent_ref) => match self
+                .drive_agent(
+                    run,
+                    &NodeId(path.to_string()),
+                    agent_ref,
+                    input,
+                    &[],
+                    fold,
+                    None,
+                    false,
+                )
+                .await?
+            {
+                AgentStep::Completed(o) => LoopBodyOutcome::Output(o),
+                AgentStep::Failed(m) => LoopBodyOutcome::Failed(m),
+                AgentStep::Paused(reason) => LoopBodyOutcome::Paused(reason),
+            },
+            // A graph body: drive the authored graph fresh under `path` (its inner
+            // nodes journal there); the `Completed` sink map is the turn's
+            // output, a failure fails the Loop, a pause pauses it.
+            LoopBody::Subgraph(g) => match self.drive_nested(run, "loop", path, g, fold).await? {
+                NodeExec::Completed(o) => LoopBodyOutcome::Output(o),
+                NodeExec::Failed { message, .. } => LoopBodyOutcome::Failed(message),
+                NodeExec::Paused { reason } => LoopBodyOutcome::Paused(reason),
+            },
+            // An Expand body: plan+execute a fresh graph under `path` each turn
+            // (shared `drive_expand_with` — resume/cap/journal), the `Completed`
+            // sink map is the turn's output; a failure is returned as `Failed`
+            // (the Loop replans per AG-8 #144), a pause pauses it. AG-8 #146:
+            // on a journal-continuation drive the fresh plan is produced at the
+            // configured resume tier (the finalize turn too — it is a body turn).
+            LoopBody::Expand { planner } => match self
+                .drive_expand_with(
+                    run,
+                    &NodeId(path.to_string()),
+                    input,
+                    planner,
+                    fold,
+                    if self.resumed {
+                        self.resume_chain.as_deref()
+                    } else {
+                        None
+                    },
+                )
+                .await?
+            {
+                NodeExec::Completed(o) => LoopBodyOutcome::Output(o),
+                NodeExec::Failed { message, .. } => LoopBodyOutcome::Failed(message),
+                NodeExec::Paused { reason } => LoopBodyOutcome::Paused(reason),
+            },
+        })
     }
 }

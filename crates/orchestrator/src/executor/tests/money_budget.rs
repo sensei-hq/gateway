@@ -8,7 +8,8 @@
 
 use super::*;
 use crate::test_support::{
-    price_single_chain, price_single_chain_with_fee, price_single_chain_with_output_limit,
+    price_chain_with_second_model, price_single_chain, price_single_chain_with_fee,
+    price_single_chain_with_output_limit,
 };
 use orchestrator_core::{MoneyBudget, RunBudget};
 
@@ -266,6 +267,9 @@ async fn a_money_capped_map_fanout_dispatches_one_child_before_the_gate_fires() 
             input_tokens: 10,
             output_tokens: 100,
             total_tokens: 110,
+            cached_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
         }),
         std::time::Duration::from_millis(20),
     )
@@ -302,6 +306,9 @@ async fn the_react_turn_and_map_item_producers_journal_their_cost() {
         input_tokens: 10,
         output_tokens: 100,
         total_tokens: 110,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     };
     let with_usage = |mut r: kernel::types::io::ChatResponse| {
         r.usage = Some(usage.clone());
@@ -326,6 +333,7 @@ async fn the_react_turn_and_map_item_producers_journal_their_cost() {
                 agent: AgentRef("a".into()),
                 input: serde_json::json!("hi"),
                 phase: None,
+                approvers: None,
             },
             deps: vec![],
         }],
@@ -429,6 +437,7 @@ async fn spending_exactly_the_money_cap_stops_the_run_on_the_gate() {
                 money_budget: Some(MoneyBudget {
                     total_micro_usd: cap,
                 }),
+                issuer: None,
             },
         )
         .await
@@ -619,8 +628,12 @@ impl gateway::adapters::capability::ChatModel for RaisingMidDriveAdapter {
                 input_tokens: 10,
                 output_tokens: 100,
                 total_tokens: 110,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
             model: req.model.clone(),
+            finish_reason: None,
             degraded: false,
         })
     }
@@ -676,19 +689,26 @@ async fn a_money_cap_raised_into_an_uncapped_run_mid_drive_is_never_reported_ove
 
 /// MEDIUM (AG-12 review): the post-call `Uncosted` refusal is the only thing between a
 /// money-capped run and spend its ledger cannot see. Reached in memory through the
-/// unchecked `update_config`: a NEGATIVE input price prices the chain (so the pre-call
+/// unchecked `update_config`: a NEGATIVE output price prices the chain (so the pre-call
 /// `Unpriced` check passes) but makes the gateway's `actual_cost` total negative, which
 /// `content::cost_micro_usd` refuses to trust. The node fails closed and nothing reaches
 /// the money ledger.
+///
+/// The output side is the one that still reaches the provider: the clamp reads an output
+/// price at or below zero as "output is free", so nothing is refused before dispatch. A
+/// negative INPUT price never gets this far (gh#241, the test below).
 #[tokio::test]
 async fn an_uncosted_response_fails_the_node_under_a_money_cap() {
     let (gateway, calls) = metered_gateway(Some(kernel::types::cost::TokenUsage {
         input_tokens: 10,
         output_tokens: 100,
         total_tokens: 110,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     }))
     .await;
-    price_single_chain(&gateway, -10.0, OUT_PER_1K).await;
+    price_single_chain(&gateway, IN_PER_1K, -10.0).await;
     let journal = InMemoryJournal::new();
     let run = RunId(uuid::Uuid::new_v4());
     let out = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
@@ -715,6 +735,34 @@ async fn an_uncosted_response_fails_the_node_under_a_money_cap() {
         journaled_costs(&events, |_| true).is_empty(),
         "nothing uncosted is journaled as an effect"
     );
+    assert_eq!(crate::money_spend_of(&events), (0, Some(1_000_000)));
+}
+
+/// gh#241: an input price the ledger cannot trust is refused BEFORE the provider is
+/// called. A negative rate (reached in memory through the unchecked `update_config`) makes
+/// the call's reservation a negative micro-dollar figure. Rounded to 0 it reserved nothing
+/// and the call went out, to be refused as `Uncosted` only after the provider had served
+/// it. Rounded to `u64::MAX` the reservation exceeds any cap, so the run pauses on the
+/// floor with nothing dispatched and nothing spent.
+#[tokio::test]
+async fn an_untrustworthy_input_price_is_refused_before_dispatch_under_a_money_cap() {
+    let (gateway, calls) = metered_gateway(Some(priced_usage())).await;
+    price_single_chain(&gateway, -10.0, OUT_PER_1K).await;
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let out = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+        .run_with_budget(run, &chain_of(2), money(1_000_000))
+        .await
+        .expect("drives");
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "nothing may be dispatched at a price that is not a price"
+    );
+    let pause = out.paused.as_ref().expect("the reservation pauses the run");
+    assert_eq!(pause.node.0, "n1");
+    assert!(pause.reason.starts_with("budget: "), "{}", pause.reason);
+    assert!(out.failed.is_none(), "{out:?}");
+    let events = journal.load(run).await.unwrap();
     assert_eq!(crate::money_spend_of(&events), (0, Some(1_000_000)));
 }
 
@@ -769,6 +817,9 @@ fn priced_usage() -> kernel::types::cost::TokenUsage {
         input_tokens: 10,
         output_tokens: 100,
         total_tokens: 110,
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
     }
 }
 
@@ -877,4 +928,223 @@ async fn a_free_output_chain_still_refuses_a_call_whose_input_alone_exceeds_the_
     );
     let pause = out.paused.as_ref().expect("the floor pauses the run");
     assert!(pause.reason.starts_with("budget: "), "{}", pause.reason);
+}
+
+/// AG-8 #155: the money clamp prices at the SERVING model's output price, not
+/// the chain's worst case. Chain `[m (p1, $0.2/1k), m2 (p2, $0.4/1k)]`: p1
+/// serves, so the first call's `max_tokens` is the remaining dollars converted
+/// at 200 micro/token — double what the worst-case clamp (400) would allow.
+#[tokio::test]
+async fn the_money_clamp_prices_at_the_selected_candidate_not_the_worst_case() {
+    let (gateway, seen, ests) = window_watching_clamp_gateway(10, 100).await;
+    price_chain_with_second_model(&gateway, IN_PER_1K, OUT_PER_1K, 0.4).await;
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1");
+
+    let cap = 100_000;
+    exec.run_with_budget(run, &chain_of(1), money(cap))
+        .await
+        .expect("drives");
+
+    let est = u64::from(ests.lock().unwrap()[0]);
+    let affordable_selected = (cap - est * IN_MICRO) / OUT_MICRO;
+    let affordable_worst = (cap - est * IN_MICRO) / (OUT_MICRO * 2);
+    assert!(
+        affordable_selected > affordable_worst,
+        "fixture makes the two prices distinguishable"
+    );
+    assert!(affordable_selected < u64::from(FIXTURE_MAX_OUTPUT_TOKENS));
+    assert_eq!(
+        seen.lock().unwrap()[0],
+        Some(affordable_selected as u32),
+        "max_tokens converts remaining dollars at the SERVING model's price"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// gh#241 S8: streamed turns carry attribution; unpriced/unmetered parity
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_streamed_turn_on_an_unpriced_model_is_refused_uncosted_like_a_unary_one() {
+    let (gateway, calls) = metered_gateway(Some(priced_usage())).await;
+    // No pricing set: the chain is unpriced.
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+        .with_registry(tool_agent_registry())
+        .with_tools(calc_tools())
+        .with_agent_streaming(true);
+    let graph = Graph {
+        nodes: vec![agent_node("n1", "a", "hi")],
+    };
+    let out = exec
+        .run_with_budget(run, &graph, money(1_000_000))
+        .await
+        .expect("drives");
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        0,
+        "nothing is dispatched unmeasured"
+    );
+    let (_, error) = out.failed.as_ref().expect("the node fails closed");
+    assert!(error.contains("unpriced"), "{error}");
+}
+
+#[tokio::test]
+async fn a_streamed_turn_without_usage_is_refused_unmetered_like_a_unary_one() {
+    let (gateway, _calls) = metered_gateway(None).await;
+    price_single_chain(&gateway, IN_PER_1K, OUT_PER_1K).await;
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+        .with_registry(tool_agent_registry())
+        .with_tools(calc_tools())
+        .with_agent_streaming(true);
+    let graph = Graph {
+        nodes: vec![agent_node("n1", "a", "hi")],
+    };
+    let out = exec
+        .run_with_budget(run, &graph, money(1_000_000))
+        .await
+        .expect("drives");
+    let (_, error) = out
+        .failed
+        .as_ref()
+        .expect("an unmeasured streamed call fails closed");
+    assert!(error.contains("unmetered"), "{error}");
+}
+
+#[tokio::test]
+async fn a_streamed_turn_carries_its_attribution_and_itemized_cost() {
+    let (gateway, _calls) = metered_gateway(Some(priced_usage())).await;
+    price_single_chain(&gateway, IN_PER_1K, OUT_PER_1K).await;
+    let journal = InMemoryJournal::new();
+    let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1");
+    let run = RunId(uuid::Uuid::new_v4());
+    let node = NodeId("n1".into());
+    let request = gateway::types::request::InferenceRequest {
+        capability: gateway::types::capability::Capability::TextChat,
+        model: None,
+        router: None,
+        chain: Some("c".to_string()),
+        payload: gateway::types::request::Payload::Chat {
+            messages: vec![gateway::types::request::Message::text(
+                gateway::types::request::MessageRole::User,
+                "hi",
+            )],
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        },
+        budget: None,
+        auth: None,
+        panel: None,
+        consensus: None,
+        allow_fallback: true,
+        credentials: Default::default(),
+        credential_policy: Default::default(),
+        routing: None,
+        correlation_id: None,
+        timeout_ms: None,
+        session_id: None,
+        project_id: None,
+    };
+    let response = exec
+        .drain_stream(run, &node, 0, &request)
+        .await
+        .expect("drained");
+    let a = response
+        .attribution
+        .as_deref()
+        .expect("attribution carried");
+    assert_eq!(a.cost_basis, gateway::types::cost::CostBasis::Priced);
+    let actual = response.actual_cost.as_ref().expect("actual cost");
+    let attributed = a.cost.as_ref().expect("attributed cost");
+    assert_eq!(actual.total_cost, attributed.total_cost);
+    assert_eq!(actual.input_cost, attributed.input_cost);
+    assert_eq!(actual.output_cost, attributed.output_cost);
+    // 10 in @ $0.1/1k = $0.001; 100 out @ $0.2/1k = $0.020 — a real split.
+    assert!(
+        (actual.input_cost - 0.001).abs() < 1e-12,
+        "{}",
+        actual.input_cost
+    );
+    assert!(
+        (actual.output_cost - 0.020).abs() < 1e-12,
+        "{}",
+        actual.output_cost
+    );
+    let (ru, au) = (
+        response.usage.as_ref().expect("response usage"),
+        a.usage.as_ref().expect("attributed usage"),
+    );
+    assert_eq!(
+        (ru.input_tokens, ru.output_tokens, ru.total_tokens),
+        (au.input_tokens, au.output_tokens, au.total_tokens)
+    );
+}
+
+#[tokio::test]
+async fn a_streamed_turn_that_fails_at_setup_journals_the_attribution_it_was_told() {
+    let gateway = crate::test_support::failing_stream_gateway().await;
+    price_single_chain(&gateway, IN_PER_1K, OUT_PER_1K).await;
+    let journal = InMemoryJournal::new();
+    let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1");
+    let run = RunId(uuid::Uuid::new_v4());
+    let node = NodeId("n1".into());
+    let request = gateway::types::request::InferenceRequest {
+        capability: gateway::types::capability::Capability::TextChat,
+        model: None,
+        router: None,
+        chain: Some("c".to_string()),
+        payload: gateway::types::request::Payload::Chat {
+            messages: vec![gateway::types::request::Message::text(
+                gateway::types::request::MessageRole::User,
+                "hi",
+            )],
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        },
+        budget: None,
+        auth: None,
+        panel: None,
+        consensus: None,
+        allow_fallback: true,
+        credentials: Default::default(),
+        credential_policy: Default::default(),
+        routing: None,
+        correlation_id: None,
+        timeout_ms: None,
+        session_id: None,
+        project_id: None,
+    };
+    let err = exec
+        .drain_stream(run, &node, 0, &request)
+        .await
+        .expect_err("setup failure surfaces as the rebuilt gateway error");
+    let a = err
+        .attribution()
+        .expect("the attribution it was told rides the rebuilt error");
+    assert_eq!(a.cost_basis, gateway::types::cost::CostBasis::Unbilled);
+    assert_ne!(a.call_id, uuid::Uuid::nil());
+    assert_eq!(a.model, "m");
 }

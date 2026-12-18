@@ -4,19 +4,19 @@ use std::collections::HashMap;
 
 /// How a tier orders its members once membership is resolved.
 ///
-/// `Priority`/`Cost` are pure functions of config. `Headroom`/`LeastUsed` need
-/// *live usage* (remaining free budget / recent call counts), which requires the
-/// persistence layer that SP-CAT deliberately holds off — so they stub to
-/// `Priority` with a loud warning. Callers detect the degrade via
-/// [`IntraTierStrategy::is_dynamic`].
+/// `Priority`/`Cost` are pure functions of config. `Headroom`/`LeastUsed`
+/// order by *usage* — remaining free budget ([`IntraTierStrategy::Headroom`]
+/// reads a usage snapshot supplied by the caller, typically
+/// [`crate::store::GatewayStore::get_usage_by_model_since`] — and when no
+/// snapshot is supplied they degrade to `Priority` with a loud warning.
+/// Callers detect the degrade via [`IntraTierStrategy::is_dynamic`] or see it
+/// on the non-`None` `usage` path ([`order_members_with_usage`]).
 ///
-/// These two dynamic variants are **held off, not planned**: without live
-/// usage they cannot order by anything but config, and inventing a config-only
-/// approximation (e.g. sorting by free-allowance size) would be a different
-/// strategy under the same name. They stay on the public surface only so
-/// existing configs that name them keep deserializing; new configs should use
-/// `Priority` or `Cost` (gh#113). Remove them once the persistence layer lands
-/// (torii owns persistence — see DECISIONS §11).
+/// Without a usage snapshot the dynamic strategies cannot order by anything
+/// but config, and inventing a config-only approximation (e.g. sorting by
+/// free-allowance size) would be a different strategy under the same name —
+/// so the degrade is loud, never silent. `Priority` and `Cost` behave
+/// identically with or without a snapshot (gh#208).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum IntraTierStrategy {
     Priority,
@@ -26,9 +26,9 @@ pub enum IntraTierStrategy {
 }
 
 impl IntraTierStrategy {
-    /// Dynamic strategies need live usage (persistence, held off) → they stub to
-    /// `Priority`. Callers use this to know the ordering degraded (rather than
-    /// the stub being silent).
+    /// Dynamic strategies need a usage snapshot to order by → without one they
+    /// degrade to `Priority`. Callers use this to know the ordering degraded
+    /// (rather than the degrade being silent).
     pub fn is_dynamic(self) -> bool {
         matches!(
             self,
@@ -218,13 +218,44 @@ pub fn tier_members(
 
 /// Order a tier's resolved members. `Priority` keeps membership order; `Cost`
 /// sorts ascending by `(cost_band, blended pricing, id)`. `Headroom`/`LeastUsed`
-/// need live usage (persistence, held off) → they fall back to `Priority` and
-/// emit a `tracing::warn!` (callers also detect the degrade via
+/// need a usage snapshot → with none (this entry point) they fall back to
+/// `Priority` and emit a `tracing::warn!` (callers also detect the degrade via
 /// [`IntraTierStrategy::is_dynamic`]). Pure apart from the warning.
+///
+/// Prefer [`order_members_with_usage`] when a snapshot is available: it makes
+/// the dynamic strategies real rather than degraded.
 pub fn order_members(
+    ids: Vec<String>,
+    models: &HashMap<String, ModelConfig>,
+    strategy: IntraTierStrategy,
+) -> Vec<String> {
+    order_members_with_usage(ids, models, strategy, None)
+}
+
+/// Order a tier's resolved members against an optional usage snapshot
+/// (gh#208). `Priority` keeps membership order; `Cost` sorts ascending by
+/// `(cost_band, blended pricing, id)` — both are IDENTICAL with or without a
+/// snapshot, so passing one never changes their behaviour.
+///
+/// With `Some(usage)`:
+/// * `Headroom` sorts DESCENDING by remaining free quota: the fraction of the
+///   model's declared allowance (`monthly_tokens`, else `credit_tokens`) not
+///   yet consumed in the snapshot's window. A model with no declared
+///   allowance has no measurable headroom and sorts after every model that
+///   does — its rank is membership order, never a guess.
+/// * `LeastUsed` sorts ASCENDING by recorded call count in the window; a
+///   model absent from the snapshot has zero calls.
+///
+/// A snapshot key is the model id; an absent id reads as zero usage (a model
+/// with no recorded calls has used nothing). Ties keep membership order (the
+/// sort is stable). With `None` the dynamic strategies degrade to `Priority`
+/// and emit a `tracing::warn!`, exactly as [`order_members`] always did.
+/// Pure apart from the warning.
+pub fn order_members_with_usage(
     mut ids: Vec<String>,
     models: &HashMap<String, ModelConfig>,
     strategy: IntraTierStrategy,
+    usage: Option<&HashMap<String, crate::store::UsageTotals>>,
 ) -> Vec<String> {
     match strategy {
         IntraTierStrategy::Priority => ids,
@@ -238,13 +269,60 @@ pub fn order_members(
             ids
         }
         IntraTierStrategy::Headroom | IntraTierStrategy::LeastUsed => {
-            tracing::warn!(
-                ?strategy,
-                "dynamic intra-tier strategy not live in config-driven mode; using Priority"
-            );
+            let Some(usage) = usage else {
+                tracing::warn!(
+                    ?strategy,
+                    "dynamic intra-tier strategy without a usage snapshot; using Priority"
+                );
+                return ids;
+            };
+            match strategy {
+                IntraTierStrategy::Headroom => {
+                    // Stable: equal headroom keeps membership order. `None`
+                    // (no declared allowance) sorts after every measurable
+                    // fraction once reversed (descending).
+                    ids.sort_by(|a, b| {
+                        headroom_key(a, models, usage)
+                            .partial_cmp(&headroom_key(b, models, usage))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .reverse()
+                    });
+                }
+                IntraTierStrategy::LeastUsed => {
+                    ids.sort_by_key(|a| request_count(usage, a));
+                }
+                _ => unreachable!("strategy is Headroom or LeastUsed"),
+            }
             ids
         }
     }
+}
+
+/// Remaining free quota as a fraction of the declared allowance, or `None`
+/// when the model declares no allowance (no measurable headroom). A zero
+/// allowance is fully exhausted (fraction 0), never a division by zero. Used
+/// exceeds the allowance ⇒ clamped at zero remaining, never negative.
+fn headroom_key(
+    id: &str,
+    models: &HashMap<String, ModelConfig>,
+    usage: &HashMap<String, crate::store::UsageTotals>,
+) -> Option<f64> {
+    let allowance = models
+        .get(id)
+        .and_then(|m| m.catalog.as_ref())
+        .and_then(|c| c.free.as_ref())
+        .and_then(|f| f.monthly_tokens.or(f.credit_tokens))?;
+    if allowance == 0 {
+        return Some(0.0);
+    }
+    let used = usage.get(id).map(|u| u.total_tokens).unwrap_or(0);
+    let remaining = (allowance as f64 - used.min(allowance) as f64) / allowance as f64;
+    Some(remaining)
+}
+
+/// Recorded call count in the snapshot's window; an absent id is zero.
+fn request_count(usage: &HashMap<String, crate::store::UsageTotals>, id: &str) -> u64 {
+    usage.get(id).map(|u| u.requests).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -296,6 +374,7 @@ mod tests {
                 output_per_1k: blended / 2.0,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }),
             ..base(id)
         }
@@ -753,5 +832,139 @@ mod tests {
         }
         assert!(!IntraTierStrategy::Priority.is_dynamic());
         assert!(!IntraTierStrategy::Cost.is_dynamic());
+    }
+
+    /// A free-tier model with a monthly allowance of `monthly` tokens.
+    fn free_with_allowance(id: &str, monthly: u64) -> ModelConfig {
+        ModelConfig {
+            catalog: Some(CatalogMeta {
+                free: Some(FreeTier {
+                    free_type: FreeType::RecurringMonthly,
+                    monthly_tokens: Some(monthly),
+                    credit_tokens: None,
+                    pool_key: None,
+                    tos: TosVerdict::Ok,
+                    trains_on_prompts: false,
+                }),
+                ..Default::default()
+            }),
+            ..base(id)
+        }
+    }
+
+    fn usage(requests: u64, total_tokens: u64) -> crate::store::UsageTotals {
+        crate::store::UsageTotals {
+            requests,
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens,
+            cost_usd_micros: 0,
+        }
+    }
+
+    fn usage_map(entries: &[(&str, u64, u64)]) -> HashMap<String, crate::store::UsageTotals> {
+        entries
+            .iter()
+            .map(|(id, requests, total_tokens)| (id.to_string(), usage(*requests, *total_tokens)))
+            .collect()
+    }
+
+    /// gh#208 — with a usage snapshot, `Headroom` orders by remaining quota
+    /// (80%-headroom model first), which differs from `Priority`.
+    #[test]
+    fn order_headroom_prefers_most_remaining_quota_given_usage() {
+        let models = map(vec![
+            free_with_allowance("a", 1000),
+            free_with_allowance("b", 1000),
+        ]);
+        let membership = ids(&["a", "b"]);
+        // a: 900/1000 used (10% headroom); b: 200/1000 used (80% headroom).
+        let usage = usage_map(&[("a", 9, 900), ("b", 2, 200)]);
+
+        let headroom = order_members_with_usage(
+            membership.clone(),
+            &models,
+            IntraTierStrategy::Headroom,
+            Some(&usage),
+        );
+        assert_eq!(headroom, ids(&["b", "a"]));
+        let priority = order_members_with_usage(
+            membership.clone(),
+            &models,
+            IntraTierStrategy::Priority,
+            Some(&usage),
+        );
+        assert_ne!(
+            headroom, priority,
+            "Headroom must order by usage, not membership, when usage is present"
+        );
+    }
+
+    /// gh#208 — with a usage snapshot, `LeastUsed` orders by recent call
+    /// count, which differs from `Priority`.
+    #[test]
+    fn order_least_used_prefers_fewest_requests_given_usage() {
+        let models = map(vec![base("a"), base("b")]);
+        let membership = ids(&["a", "b"]);
+        let usage = usage_map(&[("a", 10, 500), ("b", 2, 100)]);
+
+        let least_used = order_members_with_usage(
+            membership.clone(),
+            &models,
+            IntraTierStrategy::LeastUsed,
+            Some(&usage),
+        );
+        assert_eq!(least_used, ids(&["b", "a"]));
+        let priority = order_members_with_usage(
+            membership.clone(),
+            &models,
+            IntraTierStrategy::Priority,
+            Some(&usage),
+        );
+        assert_ne!(
+            least_used, priority,
+            "LeastUsed must order by usage, not membership, when usage is present"
+        );
+    }
+
+    /// gh#208 — a model absent from the snapshot has zero usage; `Headroom`
+    /// still orders the known-usage models among themselves.
+    #[test]
+    fn order_headroom_treats_missing_usage_as_zero() {
+        let models = map(vec![
+            free_with_allowance("a", 1000),
+            free_with_allowance("b", 1000),
+        ]);
+        let membership = ids(&["a", "b"]);
+        // Only `a` has recorded usage (900 used); `b` has none (full headroom).
+        let usage = usage_map(&[("a", 9, 900)]);
+
+        let headroom = order_members_with_usage(
+            membership.clone(),
+            &models,
+            IntraTierStrategy::Headroom,
+            Some(&usage),
+        );
+        assert_eq!(headroom, ids(&["b", "a"]));
+    }
+
+    /// gh#208 — with no usage snapshot the dynamic strategies degrade to
+    /// `Priority` (the pre-existing behaviour, pinned here through the
+    /// usage-aware entry point).
+    #[test]
+    fn order_dynamic_without_usage_degrades_to_priority() {
+        let models = map(vec![base("a"), base("b")]);
+        let membership = ids(&["a", "b"]);
+        for strat in [IntraTierStrategy::Headroom, IntraTierStrategy::LeastUsed] {
+            assert_eq!(
+                order_members_with_usage(membership.clone(), &models, strat, None),
+                order_members_with_usage(
+                    membership.clone(),
+                    &models,
+                    IntraTierStrategy::Priority,
+                    None
+                )
+            );
+        }
     }
 }

@@ -79,14 +79,44 @@ fn error_code(err: &GatewayError) -> &'static str {
         GatewayError::InvalidConfig(_) => "invalid_config",
         GatewayError::InvalidRequest { .. } => "invalid_request",
         GatewayError::InputRejected { .. } => "input_rejected",
+        GatewayError::StructuredOutputInvalid(_) => "structured_output_invalid",
         GatewayError::Network(_) => "network",
         GatewayError::Serialization(_) => "serialization",
+        // The wire names the failure that ended the workflow (gh#241 S18).
+        GatewayError::WorkflowAborted { source, .. } => error_code(source),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_output_invalid_has_a_stable_wire_code() {
+        let err = GatewayError::StructuredOutputInvalid(Box::new(
+            crate::types::error::StructuredOutputRejection::new(
+                "anthropic".into(),
+                "claude".into(),
+                "claude".into(),
+                crate::types::error::StructuredOutputFailure::Empty,
+                None,
+                Box::new(crate::types::cost::Attribution {
+                    call_id: uuid::Uuid::new_v4(),
+                    router: "anthropic".into(),
+                    model: "claude".into(),
+                    api_model_id: "claude".into(),
+                    usage: None,
+                    cost: None,
+                    cost_basis: crate::types::cost::CostBasis::Unpriced,
+                    cost_estimated: None,
+                    charged_usd_micros: 0,
+                    credential_source: None,
+                }),
+                Vec::new(),
+            ),
+        ));
+        assert_eq!(error_code(&err), "structured_output_invalid");
+    }
 
     #[test]
     fn wire_request_round_trips_through_json() {
@@ -127,5 +157,32 @@ mod tests {
         let wire = WireError::from_gateway(&err);
         assert_eq!(wire.code, "timeout");
         assert!(wire.message.contains("gpt-4o"));
+    }
+
+    #[test]
+    fn serializing_a_wire_request_with_credentials_is_refused() {
+        let mut request = serde_json::from_value::<InferenceRequest>(serde_json::json!({
+            "capability": "text_chat",
+            "payload": {
+                "type": "chat",
+                "messages": [{"role": "user", "content": {"type": "text", "text": "hi"}}]
+            },
+            "credentials": {"openai": "sk-live-secret-value"}
+        }))
+        .expect("deserializing with credentials is fine; only serializing refuses");
+        request
+            .credentials
+            .insert("only".to_string(), "sk-live-secret-value".to_string());
+        let wire = WireRequest {
+            protocol_version: 1,
+            request,
+        };
+        let err =
+            serde_json::to_string(&wire).expect_err("a wire request with credentials refuses");
+        assert!(
+            err.to_string()
+                .contains("`credentials` is not serializable: InferenceRequest carries per-request credentials"),
+            "the refusal propagates through WireRequest: {err}"
+        );
     }
 }

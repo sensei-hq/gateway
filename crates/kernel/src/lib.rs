@@ -9,12 +9,13 @@ pub mod registry;
 pub mod types;
 
 pub use adapters::capability::{
-    ChatModel, DecisionModel, EmbedModel, ImageModel, Model, SttModel, TtsModel, VideoModel,
+    ChatModel, DecisionModel, EmbedModel, ImageModel, Model, RerankModel, SttModel, TtsModel,
+    VideoModel,
 };
 pub use adapters::{AdapterRegistry, RegisterInto};
 pub use readiness::{ProvisionEvent, ProvisionPhase, ReadinessProbe};
 pub use registry::{ModelEntry, ModelFormat, ModelResolver, ModelSource, ResolveError};
 pub use types::capability::Capability;
-pub use types::credential::{OAUTH_PREFIX, oauth_token};
+pub use types::credential::{CredentialPolicy, CredentialSource, OAUTH_PREFIX, oauth_token};
 pub use types::error::GatewayError;
 pub use types::request::{InferenceRequest, InferenceResponse};

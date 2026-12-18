@@ -10,6 +10,12 @@ use gateway::adapters::capability::{
 use gateway::adapters::{AdapterRegistry, RegisterInto};
 use gateway::types::config::RouterConfig;
 use gateway::types::cost::{Cost, CostEstimate, TokenUsage};
+// gh#241's attribution vocabulary, reached the way a wallet consumer spells it.
+use gateway::types::cost::{Attribution, CostBasis};
+// gh#240: whose credential an attempt presented, as an attempt and a ledger row
+// record it.
+use gateway::selection::CallerCredentialScope;
+use gateway::types::credential::{CredentialPolicy, CredentialSource};
 use gateway::types::decision::{
     DecisionAnswer, DecisionAnswers, DecisionQuestion, DecisionQuestions, NoulCriteria,
 };

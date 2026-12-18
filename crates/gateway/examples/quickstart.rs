@@ -25,6 +25,7 @@ fn routers() -> HashMap<String, RouterConfig> {
     routers.insert(
         "noop".to_string(),
         RouterConfig {
+            adapter: None,
             url: "https://example.com".to_string(),
             api_key_env: None,
             api_key: None,
@@ -110,6 +111,8 @@ async fn main() {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         auth: None,
@@ -117,9 +120,12 @@ async fn main() {
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     };
 
     let response = gateway.execute(&request).await;

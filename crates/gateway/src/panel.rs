@@ -33,7 +33,8 @@ pub struct PanelSlotResult {
 }
 
 /// The aggregate result of [`Gateway::execute_panel`](crate::Gateway::execute_panel):
-/// one entry per slot, the summed cost of the successful slots, and any runtime
+/// one entry per slot, the summed cost of every billed slot (successful
+/// slots' actual costs plus rejected slots' billed costs, gh#239 S10), and any runtime
 /// family collisions (two successful slots that ended on the same family despite
 /// distinct primaries — a lost-diversity signal for the consumer).
 #[derive(Debug)]
@@ -248,6 +249,7 @@ mod tests {
         routers.insert(
             "r".to_string(),
             RouterConfig {
+                adapter: None,
                 url: "http://x".into(),
                 api_key_env: None,
                 api_key: None,
@@ -358,6 +360,8 @@ mod tests {
                     top_p: None,
                     stop: Vec::new(),
                     seed: None,
+                    cacheable: false,
+                    thinking: None,
                 },
                 budget: None,
                 auth: None,
@@ -365,9 +369,12 @@ mod tests {
                 consensus: None,
                 allow_fallback: true,
                 credentials: Default::default(),
+                credential_policy: Default::default(),
                 routing: None,
                 correlation_id: None,
                 timeout_ms: None,
+                session_id: None,
+                project_id: None,
             }
         }
         fn system_of(req: &InferenceRequest) -> Option<String> {

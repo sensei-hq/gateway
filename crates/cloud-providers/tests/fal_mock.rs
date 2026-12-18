@@ -8,9 +8,13 @@
 //!
 //! Important behavioural notes derived from `src/adapters/fal.rs`:
 //!   * fal uses `Authorization: Key {api_key}` (NOT Bearer / x-api-key).
-//!   * Submit-phase HTTP failures (401/403/429/500) are ALL mapped
-//!     inline to `GatewayError::ProviderError { status: Some(..) }` —
-//!     fal does *not* special-case auth/rate-limit at submit time.
+//!   * A non-success HTTP status on any of the three legs (submit,
+//!     status poll, result fetch) is mapped like every other adapter's:
+//!     401 is `Authentication`, 429 is `RateLimit`, and any other code is
+//!     a `ProviderError` carrying the status.
+//!   * A 429 on the status poll or the result fetch is waited out when
+//!     the wait fits in the job's budget (`timeout_ms`), and returned
+//!     only when it does not: the job was accepted and is billed.
 //!   * The poll endpoint must return a terminal status
 //!     ("COMPLETED"/"FAILED") on the FIRST response, because
 //!     `JobConfig::default()` uses a 3-second poll interval and a
@@ -25,10 +29,9 @@ use kernel::adapters::capability::{ImageModel, Model, VideoModel};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[macro_use]
 mod common;
 use common::{
-    assert_provider_error_status, mount_status, router_config, router_config_missing_key,
+    STATUS_TABLE, StatusTable, router_config, router_config_missing_key, status_response,
 };
 
 // ---------------------------------------------------------------------------
@@ -55,8 +58,98 @@ fn image_request(model: Option<&str>) -> ImageRequest {
     }
 }
 
+const VIDEO_MODEL: &str = "fal-ai/veo3";
+const IMAGE_MODEL: &str = "fal-ai/flux-pro/v1.1";
+
+/// Which of fal's three requests answers with the status under test. The legs before it
+/// succeed, so the adapter reaches it.
+#[derive(Clone, Copy)]
+enum Leg {
+    Submit,
+    Poll,
+    Result,
+}
+
+impl Leg {
+    fn name(self) -> &'static str {
+        match self {
+            Leg::Submit => "submit",
+            Leg::Poll => "poll",
+            Leg::Result => "result",
+        }
+    }
+}
+
+/// A server whose `leg` answers `status` for `model`, with every earlier leg succeeding.
+async fn server_failing_at(leg: Leg, model: &str, status: u16) -> MockServer {
+    const REQUEST_ID: &str = "req-status-1";
+    let server = MockServer::start().await;
+
+    let submit = match leg {
+        Leg::Submit => status_response(status),
+        Leg::Poll | Leg::Result => {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"request_id": REQUEST_ID}))
+        }
+    };
+    Mock::given(method("POST"))
+        .and(path(format!("/{model}")))
+        .respond_with(submit)
+        .mount(&server)
+        .await;
+
+    let poll = match leg {
+        Leg::Poll => status_response(status),
+        Leg::Submit | Leg::Result => {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"status": "COMPLETED"}))
+        }
+    };
+    Mock::given(method("GET"))
+        .and(path(format!("/requests/{REQUEST_ID}/status")))
+        .respond_with(poll)
+        .mount(&server)
+        .await;
+
+    // Only reached when the submit and the poll both succeeded, which is `Leg::Result`.
+    Mock::given(method("GET"))
+        .and(path(format!("/requests/{REQUEST_ID}")))
+        .respond_with(status_response(status))
+        .mount(&server)
+        .await;
+
+    server
+}
+
+/// Walk [`STATUS_TABLE`] with `leg` answering each status, for both capabilities.
+async fn assert_leg_maps_status(leg: Leg) {
+    let mut table = StatusTable::new("fal");
+    for status in STATUS_TABLE {
+        let server = server_failing_at(leg, VIDEO_MODEL, status).await;
+        let config = router_config(&server.uri());
+        table.row(
+            &format!("video {}", leg.name()),
+            status,
+            FalAdapter::from_config(&config)
+                .unwrap()
+                .generate_video(&config, &video_request(Some(VIDEO_MODEL)))
+                .await,
+        );
+
+        let server = server_failing_at(leg, IMAGE_MODEL, status).await;
+        let config = router_config(&server.uri());
+        table.row(
+            &format!("image {}", leg.name()),
+            status,
+            FalAdapter::from_config(&config)
+                .unwrap()
+                .generate_image(&config, &image_request(Some(IMAGE_MODEL)))
+                .await,
+        );
+    }
+    table.finish();
+}
+
 // ---------------------------------------------------------------------------
-// Video happy path — default model (fal-ai/veo3)
+// Video happy path — explicit model (fal-ai/veo3, gh#207)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -96,7 +189,7 @@ async fn fal_video_generate_happy_path() {
 
     let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
     let config = router_config(&server.uri());
-    let request = video_request(None);
+    let request = video_request(Some("fal-ai/veo3"));
 
     let response = adapter.generate_video(&config, &request).await.unwrap();
     let videos = response.videos;
@@ -109,7 +202,7 @@ async fn fal_video_generate_happy_path() {
 }
 
 // ---------------------------------------------------------------------------
-// Image happy path — default model (fal-ai/flux-pro/v1.1)
+// Image happy path — explicit model (fal-ai/flux-pro/v1.1, gh#207)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -144,7 +237,7 @@ async fn fal_image_generate_happy_path() {
 
     let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
     let config = router_config(&server.uri());
-    let request = image_request(None);
+    let request = image_request(Some("fal-ai/flux-pro/v1.1"));
 
     let response = adapter.generate_image(&config, &request).await.unwrap();
     let images = response.images;
@@ -209,7 +302,7 @@ async fn fal_missing_api_key_authentication_error() {
 
     let config = router_config_missing_key(&server.uri());
     let adapter = FalAdapter::from_config(&config).unwrap();
-    let request = video_request(None);
+    let request = video_request(Some("fal-ai/veo3"));
 
     let err = adapter.generate_video(&config, &request).await.unwrap_err();
     assert!(
@@ -219,36 +312,130 @@ async fn fal_missing_api_key_authentication_error() {
 }
 
 // ---------------------------------------------------------------------------
-// Submit-phase HTTP errors — fal maps ALL of these to ProviderError
-// (it does NOT special-case 401/403 -> Authentication or 429 ->
-// RateLimit at submit time).
+// HTTP status mapping on each of the three legs, for both capabilities.
 // ---------------------------------------------------------------------------
 
-http_error_tests! {
-    call: |config| async move {
-        FalAdapter::from_config(&config).unwrap().generate_video(&config, &video_request(None)).await
-    },
-    method: "POST",
-    path: "/fal-ai/veo3",
-    cases: {
-        fal_submit_401_maps_to_provider_error => (401, "invalid api key", common::ErrKind::Provider(Some(401))),
-        fal_submit_403_maps_to_provider_error => (403, "forbidden", common::ErrKind::Provider(Some(403))),
-        fal_submit_429_maps_to_provider_error => (429, "rate limited", common::ErrKind::Provider(Some(429))),
-        fal_submit_500_maps_to_provider_error => (500, "internal server error", common::ErrKind::Provider(Some(500))),
-    }
+#[tokio::test]
+async fn fal_submit_maps_status_like_every_other_adapter() {
+    assert_leg_maps_status(Leg::Submit).await;
 }
 
 #[tokio::test]
-async fn fal_image_submit_500_maps_to_provider_error() {
+async fn fal_poll_maps_status_like_submit() {
+    assert_leg_maps_status(Leg::Poll).await;
+}
+
+#[tokio::test]
+async fn fal_result_maps_status_like_submit() {
+    assert_leg_maps_status(Leg::Result).await;
+}
+
+// ---------------------------------------------------------------------------
+// A throttled poll or result fetch says nothing about the job: it was accepted
+// (and by the result fetch, finished). The adapter waits and asks again.
+// ---------------------------------------------------------------------------
+
+/// [`router_config`] polling every 20ms, so a throttle that carries no `Retry-After`
+/// is waited out quickly.
+fn fast_polling_config(url: &str) -> kernel::types::config::RouterConfig {
+    let mut config = router_config(url);
+    config
+        .headers
+        .insert("x-poll-interval-ms".to_string(), "20".to_string());
+    config
+}
+
+/// A server that accepts one job for `model` and answers 429 once on `leg`, then serves
+/// it. The submit is expected exactly once: a second one is a second paid job.
+async fn server_throttling_once_at(leg: Leg, model: &str, result: serde_json::Value) -> MockServer {
+    const REQUEST_ID: &str = "req-throttled-1";
     let server = MockServer::start().await;
-    mount_status(&server, "POST", "/fal-ai/flux-pro/v1.1", 500, "boom").await;
 
-    let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
-    let config = router_config(&server.uri());
-    let request = image_request(None);
+    Mock::given(method("POST"))
+        .and(path(format!("/{model}")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"request_id": REQUEST_ID})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
 
-    let err = adapter.generate_image(&config, &request).await.unwrap_err();
-    assert_provider_error_status(&err, Some(500));
+    let throttled_path = match leg {
+        Leg::Poll => format!("/requests/{REQUEST_ID}/status"),
+        Leg::Result => format!("/requests/{REQUEST_ID}"),
+        Leg::Submit => panic!("a throttled submit started no job to wait for"),
+    };
+    // Mounted first, so it answers first; spent after one request.
+    Mock::given(method("GET"))
+        .and(path(throttled_path))
+        .respond_with(ResponseTemplate::new(429).set_body_string("slow down"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/requests/{REQUEST_ID}/status")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"status": "COMPLETED"})),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/requests/{REQUEST_ID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(result))
+        .mount(&server)
+        .await;
+
+    server
+}
+
+/// Both capabilities return the job after `leg` was throttled once.
+async fn assert_a_throttle_is_waited_out_at(leg: Leg) {
+    let server = server_throttling_once_at(
+        leg,
+        VIDEO_MODEL,
+        serde_json::json!({"video": {"url": "https://fal.media/throttled.mp4"}}),
+    )
+    .await;
+    let config = fast_polling_config(&server.uri());
+    let video = FalAdapter::from_config(&config)
+        .unwrap()
+        .generate_video(&config, &video_request(Some(VIDEO_MODEL)))
+        .await
+        .unwrap_or_else(|err| panic!("video {}: the job was abandoned: {err:?}", leg.name()));
+    assert_eq!(
+        video.videos[0].url.as_deref(),
+        Some("https://fal.media/throttled.mp4"),
+    );
+
+    let server = server_throttling_once_at(
+        leg,
+        IMAGE_MODEL,
+        serde_json::json!({"images": [{"url": "https://fal.media/throttled.png"}]}),
+    )
+    .await;
+    let config = fast_polling_config(&server.uri());
+    let image = FalAdapter::from_config(&config)
+        .unwrap()
+        .generate_image(&config, &image_request(Some(IMAGE_MODEL)))
+        .await
+        .unwrap_or_else(|err| panic!("image {}: the job was abandoned: {err:?}", leg.name()));
+    assert_eq!(
+        image.images[0].url.as_deref(),
+        Some("https://fal.media/throttled.png"),
+    );
+}
+
+#[tokio::test]
+async fn fal_waits_out_a_throttled_poll_and_returns_the_job() {
+    assert_a_throttle_is_waited_out_at(Leg::Poll).await;
+}
+
+#[tokio::test]
+async fn fal_waits_out_a_throttled_result_fetch_and_returns_the_finished_job() {
+    assert_a_throttle_is_waited_out_at(Leg::Result).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -270,7 +457,7 @@ async fn fal_submit_bad_queue_body_maps_to_provider_error() {
 
     let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
     let config = router_config(&server.uri());
-    let request = video_request(None);
+    let request = video_request(Some("fal-ai/veo3"));
 
     let err = adapter.generate_video(&config, &request).await.unwrap_err();
     match err {
@@ -312,7 +499,7 @@ async fn fal_poll_failed_status_maps_to_provider_error() {
 
     let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
     let config = router_config(&server.uri());
-    let request = video_request(None);
+    let request = video_request(Some("fal-ai/veo3"));
 
     let err = adapter.generate_video(&config, &request).await.unwrap_err();
     match err {
@@ -321,80 +508,6 @@ async fn fal_poll_failed_status_maps_to_provider_error() {
         }
         other => panic!("expected ProviderError, got: {other:?}"),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Poll phase — non-200 status response -> ProviderError (status: None).
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn fal_poll_http_error_maps_to_provider_error() {
-    let server = MockServer::start().await;
-
-    Mock::given(method("POST"))
-        .and(path("/fal-ai/veo3"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"request_id": "req-poll-err"})),
-        )
-        .mount(&server)
-        .await;
-
-    Mock::given(method("GET"))
-        .and(path("/requests/req-poll-err/status"))
-        .respond_with(
-            ResponseTemplate::new(500).set_body_json(serde_json::json!({"error": "status boom"})),
-        )
-        .mount(&server)
-        .await;
-
-    let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
-    let config = router_config(&server.uri());
-    let request = video_request(None);
-
-    let err = adapter.generate_video(&config, &request).await.unwrap_err();
-    assert_provider_error_status(&err, None);
-}
-
-// ---------------------------------------------------------------------------
-// Result phase — fetch returns non-200 -> ProviderError (status: Some).
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn fal_result_http_error_maps_to_provider_error() {
-    let server = MockServer::start().await;
-
-    Mock::given(method("POST"))
-        .and(path("/fal-ai/veo3"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"request_id": "req-result-err"})),
-        )
-        .mount(&server)
-        .await;
-
-    Mock::given(method("GET"))
-        .and(path("/requests/req-result-err/status"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({"status": "COMPLETED"})),
-        )
-        .mount(&server)
-        .await;
-
-    Mock::given(method("GET"))
-        .and(path("/requests/req-result-err"))
-        .respond_with(
-            ResponseTemplate::new(500).set_body_json(serde_json::json!({"error": "result boom"})),
-        )
-        .mount(&server)
-        .await;
-
-    let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
-    let config = router_config(&server.uri());
-    let request = video_request(None);
-
-    let err = adapter.generate_video(&config, &request).await.unwrap_err();
-    assert_provider_error_status(&err, Some(500));
 }
 
 // ---------------------------------------------------------------------------
@@ -431,7 +544,7 @@ async fn fal_video_result_missing_video_yields_none_url() {
 
     let adapter = FalAdapter::from_config(&router_config(&server.uri())).unwrap();
     let config = router_config(&server.uri());
-    let request = video_request(None);
+    let request = video_request(Some("fal-ai/veo3"));
 
     let response = adapter.generate_video(&config, &request).await.unwrap();
     let videos = response.videos;

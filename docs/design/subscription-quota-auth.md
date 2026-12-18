@@ -7,7 +7,7 @@ feature:
   - ../features/governance/subscription-quota.md
   - ../features/routing/model-lockout.md
   - ../features/routing/quota-demote-to-tier.md
-source: crates/gateway/src/engine.rs, crates/gateway/src/store.rs
+source: crates/gateway/src/engine/mod.rs, crates/gateway/src/store.rs
 ---
 
 # Design: subscription/quota auth + metering (AUTH)
@@ -15,7 +15,7 @@ source: crates/gateway/src/engine.rs, crates/gateway/src/store.rs
 - **Status:** Approved (2026-07-18)
 - **Crate:** `gateway` (cloud). No `local-providers`/`local-engine` changes.
 - **Depends on:** the existing metering surface (`types/cost.rs`, `budget.rs`,
-  `store.rs`) and the capability-trait engine (`engine.rs`).
+  `store.rs`) and the capability-trait engine (`engine/mod.rs`).
 - **Sequence:** last of FOUNDATION → HF-B → HF-A → **AUTH**.
 - **Security:** most security-sensitive stream — the standing security gate
   (cargo audit + semgrep + credential/PII review) closes it out.
@@ -87,6 +87,16 @@ So the gateway-side AUTH surface is:
   since` filter. Calendar-aligned windows deferred.
 - **D3 = soft/advisory limits** for v1 (tolerate bounded overshoot under
   concurrency); interface shaped so an atomic reserve/commit path is a later add (§6).
+  **Superseded by gh#198**: the reserve/commit path shipped (defaulted trait
+  methods — impls that don't override keep the soft behaviour), so a limit is now
+  hard for stores that override `reserve` and soft only for those that don't.
+  **Superseded further by gh#241**: the hard-cap contract makes the split explicit
+  per limit class — a **dollar** limit or any **per-caller** limit refuses to engage
+  on a store that does not hold atomically (build-time rejection on the checked
+  constructor, per-request `InvalidConfig` otherwise), while subject request/token
+  caps keep the gh#198 soft default. `gateway::store_conformance` checks a store
+  against the contract; D3's blanket "soft for v1" no longer describes any limit
+  class that can move money.
 - **D4 = subject-level enforcement** for v1 (per-capability *limits* are
   configurable, but usage is aggregated per subject, not per model).
 - **D5 = keep the per-request `budget` affordability filter separate** from windowed
@@ -130,6 +140,7 @@ limits** (limits come from config).
 pub struct AuthContext {
     pub subject_id: Uuid,       // account quota against this team/tenant
     pub tier: Option<String>,   // selects the configured TierConstraints
+    pub caller: Option<CallerCaps>, // gh#241 S16: per-caller key + own limits
 }
 // InferenceRequest gains:  #[serde(default, skip_serializing_if = "Option::is_none")]
 //                          pub auth: Option<AuthContext>,
@@ -197,7 +208,11 @@ In `execute` / `execute_stream`, after config load + candidate selection but
 4. On the terminal attempt, record the `InferenceCall`; its tokens/cost/`+1 request`
    advance the same rows the pre-flight reads.
 
-No store, or no `auth`, or empty constraints ⇒ step 1–3 skipped (today's behaviour).
+No `auth`, or empty constraints ⇒ step 1–3 skipped (today's behaviour). Quota
+limits configured but **no store** ⇒ the check fails closed with
+`GatewayError::InvalidConfig` (gh#198 — a declared hard cap must never silently
+unenforce); the checked constructors refuse the pairing at build time
+(`Gateway::try_new_with_store`).
 
 ### 5e. `GatewayStore` extension — one usage query
 
@@ -227,15 +242,21 @@ affordability → pick a cheaper candidate), quota is **per-subject, not
 per-provider** — no other candidate helps. So it is a **hard stop**: refused once,
 up front, before the candidate loop; **not** a `FallbackTrigger`.
 
-## 6. Concurrency: soft limits for v1 (D3)
+## 6. Concurrency: soft limits for v1 (D3) — superseded by gh#198 and gh#241
 
 "Read usage → call → record" is TOCTOU: concurrent requests for one subject can both
-pass pre-flight and overshoot (by ~the in-flight concurrency). v1 accepts this
-**bounded overshoot** (soft/advisory) — store stays read + append; matches the
-"gross guard" pragmatism used for HF-A's fit heuristic. A later **hard** path adds
-`reserve(subject, deltas) → Reservation` / `commit` / `release` to the trait with a
-default that falls back to the soft path, so v1 isn't blocked. Documented, not an
-oversight.
+pass pre-flight and overshoot (by ~the in-flight concurrency). v1 accepted this
+**bounded overshoot** (soft/advisory) — store read + append; matched the
+"gross guard" pragmatism used for HF-A's fit heuristic.
+
+**gh#198 shipped the hard path** (see `docs/design/quota-hard-limits-and-calendar-windows.md`
+Part A): `reserve(subject, deltas, limits) → Reservation` / `commit` / `release`
+on the trait with **defaulted bodies** that fall back to the soft path, so existing
+impls keep compiling and keep soft behaviour; `InMemoryStore` overrides `reserve`
+for an atomic hold; the engine ends each reservation after its terminal record.
+A limit is now hard for stores that override `reserve`, soft for those that don't.
+Concurrent enforcement is pinned by
+`tests::concurrent_reserved_calls_cannot_exceed_a_hard_limit`.
 
 ## 7. No-hardcoded-ops
 
@@ -266,7 +287,10 @@ never compile-time constants.
    `QuotaExceeded` error + stream code; config validation for constraints.
 4. **Enforcement:** pre-flight guard in `execute` + `execute_stream`; hard-stop
    semantics; tests (under / at / over limit; multi-unit; per-capability override;
-   default-tier; no-store & no-auth no-ops; best-effort record on store error).
+   default-tier; no-auth no-op; best-effort record on store error). **gh#198
+   follow-up:** quota+no-store fails closed; reserve/commit hardens concurrency
+   (tests: fail-closed build, fail-closed runtime, concurrent holds, soft-default
+   fallback).
 5. **Security gate** + a `docs/features/subscription-quota.md` feature page.
 
 Each step is green + committed on its own; the facade stays stable throughout.
@@ -275,8 +299,8 @@ Each step is green + committed on its own; the facade stays stable throughout.
 
 - No OAuth flow, token validation, session management, or plan catalog beyond the
   operator-configured limits (consumer + Kavach own identity/tier resolution).
-- No calendar-aligned windows, no per-user sub-quotas, no hard/atomic reservation
-  (deferred, §6).
+- No calendar-aligned windows, no per-user sub-quotas. (Hard/atomic reservation
+  §6 was deferred there but shipped by gh#198.)
 - No change to dollar metering, model selection, or the circuit breaker.
 - No `local-providers`/`local-engine` changes.
 ```

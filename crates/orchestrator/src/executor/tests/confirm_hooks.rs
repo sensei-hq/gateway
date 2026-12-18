@@ -36,7 +36,11 @@ fn n1() -> NodeId {
 fn hold() -> Node {
     Node {
         id: NodeId("hold".into()),
-        kind: NodeKind::AwaitSignal { timeout: None },
+        kind: NodeKind::AwaitSignal {
+            timeout: None,
+            key: None,
+            approvers: None,
+        },
         deps: vec![],
     }
 }
@@ -65,6 +69,7 @@ fn calls_response(calls: &[(&str, &str, &str)]) -> kernel::types::io::ChatRespon
             .collect(),
         usage: None,
         model: Some("m".into()),
+        finish_reason: Some(kernel::types::io::FinishReason::ToolCalls),
         degraded: false,
     }
 }
@@ -123,6 +128,7 @@ fn probe_agent() -> AgentDefinition {
         name: "p".into(),
         tools: vec!["probe".into()],
         confirm_tools: vec!["probe".into()],
+        min_output_tokens: None,
         ..agent_def("c")
     }
 }
@@ -132,6 +138,7 @@ fn role(name: &str, hours: i64, to: Option<&str>) -> AgentDefinition {
     AgentDefinition {
         name: name.into(),
         escalate_to: to.map(str::to_string),
+        min_output_tokens: None,
         ..reviewer(Some(Duration::hours(hours)), vec![])
     }
 }

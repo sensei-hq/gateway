@@ -73,6 +73,24 @@ pub const MAX_HUMAN_TEXT_BYTES: usize = 4096;
 /// `MAX_HUMAN_TEXT_BYTES + MAX_HUMAN_CONTEXT_BYTES`.
 pub const MAX_HUMAN_CONTEXT_BYTES: usize = 32 * 1024;
 
+/// The largest signal payload (AG-8 #138), in JSON bytes — the `payload` of a
+/// `SignalReceived` or `SignalReceivedKey`, measured on its serialized form.
+///
+/// Same argument as the question bounds above: a signal payload is a durable
+/// journal row that is re-decoded by every drive, every fold and every
+/// `torii run list-paused` for the life of the run, and it becomes the awaiting
+/// node's output — so an unbounded payload is both a blob and a context-window
+/// risk downstream. And the same RULE as the authored half of a question, not
+/// the context half's truncation: an operator's decision is never silently cut
+/// — an oversized append fails loudly ([`JournalError::PayloadTooLarge`]) and
+/// nothing is written. This is an append-time bound, not a serialization
+/// change: [`FORMAT_VERSION`] is untouched and old journals load unchanged;
+/// the cap binds new writes only (rows already journaled oversized still fold).
+///
+/// 4 KiB matches [`MAX_HUMAN_TEXT_BYTES`] and torii's `MAX_PAYLOAD_BYTES` — one
+/// number for "a human-supplied answer" everywhere.
+pub const MAX_SIGNAL_PAYLOAD_BYTES: usize = 4096;
+
 /// A compacted per-child record (§5.3): after a `Map`'s `Consolidate` completes,
 /// each child's full `EffectRecorded` collapses to this small shape and leaves
 /// the hot fold path. The child's content stays retrievable from the
@@ -139,6 +157,14 @@ pub enum JournalEvent {
         /// `None`, so a run without one serializes byte-identically to before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         money_budget: Option<crate::budget::MoneyBudget>,
+        /// #193: who submitted the run, journaled so the answer APIs can honor
+        /// "the issuer may always answer" without trusting the executor's
+        /// current configuration. `None` (and every pre-#193 journal) ⇒ no
+        /// issuer — the approver-list match then stands alone. Skipped when
+        /// `None`, so a run without one serializes byte-identically to before;
+        /// additive, like the caps above: [`FORMAT_VERSION`] stays 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issuer: Option<crate::principal::Principal>,
     },
     NodeStarted {
         node: NodeId,
@@ -148,6 +174,9 @@ pub enum JournalEvent {
         effect_id: EffectId,
         class: EffectClass,
         input_hash: String,
+        /// Advisory: `append` assigns the authoritative outer `Seq`, and the
+        /// resume fold orders by that `(Seq, event)` from `load` — never by this
+        /// field. Producers set it to `0` ("unset"), never a position.
         seq: Seq,
         /// The effect's output, carried **inline** for small payloads or as a
         /// content-addressed [`ContentRef`] for
@@ -171,6 +200,8 @@ pub enum JournalEvent {
         effect_id: EffectId,
         idempotency_key: String,
         args_hash: String,
+        /// Same advisory meaning as `EffectRecorded.seq`: `append` assigns the
+        /// authoritative outer `Seq`; producers set this to `0` ("unset").
         seq: Seq,
     },
     NodeCompleted {
@@ -202,6 +233,17 @@ pub enum JournalEvent {
     MapCompacted {
         node: NodeId,
         children: Vec<CompactChild>,
+    },
+    /// A completed `Agent` node's Pure model-turn `EffectRecorded` records were
+    /// compacted (AG-8 #149) once the agent completed: the turns collapse to a
+    /// small `{index, status, digest}` manifest (turn content stays addressable
+    /// in the CAS). Tool effects stay verbatim — their side effects must stay
+    /// addressable for reconcile-on-resume. The fold rebuilds the turns' memo
+    /// entries (as content refs) from this, so a compacted agent replays its
+    /// turns on resume without re-spending.
+    AgentCompacted {
+        node: NodeId,
+        turns: Vec<CompactChild>,
     },
     /// A runtime graph expansion (§7.2/§7.6/§10.3): node `node` produced `subgraph`.
     /// Journaled BEFORE the nested graph is driven, so a crash mid-expansion resumes
@@ -238,6 +280,17 @@ pub enum JournalEvent {
     RunPaused {
         reason: String,
         resume_after: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// A resume crossed a moved registry generation (AG-8 #163): the pinned
+    /// config generation (`#cfg` suffix of the version) differed between the
+    /// recorded `RunStarted.version` and the resuming executor's, with the
+    /// base version identical — so the resume re-pinned to the current
+    /// generation instead of fence-refusing. Journaled (not just logged) so the
+    /// generation a run is executing under, and why it changed, stay visible
+    /// after the fact. A terminal run never gets one: nothing re-executes.
+    RunRePinned {
+        old_version: String,
+        new_version: String,
     },
     /// SP-DATA-5: an operator raised (or lowered) the run's cap. Required, not
     /// cosmetic: the budget is journaled on `RunStarted`, so without this a woken run
@@ -282,9 +335,48 @@ pub enum JournalEvent {
     /// `PlannerSelected` uses for a planner choice. Last delivery wins while the node is
     /// still paused; once it has completed, the node is folded complete and never
     /// re-executes, so a later signal changes nothing.
+    ///
+    /// `actor` is the authenticated decider when the signal came through
+    /// `Executor::answer_signal` (#193): the engine authorized the principal
+    /// against the node's approver list and the run's issuer BEFORE appending
+    /// this row, and recorded the principal's id. `None` means no decider
+    /// was recorded — a machine or internal signal (a raw journal append, or
+    /// a producer that predates #193). A raw journal append is still free
+    /// text — anyone who can reach the journal can write any `actor` — so
+    /// the guarantee is scoped to the answer API, not to this field.
+    /// `#[serde(default)]`: a stored row without the field deserializes as
+    /// `None`.
     SignalReceived {
         node: NodeId,
         payload: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
+    },
+    /// AG-8 #136: a business-level signal arrived, addressed by the key an
+    /// `AwaitSignal` node declares on itself (the `key` field of
+    /// `NodeKind::AwaitSignal`) rather than by node id. Folded LAST-wins per key,
+    /// exactly like `SignalReceived` is folded per node: an operator can correct a mistaken
+    /// delivery before the run resumes. At most one node declares a given key
+    /// (`Graph::validate_dag` rejects a shared key), so this resolves to one
+    /// node — and answers ONLY an `AwaitSignal`. A `HumanGate` is answerable
+    /// ONLY by [`JournalEvent::GateDecided`], so this bypasses no menu
+    /// validation, for the same reason `SignalReceived` does not.
+    ///
+    /// `actor` is the authenticated decider when the signal came through
+    /// `Executor::answer_signal_key` (#193): the engine authorized the
+    /// principal against the declaring node's approver list and the run's
+    /// issuer BEFORE appending this row, and recorded the principal's id.
+    /// `None` means no decider was recorded — a machine or internal signal
+    /// (a raw journal append, or a producer that predates #193). A raw
+    /// journal append is still free text — anyone who can reach the journal
+    /// can write any `actor` — so the guarantee is scoped to the answer API,
+    /// not to this field. `#[serde(default)]`: a stored row without the
+    /// field deserializes as `None`.
+    SignalReceivedKey {
+        key: String,
+        payload: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
     },
     /// SP-6 s2: a `HumanGate` has begun asking, carrying the MENU the human was shown.
     ///
@@ -317,10 +409,15 @@ pub enum JournalEvent {
     /// raw signal could answer one, `torii run signal --payload '{}'` would bypass every
     /// validation the slice adds.
     ///
-    /// `actor` is ATTRIBUTION, NOT AUTHENTICATION: it is whatever string the caller
-    /// supplied, so this answers "who claimed to decide", not "who decided". `note` is
-    /// `Option` because a `Complete` decision legitimately has none; the CLI separately
-    /// requires one for a `Fail` option (a documentation rule, not a safety rule).
+    /// `actor` is the authenticated decider when the decision came through
+    /// `Executor::answer_gate` (#193): the engine authorized the principal
+    /// against the node's approver list and the run's issuer BEFORE appending
+    /// this row, and recorded the principal's id. A raw journal append is
+    /// still free text — anyone who can reach the journal can write any
+    /// `actor` — so the guarantee is scoped to the answer API, not to this
+    /// field. `note` is `Option` because a `Complete` decision legitimately
+    /// has none; the CLI separately requires one for a `Fail` option (a
+    /// documentation rule, not a safety rule).
     GateDecided {
         node: NodeId,
         option: String,
@@ -410,10 +507,16 @@ pub enum JournalEvent {
     /// [`LoopGate::TextContains`](crate::graph::LoopGate::TextContains) both read
     /// `output["text"]`, and a dependent's `## Context` section renders the output as-is.
     ///
-    /// `actor` is ATTRIBUTION, NOT AUTHENTICATION — it is whatever string the caller
-    /// supplied — and it matters more here than on [`JournalEvent::GateDecided`]: a
-    /// gate's actor is an audit trail, whereas this one is recorded alongside text that
-    /// lands in the node's OUTPUT and so flows on into downstream model prompts.
+    /// `actor` is the authenticated answerer when the answer came through
+    /// `Executor::answer_agent` (#193): the engine authorized the principal
+    /// against the node's approver list and the run's issuer BEFORE appending
+    /// this row, and recorded the principal's id. A raw journal append is
+    /// still free text — anyone who can reach the journal can write any
+    /// `actor` — so the guarantee is scoped to the answer API, not to this
+    /// field. It matters more here than on [`JournalEvent::GateDecided`]: a
+    /// gate's actor is an audit trail, whereas this one is recorded alongside
+    /// text that lands in the node's OUTPUT and so flows on into downstream
+    /// model prompts.
     ///
     /// **`actor` is part of the node's OUTPUT, not journal-only attribution.** The
     /// completed node yields `{"text", "actor"}` (design §4 / AC2) — a SECOND canonical
@@ -561,12 +664,18 @@ pub enum JournalEvent {
     /// version of this doc said it did. The reason to keep the events apart is the menu
     /// vocabulary, not the decision's field set.)
     ///
-    /// `actor` is ATTRIBUTION, NOT AUTHENTICATION: whatever string the caller supplied,
-    /// so it answers "who claimed to decide", never "who decided", and must not be
-    /// branched on. A writer must REDACT it before appending, exactly as it redacts the
-    /// question — s3's whole-slice review found an unredacted `--as` to be a real
-    /// plaintext leak on this exact field (design §6; see the commentary at
-    /// `torii/src/cmd/human.rs`).
+    /// `actor` is the authenticated decider when the decision came through
+    /// `Executor::answer_loop_gate`/`answer_loop_once` (#193): the engine
+    /// authorized the principal against the loop's approver list and the
+    /// run's issuer BEFORE appending this row, and recorded the principal's
+    /// id. A raw journal append is still free text — anyone who can reach the
+    /// journal can write any `actor` — so the guarantee is scoped to the
+    /// answer APIs, not to this field. A writer must REDACT it before
+    /// appending, exactly as it redacts the question — s3's whole-slice review
+    /// found an unredacted `--as` to be a real plaintext leak on this exact
+    /// field (design §6; see the commentary at `torii/src/cmd/human.rs`).
+    /// (The answer APIs redact the principal id through the executor's
+    /// redactor at their own chokepoint.)
     ///
     /// **That obligation is the APPENDING writer's alone, and nothing downstream is a
     /// second line of defence.** Recorded here because the opposite is the natural
@@ -582,16 +691,19 @@ pub enum JournalEvent {
     /// redacted there. A loop gate's actor is written once and read only by an operator
     /// surface, so whatever reaches this field is what an audit reads forever.
     ///
-    /// The redaction therefore belongs at torii's decide path, and it has to be ADDED
-    /// there rather than inherited: `cmd::human::answer` redacts `--as` through
-    /// `redact_answer`, while `cmd::gate::decide` — the verb that will write THIS event —
-    /// deliberately does not, measuring the actor `Measured::AsGiven` on the ground that
-    /// `GateDecided.actor` goes through no redaction. A loop-gate branch bolted onto that
-    /// path inherits the gap silently, which is precisely how the s3 leak happened.
+    /// On the torii side, the redaction therefore belongs at torii's decide path, and
+    /// it has to be ADDED there rather than inherited: `cmd::human::answer` redacts
+    /// `--as` through `redact_answer`, while `cmd::gate::decide` — the verb that will
+    /// write THIS event — deliberately does not, measuring the actor
+    /// `Measured::AsGiven` on the ground that `GateDecided.actor` goes through no
+    /// redaction. A loop-gate branch bolted onto that path inherits the gap silently,
+    /// which is precisely how the s3 leak happened. (The engine-side answer APIs
+    /// redact at their own chokepoint, so a decision arriving through them carries
+    /// no unredacted actor either way.)
     ///
     /// **Why `actor` is REQUIRED**, a plain `String` exactly like
     /// [`JournalEvent::GateDecided`]'s and [`JournalEvent::AgentAnswered`]'s. A gate
-    /// decision is an APPROVAL, and an approval always records who claimed to give it.
+    /// decision is an APPROVAL, and an approval always records who gave it.
     /// That is not an analogy to s2: it is the same argument the s4 design makes for
     /// itself one section earlier (§3, "Expiry vs decision"), where reading expiry before
     /// the decision is justified on the ground that answering `continue` **authorizes
@@ -775,8 +887,13 @@ pub enum JournalEvent {
     /// `not_confirmed` refusal; `note` is journaled for the audit and is NOT shown to the
     /// model.
     ///
-    /// `actor` is ATTRIBUTION, NOT AUTHENTICATION, as on `GateDecided`: who may answer is the
-    /// operator surface's concern (`torii`), not the engine's.
+    /// `actor` is the authenticated answerer when the decision came through
+    /// `Executor::answer_tool_confirm` (#193): the engine authorized the
+    /// principal against the agent node's approver list and the run's issuer
+    /// BEFORE appending this row, and recorded the principal's id. A raw
+    /// journal append is still free text — anyone who can reach the journal
+    /// can write any `actor` — so the guarantee is scoped to the answer API,
+    /// not to this field.
     ToolConfirmDecided {
         node: NodeId,
         effect_id: EffectId,
@@ -859,6 +976,34 @@ pub enum JournalEvent {
     },
 }
 
+impl JournalEvent {
+    /// AG-8 #138: the durable-write caps on this event: today's is the signal
+    /// payload cap ([`MAX_SIGNAL_PAYLOAD_BYTES`]) on `SignalReceived` and
+    /// `SignalReceivedKey`. Returns [`JournalError::PayloadTooLarge`] when the
+    /// payload renders to more than the cap in JSON bytes — the append must
+    /// then write nothing, never truncate.
+    ///
+    /// Every [`ExecutionJournal`] implementation calls this before pushing, and
+    /// external writers (torii's `PgJournal`) should too: the method is the
+    /// enforcement, the caller's `run` is only carried into the error.
+    pub fn check_caps(&self, run: RunId) -> Result<(), JournalError> {
+        let payload = match self {
+            JournalEvent::SignalReceived { payload, .. }
+            | JournalEvent::SignalReceivedKey { payload, .. } => payload,
+            _ => return Ok(()),
+        };
+        let bytes = payload.to_string().len();
+        if bytes > MAX_SIGNAL_PAYLOAD_BYTES {
+            return Err(JournalError::PayloadTooLarge {
+                run,
+                bytes,
+                cap: MAX_SIGNAL_PAYLOAD_BYTES,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// A round-boundary checkpoint of a run's state (§7.4). Written to the journal's
 /// snapshot store (out-of-band — NOT an event in the log, so the control-flow
 /// event order stays byte-identical) after each scheduling round; the latest
@@ -910,6 +1055,27 @@ pub struct Snapshot {
     pub spent_micro_usd: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub money_budget_micro_usd: Option<u64>,
+    /// AG-8 #148: the executor version that wrote this snapshot — the version
+    /// fence for a tail-only resume, which cannot re-read `RunStarted`.
+    /// `#[serde(default)]` so pre-#148 snapshots deserialize as `""` (and
+    /// therefore refuse a tail resume: an empty version never matches an
+    /// executor's, and a same-binary writer always sets it). Skipped when
+    /// empty so a snapshot written before this field existed (or by a
+    /// backend without it) serializes byte-identically to before.
+    #[serde(default, skip_serializing_if = "is_empty_str")]
+    pub version: String,
+    /// AG-8 #148: the whole folded resume state at `seq`, serialized by the
+    /// executor (its own fold shape; an opaque blob to this struct). `None`
+    /// (the default) marks a snapshot written before this field existed — or a
+    /// backend that cannot carry it — and forces the resume onto the full fold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<serde_json::Value>,
+}
+
+/// `skip_serializing_if` predicate for the snapshot's version: an empty version
+/// is the pre-#148 shape, so it is omitted rather than written.
+fn is_empty_str(v: &str) -> bool {
+    v.is_empty()
 }
 
 /// `skip_serializing_if` predicate for the snapshot's money spend: zero is the
@@ -973,6 +1139,21 @@ pub trait ExecutionJournal: Send + Sync {
     }
 }
 
+/// AG-8 #142: the `SignalAwaited` first-wins fold, exported for consumers that
+/// read the journal without driving it. See the test for the semantics; this
+/// mirrors the executor's incremental fold arms exactly — keep the two in step.
+pub fn signal_deadlines(
+    events: &[(Seq, JournalEvent)],
+) -> std::collections::HashMap<NodeId, Option<chrono::DateTime<chrono::Utc>>> {
+    let mut map = std::collections::HashMap::new();
+    for (_, event) in events {
+        if let JournalEvent::SignalAwaited { node, deadline } = event {
+            map.entry(node.clone()).or_insert(*deadline);
+        }
+    }
+    map
+}
+
 #[cfg(test)]
 mod tests {
     use super::{FORMAT_VERSION, ObservationMeta};
@@ -1014,6 +1195,7 @@ mod tests {
                 total_tokens: 50_000,
             }),
             money_budget: None,
+            issuer: None,
         };
         let s = serde_json::to_string(&e).expect("serializes");
         let back: JournalEvent = serde_json::from_str(&s).expect("round-trips");
@@ -1040,6 +1222,7 @@ mod tests {
                 total_tokens: 50_000,
             }),
             money_budget: None,
+            issuer: None,
         };
         assert_eq!(
             serde_json::to_string(&started).unwrap(),
@@ -1059,6 +1242,42 @@ mod tests {
             serde_json::to_string(&super::Snapshot::default()).unwrap(),
             r#"{"seq":0,"completed":[],"skipped":[],"outputs":[],"spent":0,"budget":null}"#
         );
+    }
+
+    /// #193: an old journal (no issuer anywhere) loads as "no issuer" — the
+    /// approver lists then stand alone, exactly the pre-#193 behavior — and
+    /// the format stays at 1 because the field is additive.
+    #[test]
+    fn an_old_journal_loads_with_no_issuer() {
+        assert_eq!(FORMAT_VERSION, 1);
+        let e: JournalEvent =
+            serde_json::from_str(r#"{"RunStarted":{"version":"v1","budget":{"total_tokens":9}}}"#)
+                .expect("old RunStarted still loads");
+        match e {
+            JournalEvent::RunStarted { issuer, .. } => assert!(issuer.is_none()),
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// #193: the issuer round-trips through the journal.
+    #[test]
+    fn the_issuer_round_trips_through_the_journal() {
+        assert_eq!(FORMAT_VERSION, 1);
+        let started = JournalEvent::RunStarted {
+            version: "v1".into(),
+            budget: None,
+            money_budget: None,
+            issuer: Some(crate::principal::Principal::with_role("jerry", "ops")),
+        };
+        let back: JournalEvent =
+            serde_json::from_str(&serde_json::to_string(&started).unwrap()).unwrap();
+        match back {
+            JournalEvent::RunStarted { issuer, .. } => assert_eq!(
+                issuer,
+                Some(crate::principal::Principal::with_role("jerry", "ops"))
+            ),
+            other => panic!("wrong variant: {other:?}"),
+        }
     }
 
     /// AG-12: an old journal (no money fields anywhere) loads as "no money cap, no cost".
@@ -1085,6 +1304,85 @@ mod tests {
         );
     }
 
+    /// #193-followup: an old journal signal (no `actor`) loads as `None` — a
+    /// machine signal or a producer that predates the decider — and the format
+    /// stays at 1 because the field is additive. The serialization is also
+    /// byte-identical when `actor` is `None`, so old golden files see no change.
+    #[test]
+    fn an_old_signal_journal_loads_with_no_actor() {
+        assert_eq!(FORMAT_VERSION, 1);
+        let old_received =
+            r#"{"SignalReceived":{"node":"gate","payload":{"decision":"approved"}}}"#;
+        let e: JournalEvent =
+            serde_json::from_str(old_received).expect("old SignalReceived still loads");
+        match e {
+            JournalEvent::SignalReceived { actor, .. } => assert!(actor.is_none()),
+            other => panic!("wrong variant: {other:?}"),
+        }
+        let old_keyed =
+            r#"{"SignalReceivedKey":{"key":"order-42","payload":{"decision":"approved"}}}"#;
+        let e: JournalEvent =
+            serde_json::from_str(old_keyed).expect("old SignalReceivedKey still loads");
+        match e {
+            JournalEvent::SignalReceivedKey { actor, .. } => assert!(actor.is_none()),
+            other => panic!("wrong variant: {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_string(&JournalEvent::SignalReceived {
+                node: NodeId("gate".into()),
+                payload: serde_json::json!({"decision": "approved"}),
+                actor: None,
+            })
+            .expect("serializes"),
+            r#"{"SignalReceived":{"node":"gate","payload":{"decision":"approved"}}}"#,
+            "a `None` signal serializes byte-identically to before"
+        );
+        assert_eq!(
+            serde_json::to_string(&JournalEvent::SignalReceivedKey {
+                key: "order-42".into(),
+                payload: serde_json::json!({"decision": "approved"}),
+                actor: None,
+            })
+            .expect("serializes"),
+            r#"{"SignalReceivedKey":{"key":"order-42","payload":{"decision":"approved"}}}"#,
+            "a `None` keyed signal serializes byte-identically to before"
+        );
+    }
+
+    /// #193-followup: the authenticated decider round-trips through the journal.
+    #[test]
+    fn the_signal_actor_round_trips_through_the_journal() {
+        assert_eq!(FORMAT_VERSION, 1);
+        let received = JournalEvent::SignalReceived {
+            node: NodeId("gate".into()),
+            payload: serde_json::json!({"decision": "approved"}),
+            actor: Some("alice".into()),
+        };
+        let back: JournalEvent =
+            serde_json::from_str(&serde_json::to_string(&received).expect("serializes"))
+                .expect("round-trips");
+        match back {
+            JournalEvent::SignalReceived { actor, .. } => {
+                assert_eq!(actor.as_deref(), Some("alice"))
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+        let keyed = JournalEvent::SignalReceivedKey {
+            key: "order-42".into(),
+            payload: serde_json::json!({"decision": "approved"}),
+            actor: Some("bob".into()),
+        };
+        let back: JournalEvent =
+            serde_json::from_str(&serde_json::to_string(&keyed).expect("serializes"))
+                .expect("round-trips");
+        match back {
+            JournalEvent::SignalReceivedKey { actor, .. } => {
+                assert_eq!(actor.as_deref(), Some("bob"))
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
     /// AG-12: the money cap, a call's cost, the money raise and the snapshot's money half
     /// all round-trip — the fence stays at 1 because every one of them is additive.
     #[test]
@@ -1096,6 +1394,7 @@ mod tests {
             money_budget: Some(crate::budget::MoneyBudget {
                 total_micro_usd: 2_500_000,
             }),
+            issuer: None,
         };
         let back: JournalEvent =
             serde_json::from_str(&serde_json::to_string(&started).unwrap()).unwrap();
@@ -1340,6 +1639,7 @@ mod tests {
         let received = JournalEvent::SignalReceived {
             node: NodeId("gate".into()),
             payload: serde_json::json!({"decision": "approved"}),
+            actor: None,
         };
         let s = serde_json::to_string(&received).expect("serializes");
         let back: JournalEvent = serde_json::from_str(&s).expect("round-trips");
@@ -1857,6 +2157,64 @@ mod tests {
             offenders.is_empty(),
             "bare-name links to JournalEvent variants do not resolve; qualify them as \
              [`JournalEvent::<Variant>`]: {offenders:?}"
+        );
+    }
+    /// AG-8 #142: the `SignalAwaited` first-wins fold — the exported form of the
+    /// executor's incremental fold (`orchestrator::executor::support::fold_journal`),
+    /// for consumers that read the journal without driving it (torii's
+    /// run-signal/status surface kept its own copy; it calls this now).
+    ///
+    /// Semantics, mirroring the executor's arms exactly: the FIRST
+    /// `SignalAwaited` per node wins (`entry().or_insert`) — a later wait must
+    /// not push the deadline forward on every resume, or a run force-woken
+    /// every ten minutes with a one-hour timeout would never expire. A
+    /// deadline-LESS wait is a real value, `Some(node) -> None`, not a dropped
+    /// entry: the key answers "has this node begun waiting?", which is a
+    /// different question from "by when?". `events` must be in `load` order
+    /// (ascending `Seq`); non-signal events are ignored.
+    #[test]
+    fn signal_deadlines_is_first_wins_and_keeps_deadline_less_waits() {
+        let d = |s: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(s, 0).unwrap();
+        let ev = |seq: u64, node: &str, deadline: Option<i64>| {
+            (
+                seq,
+                JournalEvent::SignalAwaited {
+                    node: NodeId(node.into()),
+                    deadline: deadline.map(d),
+                },
+            )
+        };
+        let events = vec![
+            ev(1, "later", Some(100)),
+            (
+                2,
+                JournalEvent::RunStarted {
+                    version: "v1".into(),
+                    budget: None,
+                    money_budget: None,
+                    issuer: None,
+                },
+            ),
+            ev(3, "later", Some(999)),
+            ev(4, "forever", None),
+            ev(5, "forever", Some(50)),
+            (6, JournalEvent::RunCompleted),
+        ];
+        let got = super::signal_deadlines(&events);
+        assert_eq!(
+            got.get(&NodeId("later".into())),
+            Some(&Some(d(100))),
+            "first wait wins; the later one must not move the deadline"
+        );
+        assert_eq!(
+            got.get(&NodeId("forever".into())),
+            Some(&None),
+            "a deadline-less wait is a real value, folded as None"
+        );
+        assert_eq!(
+            got.get(&NodeId("other".into())),
+            None,
+            "nodes with no wait are absent"
         );
     }
 }

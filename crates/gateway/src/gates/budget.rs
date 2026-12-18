@@ -98,6 +98,7 @@ mod tests {
                 output_per_1k: 0.004,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }),
             catalog: None,
             supports_structured_output: true,
@@ -125,6 +126,7 @@ mod tests {
 
     fn test_router_config() -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -133,6 +135,14 @@ mod tests {
             timeout_ms: None,
             headers: HashMap::new(),
         }
+    }
+
+    /// The default caller-credential scope (gh#240), behind a `OnceLock`
+    /// because the `ctx` helper returns a borrowing `SelectionCtx`.
+    fn default_caller_credentials() -> &'static crate::selection::CallerCredentialScope {
+        static SCOPE: std::sync::OnceLock<crate::selection::CallerCredentialScope> =
+            std::sync::OnceLock::new();
+        SCOPE.get_or_init(crate::selection::CallerCredentialScope::default)
     }
 
     fn ctx<'a>(
@@ -159,6 +169,7 @@ mod tests {
             router_health: &NeverCooling,
             model_lockout: &NeverLocked,
             preferences: None,
+            caller_credentials: default_caller_credentials(),
         }
     }
 
@@ -258,6 +269,7 @@ mod tests {
             output_per_1k: 1.0,
             per_request: Some(2.5),
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         });
         model_config.max_output_tokens = 10_000;
         // 1000 input (free) + 100 output (0.1) + 2.5 fee = 2.6.

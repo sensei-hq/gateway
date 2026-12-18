@@ -70,6 +70,33 @@ locked models)`, which lets a durable consumer (the orchestrator) pause and
 resume at a concrete wake-up time rather than treating quota as fatal. This is
 the mechanism behind [quota demote-to-tier](quota-demote-to-tier.md).
 
+### A terminal failure mid-walk is scoped to its router (gh#196)
+
+`Gateway::execute` walks the chain and classifies each failure with the same
+`classify()` as the lockout sink, so the two agree. When that classification
+is **terminal** (`auth`, `credits_exhausted`), the failure is scoped to the
+router — the credential behind that router — that produced it, rather than to
+the whole chain:
+
+- The failed endpoint's lockout is recorded **exactly as before**
+  (`router:model` entry with `until = None`), unlocked by the same remedy
+  (credential rotation / top-up) as before.
+- A later candidate on the **same** router is skipped **without being
+  attempted** — it shares the dead credential, so dispatching it would only
+  spend the same failure again. Each such skip contributes a `Terminal` gate
+  for the same remedy, exactly like a selection-time model-lockout skip, so a
+  chain that is entirely terminally gated still exhausts into `AllGated`
+  (with `human_action`, and no `resume_after` for the terminal entries).
+- A later candidate on a **different** router is still tried: its credential
+  is untouched by this failure, so a 401 on one BYOK key no longer fails a
+  request whose chain has a healthy fallback on another provider.
+
+This changes nothing else. Lockout thresholds, cooldowns, escalation, and
+next-candidate selection order are untouched. A **non-terminal** failure whose
+error does not trigger fallback (for example `TokenExpired` — the bearer
+refresh signal from gh#36, which never locks out) still stops the whole walk,
+exactly as before: only a classified terminal limit is router-scoped.
+
 ## Scenarios
 
 ```gherkin
@@ -113,7 +140,7 @@ Feature: Model lockout
 
 ## Notes
 
-- In-memory / per-process today (like the circuit breaker). A future seam can persist lockout state for multi-instance sharing.
+- In-memory per process (like the circuit breaker), and shareable between `Gateway` instances (gh#197): `export_lockout_snapshot` / `apply_lockout_snapshot` (or all three via `export_health_snapshot` / `apply_health_snapshot`), single-entry `apply_lockout` / `clear_lockout`, and best-effort `on_lockout` announcements via `with_observer` so the caller can persist and replay.
 - Complemented by proactive [expiration tracking](../governance/expiration-tracking.md), which skips a credential *before* it fails.
 - **Provider-side, not subscription quota.** Lockout reacts to *upstream* limit signals (a model's 429/403/credits). The caller's own subscription `GatewayError::QuotaExceeded` (subject/tier — [governance/subscription-quota](../governance/subscription-quota.md)) is a separate **hard stop**, not a lockout, and must not fall over. Keep the two as distinct reason/error types.
 
@@ -150,6 +177,33 @@ Feature: Model lockout (additional)
     Given modelA is terminally auth-locked
     When refresh_router_keys installs a working key for its router
     Then modelA's auth lock is cleared and it is eligible again
+
+  Scenario: A terminal 401 falls over to a candidate on another router (gh#196)
+    Given a chain [modelA on router R1, modelB on router R2]
+    And modelA returns HTTP 401
+    When the request is routed
+    Then the request is served by modelB
+    And modelA is still locked out with reason "auth" and until = None
+
+  Scenario: A same-router candidate after a terminal failure is skipped, not attempted (gh#196)
+    Given a chain [modelA on router R1, modelA2 on router R1, modelB on router R2]
+    And modelA returns HTTP 401
+    When the request is routed
+    Then modelA2 is skipped without being attempted
+    And the request is served by modelB
+
+  Scenario: A chain entirely on the dead router exhausts as gated (gh#196)
+    Given a chain [modelA on router R1, modelA2 on router R1]
+    And modelA returns HTTP 401
+    When the request is routed
+    Then modelA2 is skipped without being attempted
+    And the run fails as AllGated with human_action "RotateCredential" and no resume_after
+
+  Scenario: A non-terminal non-trigger failure still stops the whole walk
+    Given a chain [modelA, modelB]
+    And modelA fails with an error that does not trigger fallback
+    When the request is routed
+    Then the walk stops and modelB is never tried
 
   Scenario: The gateway announces a lockout; the caller persists it
     Given modelA hits a provider quota

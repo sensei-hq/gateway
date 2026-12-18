@@ -118,6 +118,7 @@ mod tests {
 
     fn router(enabled: bool) -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: "https://example".into(),
             api_key_env: None,
             api_key: None,

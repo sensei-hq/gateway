@@ -3,7 +3,7 @@ title: Budget & Cost
 doctype: feature
 module: governance
 status: implemented
-source: crates/gateway/src/engine.rs, crates/kernel/src/types/cost.rs
+source: crates/gateway/src/engine/mod.rs, crates/kernel/src/types/cost.rs
 ---
 
 # Feature: Budget & Cost Metering
@@ -11,7 +11,7 @@ source: crates/gateway/src/engine.rs, crates/kernel/src/types/cost.rs
 - **Status:** Reference (reflects code as of 2026-07-17)
 - **Crate:** `gateway`
 - **Primary sources:** `src/budget.rs`, `src/types/cost.rs`, `src/types/config.rs`, `src/types/request.rs`
-- **Live wiring:** `src/selection.rs`, `src/types/error.rs`, `src/engine.rs`
+- **Live wiring:** `src/selection.rs`, `src/types/error.rs`, `src/engine/mod.rs`
 
 ---
 
@@ -28,10 +28,13 @@ output tokens. From those two rates the gateway computes two kinds of figures:
   `TokenUsage` (`input_tokens` / `output_tokens`) reported by the provider.
 
 Both use the same linear formula: `tokens / 1000 * price_per_1k`, summed over input
-and output. There is no tiering, no per-account quota, and no running daily/monthly
-ledger applied at request time — metering is purely per-request, per-token, in USD.
-(A `Budget` struct with daily/monthly limits exists in `cost.rs` but is not consulted
-by the request path; see §7.)
+and output, plus the flat `per_request` fee when the model declares one. On top of
+per-request metering, a store-backed gateway enforces per-subject and per-caller
+quota — requests, tokens and dollars over rolling day/week/month windows, with dollar
+limits **held before dispatch** (see the subscription-quota feature doc). There is no
+tiering of the per-token rates themselves. (A standalone `Budget` struct with
+daily/monthly limits exists in `cost.rs` but is not consulted by the request path;
+see §7.)
 
 The currency string is hard-coded to `"USD"` everywhere a cost or estimate is
 constructed.
@@ -45,24 +48,34 @@ Option<ModelPricing>`.
 
 ```rust
 pub struct ModelPricing {
-    pub input_per_1k: f64,          // USD per 1,000 input tokens
-    pub output_per_1k: f64,         // USD per 1,000 output tokens
-    pub per_request: Option<f64>,   // USD flat fee per request (optional)
+    pub input_per_1k: f64,              // USD per 1,000 input tokens
+    pub output_per_1k: f64,             // USD per 1,000 output tokens
+    pub per_request: Option<f64>,       // USD flat fee per request (optional)
+    pub cached_input_per_1k: Option<f64>, // USD per 1,000 CACHED input tokens (optional)
+    pub cache_write_per_1k: Option<f64>,  // USD per 1,000 cache-WRITE tokens (optional, gh#241)
 }
 ```
 
 - `input_per_1k` / `output_per_1k` are the per-1,000-token rates used by every cost
   calculation.
-- `per_request` is an optional flat per-request fee. **Caveat:** no code in the crate
-  currently reads `per_request` — neither `estimate_cost` nor `Cost::from_usage` add
-  it in. It is a defined-but-unused field today (see §7).
-- A model with `pricing: None` is treated as **free**: cost estimation yields no
-  estimate and the budget check is skipped for it (see §5).
+- `per_request` is an optional flat per-request fee, added by both the budget
+  estimate and `actual_cost` (`Cost::from_usage_with_fee_and_cached`).
+- `cached_input_per_1k` (gh#203) prices the cached-read portion of `TokenUsage`
+  (see §4). When `None`, cached reads bill at the full input rate.
+- `cache_write_per_1k` (gh#241) prices cache **writes** (`TokenUsage.cache_write_tokens`)
+  when set — some providers bill writes at a premium. When `None`, cache writes bill at
+  the full input rate.
+- A model with `pricing: None` is **unpriced — unknown, never free**: estimation yields
+  no estimate, its cost reports as `None` with basis `Unpriced` (never $0), a
+  request-scoped budget or a dollar cap skips it at selection (see §5), and an explicit
+  zero price (`input_per_1k: 0.0, output_per_1k: 0.0`, plus any `per_request` fee) is how
+  an operator declares a genuinely free local model.
 
 ### 2.1 Every value must be finite and non-negative (SP-ROUTE-1.1)
 
-`ModelPricing::validate()` rejects `NaN`, `±inf` and any negative value on all
-three fields. The reason is comparison, not arithmetic: a `NaN` estimate makes
+`ModelPricing::validate()` rejects `NaN`, `±inf` and any negative value on
+`input_per_1k`/`output_per_1k` and on each optional rate (`per_request`,
+`cached_input_per_1k`, `cache_write_per_1k`) when set. The reason is comparison, not arithmetic: a `NaN` estimate makes
 the routing comparator intransitive and Rust's `sort_by` **panics** on that,
 and a negative rate produces a negative estimate, which `sort: price` puts
 **first** — the cheapest slot won by a figure that is not a cost. (The free test
@@ -129,7 +142,8 @@ Notes:
 - The estimate is a **worst-case** figure: it assumes the model emits its full
   `max_output_tokens`. `minimum` is the input-only floor (no output generated);
   `maximum` equals `estimated` because the estimate already assumes maximum output.
-- `pricing.per_request` is **not** included.
+- `pricing.per_request` **is** included in the live selection estimate (§5); the
+  un-wired `budget.rs` copy in this section still excludes it.
 - Worked example (from the module tests, Haiku at `input_per_1k = 0.0008`,
   `output_per_1k = 0.004`, `1000` input / `500` max output tokens):
   `0.0008 + 0.002 = 0.0028` USD.
@@ -174,8 +188,9 @@ entry in `over_budget`.
 > **Caveat — this module is currently un-wired.** `estimate_cost`, `filter_by_budget`,
 > `AffordableModel`, and `BudgetFilterResult` are `pub` (the crate exposes `pub mod
 > budget`) but have **no callers inside the crate** outside `budget.rs`'s own tests.
-> The live request path enforces the budget with a near-identical private copy in
-> `selection.rs` (see §5). Both copies share the exact same formula.
+> The live request path enforces the budget through `BudgetGate` in `selection.rs`'s
+> gate list (see §5), whose estimate includes the `per_request` fee; the `budget.rs`
+> copy above still excludes it. Both copies share the same token arithmetic.
 
 ---
 
@@ -190,11 +205,22 @@ pub struct TokenUsage {
     pub input_tokens: u32,
     pub output_tokens: u32,
     pub total_tokens: u32,
+    pub cached_read_tokens: u32,   // input served from the prompt cache (subset of input)
+    pub cache_write_tokens: u32,   // input written into the prompt cache (NOT in input)
+    pub reasoning_tokens: u32,     // thinking/reasoning tokens, where reported
 }
 ```
 
 The raw token counts reported by a provider. Derives `Default` (all zero). Carried on
-`InferenceResponse.usage` and `StreamChunk.usage`.
+`InferenceResponse.usage` and `StreamChunk.usage`. The breakdown fields (gh#203) are
+populated where the provider reports them — OpenAI (`prompt_tokens_details.cached_tokens`,
+`completion_tokens_details.reasoning_tokens`), Anthropic (`cache_read_input_tokens` /
+`cache_creation_input_tokens`), Gemini (`cachedContentTokenCount` / `thoughtsTokenCount`) —
+and `0` where it reports nothing (Bedrock's Converse usage shape has no such counts).
+`input_tokens` **includes** cached reads on every adapter (Anthropic reports them
+separately, so the adapter folds them in); cache writes sit outside `input_tokens`;
+reasoning rides inside `output_tokens` where the provider counts it there. Old wire
+JSON without the breakdown fields still deserializes (each defaults to `0`).
 
 ### `Cost`
 
@@ -210,10 +236,11 @@ pub struct Cost {
 }
 ```
 
-The **actual** post-response cost. Two constructors:
+The **actual** post-response cost. Constructors:
 
 - `Cost::zero()` — all counts and costs `0`, `currency = "USD"`.
-- `Cost::from_usage(usage: &TokenUsage, input_per_1k, output_per_1k)`:
+- `Cost::from_usage(usage: &TokenUsage, input_per_1k, output_per_1k)` (and
+  `from_usage_with_fee`, which adds the flat `per_request` fee):
 
   ```text
   input_cost  = (usage.input_tokens  as f64 / 1000.0) * input_per_1k
@@ -222,7 +249,32 @@ The **actual** post-response cost. Two constructors:
   ```
 
   Unlike `estimate_cost`, this uses the **actual** `output_tokens`, not a maximum.
-  `currency` is `"USD"`. (`per_request` is not applied here either.)
+  `currency` is `"USD"`.
+
+- `Cost::from_usage_with_cached(usage, input_per_1k, output_per_1k, cached_per_1k)`
+  (and `from_usage_with_fee_and_cached`, which adds the fee) — gh#203. Cached reads
+  are priced at the cached rate instead of the full input rate:
+
+  ```text
+  input_cost = ((input − cached_read) / 1000) * input_per_1k
+             + (cached_read / 1000) * cached_per_1k   (saturating sub)
+  ```
+
+  A `None` cached rate bills cached reads at the full input rate (the old formula).
+  Cache writes (gh#241) bill at `pricing.cache_write_per_1k` when set, else at the full
+  input rate, inside the input cost either way.
+  The engine passes `pricing.cached_input_per_1k` here for `actual_cost` on both
+  the unary and streaming paths.
+
+- `Cost::from_pricing(&usage, &pricing)` (gh#241) — the one costing formula: the
+  arithmetic above fed the pricing's own fields (cached reads at
+  `cached_input_per_1k` else the input rate, cache writes at `cache_write_per_1k` else
+  the input rate, plus `per_request`). The engine prices every served call through it.
+- `Cost::flat(fee)` — a cost that is the flat fee alone (`total_cost = fee`, no usage).
+  This is how a zero-token-rate model with a `per_request` fee reports a cost with no
+  usage at all.
+- `request_fee()` — reads the flat part back out of any `Cost`
+  (`total_cost − input_cost − output_cost`, rounded to the nano-dollar, never negative).
 
 Carried on `InferenceResponse.actual_cost: Option<Cost>`.
 
@@ -242,6 +294,45 @@ The pre-flight estimate produced by `estimate_cost` (§3). Carried on
 `InferenceResponse.estimated_cost: Option<CostEstimate>` and on
 `SelectedModel.cost_estimate`.
 
+### `CostBasis` and `Attribution` (gh#241)
+
+Every terminal call is classified by **how its cost is known**, and carries that
+classification plus the exact amount caps were charged with, on the response, the
+stream events, the exhaustion errors and the ledger row alike:
+
+```rust
+pub enum CostBasis {
+    Priced,     // priced from reported usage (or a flat fee); cost is Some
+    Unpriced,   // no pricing configured; cost is None, never reported as zero
+    Unmetered,  // token-priced, served, adapter reported no usage
+    Presumed,   // failed after dispatch (timeout, mid-stream fault, abandoned)
+    Unbilled,   // failed before generation; charged 0
+}
+```
+
+`Attribution` is the one call's itemized bill — `call_id` (the ledger row's id, the
+idempotency key for a debit), `router`, `model`, `api_model_id`, `usage`, `cost`,
+`cost_basis`, `cost_estimated`, `charged_usd_micros`, `credential_source`. `cost` is
+`None` whenever the cost is unknown (`Unpriced`/`Unmetered`, and `Presumed` without
+reported usage); `charged_usd_micros` is what caps were actually charged, which for
+`Unmetered`/`Presumed` is the serving candidate's **presumption** (at most the amount
+held), and for `Unbilled` is `0`.
+
+The costing rule, by what the adapter reported and how the model is priced:
+
+| Situation | Basis | `cost` | Charged to caps |
+|---|---|---|---|
+| Usage reported, model priced | `Priced` | priced usage (+ fee) | the cost |
+| Zero token rates (± `per_request`), usage or not | `Priced` | the fee alone (`Cost::flat`) | the fee |
+| Token-priced, served, no usage reported | `Unmetered` | `None` | the candidate's presumption |
+| No pricing configured | `Unpriced` | `None` | skipped under a dollar cap; row `cost_usd: 0.0` |
+| Timeout / mid-stream fault / abandoned call | `Presumed` | `None` or a lower bound from reported usage | the presumption |
+| Rejected before generation (4xx, 401, 429, no adapter) | `Unbilled` | `None` | `0` |
+| Answered with usage, then rejected (`InputRejected` with usage) | `Priced` | priced from that usage | the cost (the walk still falls back) |
+
+There is no silent degradation: an unpriced model is never quietly free, and an
+unmetered call is never charged $0 against a dollar cap.
+
 ---
 
 ## 5. Request-scoped `budget` cap and the `BudgetExceeded` fallback trigger
@@ -257,7 +348,7 @@ pub struct InferenceRequest {
 }
 ```
 
-Flow of the value (`src/engine.rs`): the engine estimates input tokens from the
+Flow of the value (`src/engine/mod.rs`): the engine estimates input tokens from the
 payload (`estimate_input_tokens`) and builds a `SelectionCriteria` carrying
 `budget: request.budget` and `input_tokens`. Model selection then does the check.
 
@@ -279,8 +370,9 @@ if let (Some(budget), Some(est)) = (criteria.budget, &cost_estimate)
 Consequences:
 - A candidate is rejected only when `est.estimated > budget` (strictly over —
   exactly-at-budget passes, matching `filter_by_budget`'s inclusive `<=`).
-- A candidate with no `pricing` produces no estimate (`None`), so the `if let` guard
-  fails and the model **passes the budget check** (treated as free).
+- A candidate with no `pricing` produces no estimate (`None`): under a request-scoped
+  budget `BudgetGate` **skips** it (`SkipReason::UnpricedModel`), and under a dollar cap
+  it is withheld (`SkipReason::UnpricedUnderCostCap`, gh#241). With no budget at all it is admitted — unknown price is not a reason to refuse a call nobody capped.
 - When `request.budget` is `None`, no candidate is ever skipped for cost.
 - Over-budget candidates surface as `SkippedCandidate { reason: "over budget …" }` in
   the `SelectionResult.skipped` diagnostics — they are **filtered out**, not surfaced
@@ -325,12 +417,15 @@ Two related definitions exist:
 ## 7. Implementation notes & caveats
 
 - **Duplicated `estimate_cost`.** `budget.rs::estimate_cost` (free function, §3) and
-  `selection.rs::estimate_cost` (private method, §5) implement the identical formula.
-  The engine uses the `selection.rs` copy; the `budget.rs` module (and its
+  `selection.rs::estimate_cost` (private method, §5) share the token arithmetic but
+  differ on the fee: the live selection copy includes `per_request` (in both `estimated`
+  and `minimum`), the `budget.rs` copy excludes it. The engine enforces through
+  `BudgetGate` over the selection copy; the `budget.rs` module (and its
   `filter_by_budget` / `AffordableModel` / `BudgetFilterResult`) currently has no
   in-crate callers.
-- **`ModelPricing.per_request` is unused.** No cost calculation adds the flat
-  per-request fee; it round-trips through serde but never affects a figure.
+- **`ModelPricing.per_request` is charged everywhere.** The live estimate, `actual_cost`
+  (via `Cost::from_pricing`), dollar holds and the flat-priced `Cost::flat` path all add
+  the fee; it prices media/TTS/image models whose responses carry no usage.
 - **`maximum` carries no extra information.** In every `CostEstimate` produced today,
   `maximum == estimated`, because the estimate already assumes full output.
 - **`Budget` struct is not request-scoped state.** `cost.rs` defines
@@ -345,16 +440,11 @@ Two related definitions exist:
 
 ## 8. Future work (NOT YET IMPLEMENTED)
 
-> The following describes intended direction only. None of it is implemented in the
-> code today; do not rely on it.
-
-Subscription/quota-based auth is expected to add **tiered and quota-based metering
-alongside** the per-token dollar metering described above — not replacing it. A
-request would still be metered per token in USD, but additionally counted against a
-plan tier and/or a per-account quota (e.g. daily/monthly allowances of the kind the
-existing `Budget` struct hints at). That work is tracked separately in the gateway
-roadmap under the **AUTH** track and is out of scope for the current per-request budget
-cap.
+> Superseded: the subscription/quota metering sketched here has **shipped** — see the
+> subscription-quota feature doc for tier quotas, per-caller caps (`CallerCaps`),
+> `require_auth`, dollar holds and the hard-cap contract that run alongside the
+> per-request budget cap above. The standalone `Budget` struct in §7 remains unwired;
+> it is not the quota mechanism.
 
 ## Scenarios
 

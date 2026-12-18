@@ -8,19 +8,25 @@ Short, task-oriented snippets. All assume a configured `gateway` from
 Three modes on `InferenceRequest`, in precedence order:
 
 ```rust
-// 1. Pin an exact model (+ optionally its router).
+// 1. Call one model directly: a `router` and a `model`, both.
 InferenceRequest { model: Some("gpt-4o".into()), router: Some("openai".into()), chain: None, .. }
 
 // 2. Use a named fallback chain (tries candidates in priority order).
 InferenceRequest { model: None, router: None, chain: Some("chat".into()), .. }
 
-// 3. Constrain to a router and let selection pick a model on it.
-InferenceRequest { model: None, router: Some("openai".into()), chain: None, .. }
+// 3. Name nothing: the gateway picks a chain for the capability (the lowest
+//    chain id among the matches, so name the chain when it matters).
+InferenceRequest { model: None, router: None, chain: None, .. }
 ```
 
-A caller-pinned `model` always wins. With a `chain`, failures walk to the next
-candidate when the error is in the chain's `fallback_triggers`. The `attempts`
-field on the response is the full trail (what was tried, what failed, why).
+A direct call needs both halves. A `model` with no `router`, or a `router` with
+no `model`, selects nothing and ends in `NoCandidates`: the gateway does not
+look up a model's router for you. A `chain` beside a `model` with no `router`
+is `InvalidRequest`; to keep a chain to some of its models, send the chain with
+`routing.only.models`. The provider is always asked for the selected
+candidate's `api_model_id`. With a `chain`, failures walk to the next candidate
+when the error is in the chain's `fallback_triggers`. The `attempts` field on
+the response is the full trail (what was tried, what failed, why).
 
 ## Shape routing per request
 
@@ -191,7 +197,7 @@ let gateway = Gateway::new(config, adapters, cb).with_store(store); // a store i
 
 // Request: tag it with the subject + tier (resolved by your auth layer / Kavach).
 let req = InferenceRequest {
-    auth: Some(AuthContext { subject_id: team_uuid, tier: Some("free".into()) }),
+    auth: Some(AuthContext { subject_id: team_uuid, tier: Some("free".into()), caller: None }),
     .. // capability, payload, etc.
 };
 // Over quota ⇒ Err(GatewayError::QuotaExceeded { .. }) BEFORE any provider call.
@@ -199,7 +205,51 @@ let req = InferenceRequest {
 
 No store, no `auth`, or no matching tier ⇒ no enforcement (unchanged behaviour).
 Units: `Requests | InputTokens | OutputTokens | TotalTokens | CostUsdMillis`;
-windows are rolling `Day | Week | Month`.
+windows are rolling `Day | Week | Month`. A refusal is
+`GatewayError::QuotaExceeded { unit, window, limit, used, subject, requested }` —
+`subject` names the key refused (a caller id for caller caps) and `requested` the
+delta (for a dollar limit, the hold).
+
+## Per-caller caps and `require_auth` (gh#241)
+
+Stamp `caller` on the auth context to meter (and cap) the individual caller
+beside the subject's tier quota — rows fold under both keys, and the caller's
+limits reserve atomically alongside the subject's:
+
+```rust
+let req = InferenceRequest {
+    auth: Some(AuthContext {
+        subject_id: team_uuid,
+        tier: Some("free".into()),
+        caller: Some(CallerCaps {
+            id: caller_uuid,
+            limits: vec![QuotaLimit { unit: MeterUnit::CostUsdMillis, window: Window::Day, limit: 500 }], // $0.50/day for this caller
+        }),
+    }),
+    .. // capability, payload, etc.
+};
+```
+
+Dollar limits (subject-side in tier config, or per-caller) hold the dearest
+candidate's worst case before dispatch and settle at actuals; they **refuse to
+engage** unless the store holds atomically (`enforces_hard_caps() == true` —
+checked at build by `Gateway::try_new_with_store`, per request with
+`InvalidConfig` otherwise). Verify your store with the conformance suite:
+`gateway::store_conformance::{usage_accounting, hard_caps, holds_expire}`
+(feature `conformance`).
+
+`ConstraintsConfig.require_auth = true` refuses auth-less requests
+(`InvalidRequest`) on every path — identity required, not a cap. Unpriced
+candidates are skipped under a dollar cap (`UnpricedUnderCostCap`); when nothing
+priced remains the call ends `AllGated` with `HumanAction::DeclarePricing`.
+
+## BYOK with `caller_only` (gh#240)
+
+Per-request caller credentials ride `InferenceRequest.credentials`
+(`{ "<router_id>": "<api_key>" }`); `credential_policy: CallerOnly` presents only
+caller keys (fail-closed `AllGated`/`ProvideCredential` when none resolves),
+while the default `OperatorFallback` uses the router's own key when no entry
+matches. Rows record `credential_source` — never the key.
 
 ## Tool calling
 
@@ -298,7 +348,8 @@ let req = InferenceRequest {
         keep_alive: None,    // Ollama only
     },
     budget: None, auth: None, panel: None, consensus: None,
-    allow_fallback: true, credentials: Default::default(), routing: None,
+    allow_fallback: true, credentials: Default::default(),
+    credential_policy: Default::default(), routing: None,
 };
 
 let resp = gateway.execute(&req).await?;
@@ -331,6 +382,7 @@ use gateway::types::config::{ModelConfig, ModelPricing, RouterConfig};
 
 let builder = GatewayBuilder::new()
     .add_router("cloudflare", RouterConfig {
+        adapter: None, // adapter kind (defaults to the router id)
         // The account id is part of every path; the adapter appends /run/@cf/cloudflare/<model>.
         url: "https://api.cloudflare.com/client/v4/accounts/<account_id>/ai".into(),
         api_key_env: Some("CLOUDFLARE_API_TOKEN".into()), // a Workers AI token (Read + Edit)
@@ -372,6 +424,7 @@ llama-server -m Bespoke-Nimble-9B-v3-Q4_K_M.gguf --alias nimble-v3 --port 8091 -
 ```rust
 let builder = builder
     .add_router("llamacpp", RouterConfig {
+        adapter: None, // adapter kind (defaults to the router id)
         url: "http://localhost:8091".into(), // the adapter appends /v1/systemone
         api_key_env: None,                   // keyless unless you started it with --api-key
         api_key: None,

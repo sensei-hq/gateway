@@ -3,7 +3,7 @@ title: Streaming
 doctype: feature
 module: inference
 status: implemented
-source: crates/gateway/src/engine.rs
+source: crates/gateway/src/engine/mod.rs
 ---
 
 # Streaming
@@ -14,11 +14,11 @@ are reassembled along the way.
 
 Source of truth:
 
-- `crates/gateway/src/types/request.rs` — `StreamChunk`, `StreamingToolCall`, `StreamEvent`
+- `crates/kernel/src/types/request.rs` — `StreamChunk`, `StreamingToolCall`, `StreamEvent`
 - `crates/gateway/src/adapters/mod.rs` — the `InferenceAdapter::stream` trait method
-- `crates/gateway/src/adapters/anthropic.rs` — `AnthropicStreamState`, `process_stream_bytes`, `process_sse_line`
-- `crates/gateway/src/adapters/openai.rs` — `OpenAiStreamState`, its `process_sse_line`
-- `crates/gateway/src/adapters/ollama.rs` — the simpler `bytes_stream` variant
+- `crates/cloud-providers/src/anthropic/mod.rs` — `AnthropicStreamState`, `process_stream_bytes`, `process_sse_line`
+- `crates/cloud-providers/src/openai.rs` — `OpenAiStreamState`, its `process_sse_line`
+- `crates/cloud-providers/src/ollama.rs` — the simpler `bytes_stream` variant
 
 ---
 
@@ -229,6 +229,61 @@ polling helper used by the async media adapters.)
 
 All streaming adapters additionally reject non-`Chat` payloads up front with
 `ProviderError { message: "streaming is only supported for chat payloads" }`.
+
+---
+
+## Engine stream dispatch and redaction
+
+Above the adapter pipeline, `Gateway::execute_stream`
+(`crates/gateway/src/engine/stream.rs`) selects candidates like the
+unary `execute`, walks them pre-first-byte (a setup failure or a
+terminal limit scoped to its router steps the chain down; a
+`StreamEvent::ProviderSwitch` is emitted ahead of the next candidate),
+then forwards the winning adapter's `StreamChunk`s as
+`StreamEvent::Chunk`s. A mid-stream error is terminal — bytes are
+already sent, so no fallover exists past first byte — and a completed
+candidate ends with `StreamEvent::Done`.
+
+**Redaction at dispatch (gh#208).** When a `StreamRedactor`
+(`crates/gateway/src/engine/redact.rs`) is wired via
+`Gateway::with_stream_redactor`, the walker applies it to each yielded
+chunk's `content` immediately before the `StreamEvent::Chunk` yield —
+the same position and pure-string shape as the orchestrator executor's
+dispatch-time redaction (`redact_text` per chunk before hooks). Unwired
+(`None`) chunks pass through verbatim, so every existing gateway is
+byte-identical. Tool-call deltas are NOT scrubbed by this seam: they are
+structured fragments the journal redacts whole at its own redaction
+point, and scrubbing partial JSON text per fragment would corrupt the
+arguments.
+
+**The chunk-boundary limit.** Each chunk is judged on its own text, so
+a secret split across two provider chunks matches nothing in either
+chunk alone and survives. That is inherent to provider tokenization —
+chunk boundaries are the provider's arbitrary, not the text's. A
+consumer needing whole-text guarantees must reassemble the stream and
+redact once over the full text, exactly as the orchestrator does before
+journaling. The seam guarantees only that anything recognizable
+*inside* a single chunk never reaches the consumer in the clear.
+
+**Held delivery for `response_format` requests (gh#239).** When the
+request carries a `response_format`, the walker does not yield chunks
+as they arrive. Each would-be chunk is redacted exactly as above and
+held, together with any accrued `ProviderSwitch` events, while the
+pre-redaction text accumulates in a validation buffer that never
+leaves the generator. At completion the unredacted text is checked
+against the compiled contract (an intermediate tool turn — declared
+tools, `tool_choice` not `none`, tool calls carried — is exempt). A
+pass releases the held events in order, then the usual `Done`. A
+failure drops everything held and terminates with a single
+`StreamEvent::Error` whose `code` is `structured_output_invalid`, whose
+message never contains reply text, and whose `attribution` carries the
+tokens and cost the provider billed; no `Done` and no `ProviderSwitch`
+are emitted, and no second candidate is tried. A mid-stream fault on
+a held stream follows the ordinary fault path, with the held chunks
+dropped. Because delivery is held, a contract stream's first byte
+arrives only at completion — consumers with per-event or idle
+timeouts must size them for the whole generation, not the first
+token.
 
 ---
 

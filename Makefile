@@ -13,7 +13,8 @@
 ##
 ## Consumed by sensei (sensei-hq/sensei) as a git dependency (`gateway` /
 ## `local-providers` / `local-engine`) pinned by tag. A release here is just a
-## tag: `make bump` bumps every crate version + the site package in lockstep,
+## tag: `make bump` bumps every crate version + the site package + the README
+## consumer pin in lockstep,
 ## commits, tags, and pushes — then
 ## sensei re-pins the git dep to the new tag. There are no binaries to publish
 ## (this is a library), so the tag push has no release artifacts to build.
@@ -155,6 +156,10 @@ bump: ## Bump version, commit, tag, push (v=patch|minor|major|<version>)
 	@# The SvelteKit site (site/package.json) tracks the same version. Anchored to
 	@# the indented top-level "version" key so nested dep versions are untouched.
 	@sed -i '' -E "s/^([[:space:]]*\"version\"): \"[^\"]*\"/\1: \"$(_v)\"/" site/package.json
+	@# The README's consumer dependency examples pin the release tag. Rewrite the
+	@# `tag = "vX.Y.Z"` pins in lockstep so the README never drifts from the
+	@# workspace version (this is what drifted to v0.14.0 while the tag moved on).
+	@sed -i '' -E "s/tag = \"v[^\"]*\"/tag = \"v$(_v)\"/" README.md
 	@# Cargo.lock records every WORKSPACE MEMBER's version, so the sed above makes
 	@# it stale. CI builds with `--locked`, which refuses to update it — v0.6.0
 	@# shipped a tag whose lockfile said 0.5.1 while every manifest said 0.6.0, and
@@ -163,7 +168,7 @@ bump: ## Bump version, commit, tag, push (v=patch|minor|major|<version>)
 	@# and does so AFTER `git add`, leaving the change unstaged.
 	@cargo metadata --format-version 1 --offline >/dev/null 2>&1 \
 	  || cargo metadata --format-version 1 >/dev/null
-	@git add crates/*/Cargo.toml site/package.json Cargo.lock
+	@git add crates/*/Cargo.toml site/package.json Cargo.lock README.md
 	@git commit -m "chore: bump to v$(_v)"
 	@git tag -a "v$(_v)" -m "gateway v$(_v)"
 	@git push origin HEAD

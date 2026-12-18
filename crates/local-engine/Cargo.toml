@@ -1,6 +1,6 @@
 [package]
 name = "sensei-local-engine"
-version = "0.15.0"
+version = "0.17.0"
 edition = "2024"
 description = "Model resolvers (managed / Ollama / external) + Hugging Face pull for the sensei gateway"
 license = "MIT"
@@ -40,7 +40,9 @@ tracing = "0.1"
 # reqwest major, rustls-only (0.13 defaults to rustls; no native-tls/openssl).
 hf-hub = { version = "1.0", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
-sysinfo = { version = "0.39", default-features = false, features = ["disk", "system"], optional = true }
+# `0.38`, not `0.39`: every 0.39.x requires rustc 1.95, above the workspace
+# MSRV (1.91.1). 0.38 still carries one sysinfo major with xet-runtime.
+sysinfo = { version = "0.38", default-features = false, features = ["disk", "system"], optional = true }
 # Coldboot target: the supervisor loads a local-providers adapter and registers
 # it. Optional + feature-gated (the engine wings above). local-providers carries
 # a dev-dep back on local-engine (embedded_llama tests) — that reverse edge is

@@ -3,7 +3,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
 use crate::async_job::{JobConfig, poll_until_complete};
-use crate::base::build_client;
+use crate::base::{build_client, error_from_response};
 use kernel::types::config::RouterConfig;
 use kernel::types::error::GatewayError;
 use kernel::types::io::{ImageRequest, ImageResponse, VideoRequest, VideoResponse};
@@ -32,7 +32,6 @@ struct ReplicatePredictionResponse {
 // ---------------------------------------------------------------------------
 
 const BASE_URL: &str = "https://api.replicate.com/v1";
-const DEFAULT_MODEL: &str = "tencent/hunyuan-video";
 
 fn require_api_key(config: &RouterConfig) -> Result<String, GatewayError> {
     crate::base::require_api_key(config, "replicate")
@@ -84,6 +83,10 @@ impl ReplicateAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for ReplicateAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "replicate"
     }
@@ -102,7 +105,7 @@ impl kernel::adapters::capability::ImageModel for ReplicateAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| "black-forest-labs/flux-schnell".to_string());
+            .ok_or_else(|| crate::base::missing_model_error("replicate", "image"))?;
 
         let input = serde_json::json!({ "prompt": req.prompt });
         let body = ReplicatePredictionRequest {
@@ -121,12 +124,7 @@ impl kernel::adapters::capability::ImageModel for ReplicateAdapter {
 
         let status = resp.status();
         if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(GatewayError::ProviderError {
-                adapter: "replicate".into(),
-                message: body_text,
-                status: Some(status.as_u16()),
-            });
+            return Err(error_from_response("replicate", resp).await);
         }
 
         let prediction: ReplicatePredictionResponse =
@@ -150,12 +148,7 @@ impl kernel::adapters::capability::ImageModel for ReplicateAdapter {
                 .await?;
 
             if !resp.status().is_success() {
-                let body_text = resp.text().await.unwrap_or_default();
-                return Err(GatewayError::ProviderError {
-                    adapter: "replicate".into(),
-                    message: body_text,
-                    status: None,
-                });
+                return Err(error_from_response("replicate", resp).await);
             }
 
             let pred: ReplicatePredictionResponse =
@@ -216,7 +209,7 @@ impl kernel::adapters::capability::VideoModel for ReplicateAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .ok_or_else(|| crate::base::missing_model_error("replicate", "video"))?;
 
         // 1. Create prediction
         let mut input = serde_json::json!({ "prompt": req.prompt });
@@ -240,12 +233,7 @@ impl kernel::adapters::capability::VideoModel for ReplicateAdapter {
 
         let status = resp.status();
         if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
-            return Err(GatewayError::ProviderError {
-                adapter: "replicate".into(),
-                message: body_text,
-                status: Some(status.as_u16()),
-            });
+            return Err(error_from_response("replicate", resp).await);
         }
 
         let prediction: ReplicatePredictionResponse =
@@ -270,12 +258,7 @@ impl kernel::adapters::capability::VideoModel for ReplicateAdapter {
                 .await?;
 
             if !resp.status().is_success() {
-                let body_text = resp.text().await.unwrap_or_default();
-                return Err(GatewayError::ProviderError {
-                    adapter: "replicate".into(),
-                    message: body_text,
-                    status: None,
-                });
+                return Err(error_from_response("replicate", resp).await);
             }
 
             let pred: ReplicatePredictionResponse =
@@ -409,5 +392,81 @@ mod tests {
         let resp2: ReplicatePredictionResponse = serde_json::from_str(json_array).unwrap();
         let url2 = extract_video_url(resp2.output.as_ref().unwrap()).unwrap();
         assert_eq!(url2, "https://replicate.delivery/video1.mp4");
+    }
+
+    // gh#207: no baked-in fallback models — a call with no `model` is a
+    // clear `InvalidRequest` (image/video classes are distinct). The keyed
+    // config passes the auth check so the model check fires pre-network.
+
+    fn keyed_config() -> RouterConfig {
+        RouterConfig {
+            adapter: None,
+            url: "http://127.0.0.1:9".into(),
+            api_key_env: None,
+            api_key: Some("test-key".into()),
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: Some(1000),
+            headers: std::collections::HashMap::new(),
+        }
+    }
+
+    fn assert_missing_model(err: &GatewayError) {
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(
+                    message.contains("replicate"),
+                    "names the adapter: {message}"
+                );
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn image_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ImageModel;
+        let adapter = ReplicateAdapter::new().unwrap();
+        let req = ImageRequest {
+            model: None,
+            prompt: "A cat".into(),
+            size: None,
+            quality: None,
+            style: None,
+            n: 1,
+        };
+        let err = adapter
+            .generate_image(&keyed_config(), &req)
+            .await
+            .unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn video_without_model_is_invalid_request() {
+        use kernel::adapters::capability::VideoModel;
+        let adapter = ReplicateAdapter::new().unwrap();
+        let req = VideoRequest {
+            model: None,
+            prompt: "A cat".into(),
+            duration_secs: Some(5),
+            resolution: None,
+        };
+        let err = adapter
+            .generate_video(&keyed_config(), &req)
+            .await
+            .unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[test]
+    fn replicate_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = ReplicateAdapter::new().expect("a replicate adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
     }
 }

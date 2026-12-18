@@ -77,6 +77,7 @@ impl crate::adapters::DecisionModel for Decider {
         };
         if call <= self.reject_first {
             return Err(GatewayError::InputRejected {
+                usage: None,
                 adapter: self.id.clone(),
                 message: "this host ignores images".into(),
             });
@@ -96,6 +97,9 @@ impl crate::adapters::DecisionModel for Decider {
                 input_tokens: 174,
                 output_tokens: 1,
                 total_tokens: 175,
+                cached_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
             model: req.model.clone(),
             degraded: false,
@@ -105,6 +109,7 @@ impl crate::adapters::DecisionModel for Decider {
 
 fn router() -> RouterConfig {
     RouterConfig {
+        adapter: None,
         url: "http://localhost".into(),
         api_key_env: None,
         api_key: None,
@@ -213,9 +218,12 @@ fn decision_request(state: serde_json::Value, questions: DecisionQuestions) -> I
         consensus: None,
         allow_fallback: true,
         credentials: Default::default(),
+        credential_policy: Default::default(),
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        session_id: None,
+        project_id: None,
     }
 }
 
@@ -324,8 +332,9 @@ async fn a_state_too_large_for_a_short_context_model_skips_it_without_dispatch()
         .expect("small state served by the primary");
     assert_eq!((ollama.calls(), openrouter.calls()), (1, 0));
 
-    // A 4096-char state (~1366 tokens) cannot fit: skipped without dispatch.
-    gw.execute(&text_only(json!("x".repeat(4096))))
+    // A 20000-char state (~2500 cl100k tokens) cannot fit: skipped without
+    // dispatch. (A run of one byte merges ~8 per token.)
+    gw.execute(&text_only(json!("x".repeat(20_000))))
         .await
         .expect("served by the large-window candidate");
     assert_eq!(ollama.calls(), 1, "the 1024-token candidate was gated out");

@@ -14,9 +14,10 @@ use super::*;
 use serde::{Deserialize, Serialize};
 
 use kernel::types::cost::TokenUsage;
+use kernel::types::io::ChatRequest;
 use kernel::types::request::{
-    MediaAttachment, MediaSource, MessageContent, StreamingToolCall, ToolCall, ToolChoice,
-    ToolDefinition,
+    MediaAttachment, MediaSource, MessageContent, ResponseFormat, StreamingToolCall,
+    ThinkingConfig, ToolCall, ToolChoice, ToolDefinition,
 };
 
 // ---------------------------------------------------------------------------
@@ -44,6 +45,66 @@ pub(super) struct AnthropicRequest {
     pub(super) tools: Vec<AnthropicTool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) tool_choice: Option<serde_json::Value>,
+    /// Extended thinking (gh#203): Anthropic's `thinking` wire knob,
+    /// mapped from [`ThinkingConfig::Budget`] — the only thinking mode
+    /// this wire shape can express.
+    /// Native structured output (gh#239 S8): `output_config.format`
+    /// for a `JsonSchema` response format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) output_config: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) thinking: Option<AnthropicThinking>,
+}
+
+/// Anthropic extended-thinking wire value (gh#203).
+#[derive(Debug, Serialize)]
+pub(super) struct AnthropicThinking {
+    #[serde(rename = "type")]
+    thinking_type: &'static str, // always "enabled" for now
+    budget_tokens: u32,
+}
+
+/// Gateway `response_format` → Anthropic `output_config` wire value
+/// (gh#239 S8). `JsonSchema` maps to Anthropic's native
+/// `output_config.format` (`{"type": "json_schema", "schema": …}` —
+/// no `name`/`strict` keys, which Anthropic does not take);
+/// `JsonObject` has no Anthropic equivalent and is refused with the
+/// `what` the caller surfaces as `Unsupported`.
+pub(super) fn to_anthropic_output_config(
+    rf: Option<&ResponseFormat>,
+) -> Result<Option<serde_json::Value>, &'static str> {
+    match rf {
+        None => Ok(None),
+        Some(ResponseFormat::JsonObject) => Err("response_format json_object"),
+        Some(ResponseFormat::JsonSchema { schema, .. }) => Ok(Some(serde_json::json!({
+            "format": {"type": "json_schema", "schema": schema}
+        }))),
+    }
+}
+
+/// Gateway `ThinkingConfig` → Anthropic `thinking` wire value (gh#203).
+/// Only [`ThinkingConfig::Budget`] maps; an [`ThinkingConfig::Effort`]
+/// has no equivalent here (`None` — the caller records the loss, see
+/// [`cache_thinking_loss`]).
+pub(super) fn to_anthropic_thinking(
+    thinking: &Option<ThinkingConfig>,
+) -> Option<AnthropicThinking> {
+    match thinking {
+        Some(ThinkingConfig::Budget { budget_tokens }) => Some(AnthropicThinking {
+            thinking_type: "enabled",
+            budget_tokens: *budget_tokens,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether the request asked for a cache/thinking mode this wire shape
+/// cannot honour (gh#203) — the caller records it on the response's
+/// `degraded` flag instead of silently dropping it. `cacheable` is
+/// always honoured here (`cache_control`); only an effort-mode think
+/// request is a loss.
+pub(super) fn cache_thinking_loss(req: &ChatRequest) -> bool {
+    matches!(req.thinking, Some(ThinkingConfig::Effort { .. }))
 }
 
 /// Gateway `ToolChoice` → Anthropic `tool_choice` wire value (gh#97):
@@ -84,6 +145,11 @@ pub(super) struct AnthropicMessage {
 enum OutContentBlock {
     Text {
         text: String,
+        /// Prompt-caching breakpoint (gh#203): `cache_control` marks the
+        /// prefix through this block for caching. `None` on every block
+        /// but the requested breakpoint.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<serde_json::Value>,
     },
     /// Mirrored back when continuing a multi-turn tool-calling
     /// conversation. `input` is a JSON object — we deserialize the
@@ -102,9 +168,7 @@ enum OutContentBlock {
     /// Vision input. Anthropic accepts either a base64-encoded inline
     /// payload (with `media_type`) or a URL (since 2024) — the
     /// [`AnthropicImageSource`] discriminator picks between them.
-    Image {
-        source: AnthropicImageSource,
-    },
+    Image { source: AnthropicImageSource },
 }
 
 /// Anthropic image source — the inner `source` field of an
@@ -123,8 +187,7 @@ enum AnthropicImageSource {
 #[derive(Debug, Deserialize)]
 pub(super) struct AnthropicResponse {
     pub(super) content: Vec<ContentBlock>,
-    #[allow(dead_code)]
-    stop_reason: Option<String>,
+    pub(super) stop_reason: Option<String>,
     pub(super) usage: AnthropicUsage,
 }
 
@@ -147,12 +210,29 @@ pub(super) struct ContentBlock {
     input: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct AnthropicUsage {
     #[serde(default)]
     input_tokens: u32,
     #[serde(default)]
     output_tokens: u32,
+    /// Cache-write tokens (gh#203), when the provider reports them.
+    #[serde(default)]
+    cache_creation_input_tokens: u32,
+    /// Cache-read tokens (gh#203), when the provider reports them.
+    #[serde(default)]
+    cache_read_input_tokens: u32,
+    /// Thinking-token breakdown (gh#203), when the provider reports it.
+    #[serde(default)]
+    output_tokens_details: Option<OutputTokensDetails>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct OutputTokensDetails {
+    #[serde(default)]
+    thinking_tokens: Option<u32>,
+    #[serde(default)]
+    redacted_thinking_tokens: Option<u32>,
 }
 
 // Streaming event types
@@ -171,6 +251,16 @@ struct StreamEvent {
     content_block: Option<StreamContentBlockStart>,
     #[serde(default)]
     delta: Option<StreamDelta>,
+    #[serde(default)]
+    usage: Option<AnthropicUsage>,
+    /// `message_start` payload (#241 S3b): carries the input-side usage
+    /// (input + cache counts) the `message_delta` usage omits.
+    #[serde(default)]
+    message: Option<StreamMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamMessage {
     #[serde(default)]
     usage: Option<AnthropicUsage>,
 }
@@ -243,8 +333,8 @@ pub(super) fn extract_system(messages: &[Message], system: &Option<String>) -> O
 ///   `{type: "tool_use", id, name, input}` blocks. `input` is a JSON
 ///   object — we parse the gateway's JSON-string arguments back into
 ///   one, falling back to a string node on malformed input.
-pub(super) fn build_messages(messages: &[Message]) -> Vec<AnthropicMessage> {
-    messages
+pub(super) fn build_messages(messages: &[Message], cacheable: bool) -> Vec<AnthropicMessage> {
+    let mut out: Vec<AnthropicMessage> = messages
         .iter()
         .filter(|m| m.role != MessageRole::System)
         .map(|m| {
@@ -261,7 +351,18 @@ pub(super) fn build_messages(messages: &[Message]) -> Vec<AnthropicMessage> {
                 content: build_content_blocks(m),
             }
         })
-        .collect()
+        .collect();
+    // gh#203: when cacheable, mark the FIRST message's first text block
+    // with `cache_control` — the stable prefix (system-adjacent turns
+    // that do not change every call) caches across calls, while the
+    // trailing turns that do change stay unmarked.
+    if cacheable
+        && let Some(first) = out.first_mut()
+        && let Some(OutContentBlock::Text { cache_control, .. }) = first.content.first_mut()
+    {
+        *cache_control = Some(serde_json::json!({"type": "ephemeral"}));
+    }
+    out
 }
 
 /// Compose the `Vec<OutContentBlock>` for a single gateway message.
@@ -275,7 +376,10 @@ fn build_content_blocks(m: &Message) -> Vec<OutContentBlock> {
     match &m.content {
         MessageContent::Text { text } => {
             if !text.is_empty() {
-                blocks.push(OutContentBlock::Text { text: text.clone() });
+                blocks.push(OutContentBlock::Text {
+                    text: text.clone(),
+                    cache_control: None,
+                });
             }
             for att in &m.attachments {
                 if let Some(block) = attachment_to_block(att) {
@@ -382,10 +486,66 @@ pub(super) fn extract_tool_calls(content: &[ContentBlock]) -> Vec<ToolCall> {
 }
 
 pub(super) fn usage_from_anthropic(usage: &AnthropicUsage) -> TokenUsage {
+    // gh#203: Anthropic reports cache reads/writes BESIDE input_tokens,
+    // while every other provider folds cache reads INTO input. The
+    // normalised `input_tokens` includes cache reads so the cost
+    // formula (`(input − cached_read) × input + cached_read × cached`)
+    // is provider-independent; cache writes stay outside input
+    // (unbilled, as before).
+    let input = usage.input_tokens + usage.cache_read_input_tokens;
     TokenUsage {
-        input_tokens: usage.input_tokens,
+        input_tokens: input,
         output_tokens: usage.output_tokens,
-        total_tokens: usage.input_tokens + usage.output_tokens,
+        total_tokens: input + usage.output_tokens,
+        cached_read_tokens: usage.cache_read_input_tokens,
+        cache_write_tokens: usage.cache_creation_input_tokens,
+        reasoning_tokens: usage
+            .output_tokens_details
+            .as_ref()
+            .map(|d| d.thinking_tokens.unwrap_or(0) + d.redacted_thinking_tokens.unwrap_or(0))
+            .unwrap_or(0),
+    }
+}
+
+/// Merge the `message_start` usage (input side) with the `message_delta`
+/// usage (output side) into the terminal chunk's usage (#241 S3b). A field
+/// the delta leaves at zero falls back to the start value — Anthropic's
+/// `message_delta` usage carries only `output_tokens` on the wire shape
+/// this adapter streams.
+fn merge_stream_usage(
+    start: Option<&AnthropicUsage>,
+    delta: Option<&AnthropicUsage>,
+) -> Option<TokenUsage> {
+    match (start, delta) {
+        (Some(s), Some(d)) => Some(usage_from_anthropic(&AnthropicUsage {
+            input_tokens: if d.input_tokens > 0 {
+                d.input_tokens
+            } else {
+                s.input_tokens
+            },
+            output_tokens: if d.output_tokens > 0 {
+                d.output_tokens
+            } else {
+                s.output_tokens
+            },
+            cache_creation_input_tokens: if d.cache_creation_input_tokens > 0 {
+                d.cache_creation_input_tokens
+            } else {
+                s.cache_creation_input_tokens
+            },
+            cache_read_input_tokens: if d.cache_read_input_tokens > 0 {
+                d.cache_read_input_tokens
+            } else {
+                s.cache_read_input_tokens
+            },
+            output_tokens_details: d
+                .output_tokens_details
+                .clone()
+                .or_else(|| s.output_tokens_details.clone()),
+        })),
+        (Some(s), None) => Some(usage_from_anthropic(s)),
+        (None, Some(d)) => Some(usage_from_anthropic(d)),
+        (None, None) => None,
     }
 }
 
@@ -416,6 +576,9 @@ pub(super) struct AnthropicStreamState {
         Pin<Box<dyn Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>>,
     pub(super) line_buf: String,
     pub(super) tool_calls: BTreeMap<u32, StreamingToolCall>,
+    /// Input-side usage remembered from `message_start` (#241 S3b), merged
+    /// into the terminal chunk at `message_delta`.
+    pub(super) usage: Option<AnthropicUsage>,
     pub(super) pending: VecDeque<Result<StreamChunk, GatewayError>>,
     pub(super) eof: bool,
 }
@@ -501,7 +664,7 @@ fn process_sse_line(state: &mut AnthropicStreamState, line: &str) {
                 .as_ref()
                 .and_then(|d| d.stop_reason.clone())
                 .or_else(|| Some("end_turn".to_string()));
-            let usage = event.usage.as_ref().map(usage_from_anthropic);
+            let usage = merge_stream_usage(state.usage.as_ref(), event.usage.as_ref());
             let tool_calls: Vec<ToolCall> = std::mem::take(&mut state.tool_calls)
                 .into_values()
                 .filter_map(StreamingToolCall::finalize)
@@ -533,7 +696,14 @@ fn process_sse_line(state: &mut AnthropicStreamState, line: &str) {
                 }));
             }
         }
-        // ping / message_start / others — framing only.
+        // message_start carries the input-side usage; remember it for the
+        // terminal chunk (#241 S3b).
+        "message_start" => {
+            if let Some(u) = event.message.as_ref().and_then(|m| m.usage.clone()) {
+                state.usage = Some(u);
+            }
+        }
+        // ping / others — framing only.
         _ => {}
     }
 }
@@ -545,6 +715,115 @@ fn process_sse_line(state: &mut AnthropicStreamState, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kernel::types::request::ThinkingConfig;
+
+    #[test]
+    fn usage_from_anthropic_carries_cache_breakdown() {
+        // gh#203: Anthropic reports cache reads/writes separately from
+        // input_tokens; the adapter normalises input_tokens to include
+        // cache reads so cost math is uniform across providers.
+        let json = r#"{
+            "input_tokens": 200,
+            "output_tokens": 500,
+            "cache_creation_input_tokens": 800,
+            "cache_read_input_tokens": 600
+        }"#;
+        let usage: AnthropicUsage = serde_json::from_str(json).unwrap();
+        let mapped = usage_from_anthropic(&usage);
+        assert_eq!(mapped.input_tokens, 800, "input + cache reads");
+        assert_eq!(mapped.output_tokens, 500);
+        assert_eq!(mapped.total_tokens, 1300);
+        assert_eq!(mapped.cached_read_tokens, 600);
+        assert_eq!(mapped.cache_write_tokens, 800);
+        assert_eq!(mapped.reasoning_tokens, 0);
+    }
+
+    #[test]
+    fn cacheable_marks_first_text_block_with_cache_control() {
+        let messages = vec![
+            Message::text(MessageRole::User, "Read the docs."),
+            Message::text(MessageRole::Assistant, "Done."),
+        ];
+        let out = build_messages(&messages, true);
+        let json = serde_json::to_value(&out).unwrap();
+        // cache_control on the FIRST message's first text block (the
+        // stable prefix), not on later turns.
+        assert_eq!(
+            json[0]["content"][0]["cache_control"],
+            serde_json::json!({"type": "ephemeral"})
+        );
+        assert!(json[1]["content"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn uncacheable_marks_no_cache_control() {
+        let messages = vec![Message::text(MessageRole::User, "Hi")];
+        let out = build_messages(&messages, false);
+        let json = serde_json::to_value(&out).unwrap();
+        assert!(json[0]["content"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn budget_thinking_maps_to_native_thinking_block() {
+        let body = AnthropicRequest {
+            model: "claude-sonnet".into(),
+            messages: Vec::new(),
+            max_tokens: 10000,
+            system: None,
+            temperature: None,
+            top_p: None,
+            stop_sequences: Vec::new(),
+            stream: false,
+            tools: Vec::new(),
+            tool_choice: None,
+            output_config: None,
+            thinking: to_anthropic_thinking(&Some(ThinkingConfig::Budget {
+                budget_tokens: 4096,
+            })),
+        };
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(
+            json["thinking"],
+            serde_json::json!({"type": "enabled", "budget_tokens": 4096})
+        );
+    }
+
+    #[test]
+    fn effort_thinking_has_no_wire_mapping_and_records_loss() {
+        use kernel::types::io::ChatRequest;
+        use kernel::types::request::ReasoningEffort;
+        assert!(
+            to_anthropic_thinking(&Some(ThinkingConfig::Effort {
+                effort: ReasoningEffort::High,
+            }))
+            .is_none()
+        );
+        let req = ChatRequest {
+            model: None,
+            messages: Vec::new(),
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: Some(ThinkingConfig::Effort {
+                effort: ReasoningEffort::High,
+            }),
+        };
+        assert!(cache_thinking_loss(&req));
+        let budget = ChatRequest {
+            thinking: Some(ThinkingConfig::Budget {
+                budget_tokens: 1024,
+            }),
+            ..req
+        };
+        assert!(!cache_thinking_loss(&budget));
+    }
 
     #[test]
     fn chat_request_builds_expected_anthropic_body() {
@@ -569,15 +848,16 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
 
-        let model = req
-            .model
-            .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        // gh#207: the request pins the model explicitly — there is no
+        // adapter-level fallback to mirror here.
+        let model = req.model.clone().expect("test sets an explicit model");
         let body = AnthropicRequest {
             model: model.clone(),
-            messages: build_messages(&req.messages),
+            messages: build_messages(&req.messages, false),
             max_tokens: req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             system: extract_system(&req.messages, &req.system),
             temperature: req.temperature,
@@ -586,6 +866,8 @@ mod tests {
             stream: false,
             tools: build_tools(&req.tools),
             tool_choice: req.tool_choice.as_ref().map(to_anthropic_tool_choice),
+            output_config: None,
+            thinking: None,
         };
 
         let json = serde_json::to_value(&body).unwrap();
@@ -603,7 +885,7 @@ mod tests {
     fn build_anthropic_request_basic() {
         let messages = vec![Message::text(MessageRole::User, "Hello")];
 
-        let anthropic_messages = build_messages(&messages);
+        let anthropic_messages = build_messages(&messages, false);
         let body = AnthropicRequest {
             model: "claude-haiku-4-5-20250414".to_string(),
             messages: anthropic_messages,
@@ -615,6 +897,8 @@ mod tests {
             stream: false,
             tools: Vec::new(),
             tool_choice: None,
+            output_config: None,
+            thinking: None,
         };
 
         let json = serde_json::to_value(&body).unwrap();
@@ -641,7 +925,7 @@ mod tests {
         let system = Some("You are helpful.".to_string());
 
         let extracted = extract_system(&messages, &system);
-        let anthropic_messages = build_messages(&messages);
+        let anthropic_messages = build_messages(&messages, false);
 
         let body = AnthropicRequest {
             model: "claude-haiku-4-5-20250414".to_string(),
@@ -654,6 +938,8 @@ mod tests {
             stream: false,
             tools: Vec::new(),
             tool_choice: None,
+            output_config: None,
+            thinking: None,
         };
 
         let json = serde_json::to_value(&body).unwrap();
@@ -680,19 +966,19 @@ mod tests {
         let extracted = extract_system(&messages, &None);
         assert_eq!(extracted.as_deref(), Some("Be concise."));
 
-        let anthropic_messages = build_messages(&messages);
+        let anthropic_messages = build_messages(&messages, false);
 
         // System message is removed, 3 remaining
         assert_eq!(anthropic_messages.len(), 3);
         assert_eq!(anthropic_messages[0].role, "user");
         assert!(matches!(
             anthropic_messages[0].content.as_slice(),
-            [OutContentBlock::Text { text }] if text == "Hello",
+            [OutContentBlock::Text { text, .. }] if text == "Hello",
         ));
         assert_eq!(anthropic_messages[1].role, "assistant");
         assert!(matches!(
             anthropic_messages[1].content.as_slice(),
-            [OutContentBlock::Text { text }] if text == "Hi!",
+            [OutContentBlock::Text { text, .. }] if text == "Hi!",
         ));
         // Tool result message: role mapped to "user", body becomes a
         // single `tool_result` block carrying the tool_use_id.
@@ -764,6 +1050,45 @@ mod tests {
     }
 
     #[test]
+    fn a_streamed_message_reports_input_and_cache_tokens_from_message_start() {
+        // #241 S3b: message_start carries the input-side usage;
+        // message_delta carries only output. The terminal chunk must
+        // report both, normalised like usage_from_anthropic.
+        let mut state = empty_anthropic_stream_state();
+        process_stream_bytes(
+            &mut state,
+            b"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude\",\"content\":[],\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":20,\"output_tokens\":1}}}\n",
+        );
+        process_stream_bytes(
+            &mut state,
+            b"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n",
+        );
+        process_stream_bytes(
+            &mut state,
+            b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":15}}\n",
+        );
+
+        let terminal = state
+            .pending
+            .back()
+            .expect("message_delta emits the terminal chunk")
+            .as_ref()
+            .expect("terminal chunk is Ok");
+        let usage = terminal
+            .usage
+            .clone()
+            .expect("terminal chunk carries usage");
+        assert_eq!(
+            usage.input_tokens, 120,
+            "input 100 + cache reads 20, normalised"
+        );
+        assert_eq!(usage.cached_read_tokens, 20);
+        assert_eq!(usage.cache_write_tokens, 10);
+        assert_eq!(usage.output_tokens, 15);
+        assert_eq!(usage.total_tokens, 135);
+    }
+
+    #[test]
     fn parse_stream_message_delta() {
         let json = r#"{"type":"message_delta","usage":{"output_tokens":15}}"#;
 
@@ -782,6 +1107,7 @@ mod tests {
             byte_stream: Box::pin(futures::stream::empty()),
             line_buf: String::new(),
             tool_calls: BTreeMap::new(),
+            usage: None,
             pending: VecDeque::new(),
             eof: false,
         }
@@ -935,7 +1261,7 @@ mod tests {
     #[test]
     fn build_messages_emits_tool_result_block_for_tool_role() {
         let msgs = vec![Message::tool_result("tu_01", "{\"temp\":72}")];
-        let json = serde_json::to_value(build_messages(&msgs)).unwrap();
+        let json = serde_json::to_value(build_messages(&msgs, false)).unwrap();
         let arr = json.as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["role"], "user");
@@ -951,7 +1277,7 @@ mod tests {
     fn build_messages_appends_url_image_block_for_image_attachment() {
         let msg = Message::text(MessageRole::User, "what's in this?")
             .with_attachment(MediaAttachment::image_url("https://ex.com/cat.jpg"));
-        let json = serde_json::to_value(build_messages(&[msg])).unwrap();
+        let json = serde_json::to_value(build_messages(&[msg], false)).unwrap();
         let blocks = json[0]["content"].as_array().unwrap();
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0]["type"], "text");
@@ -965,7 +1291,7 @@ mod tests {
     fn build_messages_appends_base64_image_block_with_media_type() {
         let msg = Message::text(MessageRole::User, "see this")
             .with_attachment(MediaAttachment::image_base64("Zm9v", "image/png"));
-        let json = serde_json::to_value(build_messages(&[msg])).unwrap();
+        let json = serde_json::to_value(build_messages(&[msg], false)).unwrap();
         let blocks = json[0]["content"].as_array().unwrap();
         assert_eq!(blocks[1]["type"], "image");
         assert_eq!(blocks[1]["source"]["type"], "base64");
@@ -984,7 +1310,7 @@ mod tests {
             },
             mime_type: None,
         });
-        let json = serde_json::to_value(build_messages(&[msg])).unwrap();
+        let json = serde_json::to_value(build_messages(&[msg], false)).unwrap();
         assert_eq!(json[0]["content"][1]["source"]["media_type"], "image/jpeg");
     }
 
@@ -992,7 +1318,7 @@ mod tests {
     fn build_messages_emits_image_only_block_when_text_is_empty() {
         let msg = Message::text(MessageRole::User, "")
             .with_attachment(MediaAttachment::image_url("https://ex.com/x.png"));
-        let json = serde_json::to_value(build_messages(&[msg])).unwrap();
+        let json = serde_json::to_value(build_messages(&[msg], false)).unwrap();
         let blocks = json[0]["content"].as_array().unwrap();
         // Empty text would be noise; the image block stands alone.
         assert_eq!(blocks.len(), 1);
@@ -1013,7 +1339,7 @@ mod tests {
             }],
             attachments: vec![],
         };
-        let json = serde_json::to_value(build_messages(&[msg])).unwrap();
+        let json = serde_json::to_value(build_messages(&[msg], false)).unwrap();
         let blocks = json[0]["content"].as_array().unwrap();
         assert_eq!(blocks.len(), 2, "text block + tool_use block");
         assert_eq!(blocks[0]["type"], "text");
@@ -1040,7 +1366,7 @@ mod tests {
             }],
             attachments: vec![],
         };
-        let json = serde_json::to_value(build_messages(&[msg])).unwrap();
+        let json = serde_json::to_value(build_messages(&[msg], false)).unwrap();
         let blocks = json[0]["content"].as_array().unwrap();
         assert_eq!(blocks.len(), 1, "empty text block should be elided");
         assert_eq!(blocks[0]["type"], "tool_use");
@@ -1122,5 +1448,34 @@ mod tests {
         let calls = extract_tool_calls(&resp.content);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "get_weather");
+    }
+
+    #[test]
+    fn json_schema_becomes_output_config_format() {
+        let schema = serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}});
+        let rf = ResponseFormat::JsonSchema {
+            name: "test".to_string(),
+            schema: schema.clone(),
+            strict: true,
+        };
+        let out = to_anthropic_output_config(Some(&rf)).expect("JsonSchema maps");
+        assert_eq!(
+            out,
+            Some(serde_json::json!({
+                "format": {"type": "json_schema", "schema": schema}
+            }))
+        );
+    }
+
+    #[test]
+    fn json_object_has_no_anthropic_equivalent() {
+        let err = to_anthropic_output_config(Some(&ResponseFormat::JsonObject))
+            .expect_err("JsonObject refused");
+        assert_eq!(err, "response_format json_object");
+    }
+
+    #[test]
+    fn no_response_format_serializes_no_output_config() {
+        assert_eq!(to_anthropic_output_config(None).expect("None maps"), None);
     }
 }

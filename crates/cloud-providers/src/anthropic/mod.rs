@@ -6,24 +6,27 @@ use futures::Stream;
 use futures::stream::StreamExt;
 use reqwest::Client;
 
-use crate::base::{build_client, error_from_response, resolve_api_key};
+use crate::base::{
+    bounded_stream, build_client, build_streaming_client, error_from_response, resolve_api_key,
+    resolve_timeout,
+};
 use kernel::types::config::RouterConfig;
 use kernel::types::error::GatewayError;
-use kernel::types::io::{ChatRequest, ChatResponse};
+use kernel::types::io::{ChatRequest, ChatResponse, FinishReason};
 use kernel::types::request::{Message, MessageRole, StreamChunk};
 
 mod convert;
 use convert::{
     AnthropicRequest, AnthropicResponse, AnthropicStreamState, build_messages, build_tools,
-    extract_system, extract_text, extract_tool_calls, process_stream_bytes,
-    to_anthropic_tool_choice, usage_from_anthropic,
+    cache_thinking_loss, extract_system, extract_text, extract_tool_calls, process_stream_bytes,
+    to_anthropic_output_config, to_anthropic_thinking, to_anthropic_tool_choice,
+    usage_from_anthropic,
 };
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-const DEFAULT_MODEL: &str = "claude-haiku-4-5-20250414";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 1024;
 
@@ -127,6 +130,10 @@ impl AnthropicAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for AnthropicAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "anthropic"
     }
@@ -147,21 +154,22 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
-        // Anthropic has no native JSON-schema response mode (gh#97) — reject
-        // explicitly so the caller falls back instead of getting a silently
-        // unstructured reply.
-        if req.response_format.is_some() {
-            return Err(GatewayError::Unsupported {
-                adapter: "anthropic".into(),
-                what: "response_format".into(),
-            });
-        }
+            .ok_or_else(|| crate::base::missing_model_error("anthropic", "chat"))?;
+        // gh#239 S8: JsonSchema rides Anthropic's native
+        // `output_config.format`; JsonObject has no equivalent and is
+        // refused explicitly so the caller falls back.
+        let output_config =
+            to_anthropic_output_config(req.response_format.as_ref()).map_err(|what| {
+                GatewayError::Unsupported {
+                    adapter: "anthropic".into(),
+                    what: what.into(),
+                }
+            })?;
         let extracted_system = extract_system(&req.messages, &req.system);
 
         let body = AnthropicRequest {
             model: model.clone(),
-            messages: build_messages(&req.messages),
+            messages: build_messages(&req.messages, req.cacheable),
             max_tokens: req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             system: extracted_system,
             temperature: req.temperature,
@@ -170,6 +178,8 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             stream: false,
             tools: build_tools(&req.tools),
             tool_choice: req.tool_choice.as_ref().map(to_anthropic_tool_choice),
+            output_config,
+            thinking: to_anthropic_thinking(&req.thinking),
         };
 
         let url = format!("{}/v1/messages", config.url.trim_end_matches('/'));
@@ -194,6 +204,12 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
         let content = extract_text(&anthropic_resp.content);
         let tool_calls = extract_tool_calls(&anthropic_resp.content);
         let usage = usage_from_anthropic(&anthropic_resp.usage);
+        // gh#202: normalise the wire `stop_reason` (`end_turn`/`max_tokens`/
+        // `tool_use`/…) so a token-cap truncation is visible non-streaming.
+        let finish_reason = FinishReason::classify(
+            anthropic_resp.stop_reason.as_deref(),
+            !tool_calls.is_empty(),
+        );
 
         Ok(ChatResponse {
             content: if content.is_empty() {
@@ -204,7 +220,11 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             tool_calls,
             usage: Some(usage),
             model: Some(model),
-            degraded: false,
+            finish_reason,
+            // gh#203: an effort-mode think request has no wire
+            // equivalent here — the reply is complete, but the loss is
+            // recorded rather than silently dropped.
+            degraded: cache_thinking_loss(req),
         })
     }
 
@@ -222,22 +242,26 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
         let model = req
             .model
             .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
-        if req.response_format.is_some() {
-            return Err(GatewayError::Unsupported {
-                adapter: "anthropic".into(),
-                what: "response_format".into(),
-            });
-        }
+            .ok_or_else(|| crate::base::missing_model_error("anthropic", "chat"))?;
+        let output_config =
+            to_anthropic_output_config(req.response_format.as_ref()).map_err(|what| {
+                GatewayError::Unsupported {
+                    adapter: "anthropic".into(),
+                    what: what.into(),
+                }
+            })?;
         let extracted_system = extract_system(&req.messages, &req.system);
 
         // Streaming tools are supported (gh#103): the SSE pipeline already
         // accumulates `input_json_delta` fragments into StreamChunk
         // tool_calls. Passing `tools: Vec::new()` here previously made every
         // streamed tool turn answer with plain text and no tool calls.
+        // NOTE (gh#203): streamed chunks carry no capability-loss channel,
+        // so an unhonoured effort-mode think request is unmarked here.
+        // The unary `chat` path records it.
         let body = AnthropicRequest {
-            model,
-            messages: build_messages(&req.messages),
+            model: model.clone(),
+            messages: build_messages(&req.messages, req.cacheable),
             max_tokens: req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             system: extracted_system,
             temperature: req.temperature,
@@ -246,13 +270,28 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             stream: true,
             tools: build_tools(&req.tools),
             tool_choice: req.tool_choice.as_ref().map(to_anthropic_tool_choice),
+            output_config,
+            thinking: to_anthropic_thinking(&req.thinking),
         };
 
+        // Per-call streaming client (gh#194): the resolved timeout bounds
+        // connect, first byte, and inter-chunk idle — never the whole
+        // stream. `self.client` stays for the unary path.
+        let timeout = resolve_timeout(config);
+        let client = build_streaming_client(config)?;
         let url = format!("{}/v1/messages", config.url.trim_end_matches('/'));
-        let response = apply_request_headers(self.client.post(&url), &api_key, config)
-            .json(&body)
-            .send()
-            .await?;
+        let response = tokio::time::timeout(
+            timeout,
+            apply_request_headers(client.post(&url), &api_key, config)
+                .json(&body)
+                .send(),
+        )
+        .await
+        .map_err(|_| GatewayError::Timeout {
+            adapter: "anthropic".into(),
+            model: model.clone(),
+            duration_ms: timeout.as_millis() as u64,
+        })??;
 
         let status = response.status();
 
@@ -265,6 +304,7 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             byte_stream,
             line_buf: String::new(),
             tool_calls: BTreeMap::new(),
+            usage: None,
             pending: VecDeque::new(),
             eof: false,
         };
@@ -292,7 +332,12 @@ impl kernel::adapters::capability::ChatModel for AnthropicAdapter {
             }
         });
 
-        Ok(Box::pin(stream))
+        Ok(bounded_stream(
+            Box::pin(stream),
+            timeout,
+            "anthropic",
+            &model,
+        ))
     }
 }
 
@@ -322,6 +367,7 @@ mod tests {
 
     fn config_with_headers(headers: std::collections::HashMap<String, String>) -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: "https://api.anthropic.com".to_string(),
             api_key_env: None,
             api_key: None,
@@ -424,6 +470,7 @@ mod tests {
         // Requires ANTHROPIC_API_KEY env var
         let adapter = AnthropicAdapter::new().unwrap();
         let config = RouterConfig {
+            adapter: None,
             url: "https://api.anthropic.com".to_string(),
             api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
             api_key: None,
@@ -447,11 +494,91 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
 
         let response = adapter.chat(&config, &req).await.unwrap();
         assert!(response.content.is_some());
         assert!(!response.content.unwrap().is_empty());
         assert!(response.usage.is_some());
+    }
+
+    // gh#207: no baked-in fallback model — a call with no `model` is a
+    // clear `InvalidRequest`, never the (unpublished-era) default id.
+    fn keyed_config() -> RouterConfig {
+        RouterConfig {
+            adapter: None,
+            url: "http://127.0.0.1:9".into(),
+            api_key_env: None,
+            api_key: Some("test-key".into()),
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: Some(1000),
+            headers: std::collections::HashMap::new(),
+        }
+    }
+
+    fn assert_missing_model(err: &GatewayError) {
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(
+                    message.contains("anthropic"),
+                    "names the adapter: {message}"
+                );
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
+
+    fn none_chat() -> kernel::types::io::ChatRequest {
+        kernel::types::io::ChatRequest {
+            model: None,
+            messages: vec![Message::text(MessageRole::User, "Hello".to_string())],
+            system: None,
+            max_tokens: Some(64),
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let adapter = AnthropicAdapter::new().unwrap();
+        let err = adapter
+            .chat(&keyed_config(), &none_chat())
+            .await
+            .unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let adapter = AnthropicAdapter::new().unwrap();
+        let err = match adapter.chat_stream(&keyed_config(), &none_chat()).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected InvalidRequest, got Ok"),
+        };
+        assert_missing_model(&err);
+    }
+
+    #[test]
+    fn anthropic_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = AnthropicAdapter::new().expect("an anthropic adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
+        );
     }
 }

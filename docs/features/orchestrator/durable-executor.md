@@ -79,7 +79,11 @@ provider⇒`RunPaused`, R3). Default tools use the structural key ⇒ byte-ident
   **halts** (never a silent re-run or re-memoize).
 - **Version fence** — `RunStarted` records the executor `version`. A resume by
   an executor of a different version is refused (`VersionFenceMismatch`) rather
-  than folding a journal it may misinterpret.
+  than folding a journal it may misinterpret. The one exception (AG-8 #163):
+  a mismatch that is *only* a moved registry generation — both versions carry
+  `#cfg`, the base matches, only the generation differs — resumes and re-pins
+  to the current generation, journalling a `RunRePinned` marker (terminal
+  runs re-read folded: no marker).
 
 ## Resume / fold
 
@@ -94,6 +98,16 @@ and
 - **partial** ⇒ folds every `EffectRecorded` into a memo keyed by `effect_id`,
   then drives the tail — replaying the completed prefix with **no gateway call
   and no duplicate journal events**, and appending `RunCompleted` once.
+
+With a stateful round-boundary `Snapshot` (AG-8 #148), the
+partial resume skips the full load: it parses the snapshot's serialized fold
+(the whole resume state at the snapshot `Seq`), fences on the snapshot's
+recorded version, and folds only the journal tail past it — producing an
+identical fold. A snapshot without state (pre-#148 or an unsupported backend)
+falls back to the full fold; a state that does not parse, or whose coverage
+disagrees with its `seq`, fails loud. Snapshots are written at every
+round boundary with the fold folded through that moment, so the stored state
+is exact at its `seq` and stable across the crash seam.
 
 Journal `append` errors are **strict**: a backend write failure aborts the run
 loudly as `OrchestratorError::Journal`, never swallowed. Node failures are both
@@ -142,6 +156,13 @@ Feature: Durable executor (spine)
     When an executor of version "v2" tries to resume it
     Then it refuses with VersionFenceMismatch { recorded: "v1", current: "v2" }
     And the gateway is never called
+
+  Scenario: A resume across a moved generation re-pins
+    Given a journal whose RunStarted recorded version "v1#cfg0"
+    And the registry has reloaded to generation 1
+    When the (now generation-1-pinned) executor resumes it
+    Then it drives to completion (journaled effects replay via the memo)
+    And a RunRePinned marker { old_version: "v1#cfg0", new_version: "v1#cfg1" } is journaled
 
   Scenario: Strict journal fails loud
     Given an ExecutionJournal whose append always errors

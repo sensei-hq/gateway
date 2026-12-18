@@ -141,6 +141,14 @@ policy:
 
 Injected: `Executor::with_sandbox(Arc<dyn Sandbox>)` (default `None`).
 
+**⚠️ AMENDED (AG-8 #156) — the `Hosts` coarsening above is "proxy steering, allow-all at the
+sandbox layer" on macOS.** A per-sandbox CONNECT proxy (`EgressProxy`) now serves the allowlist
+(child steered via `HTTP(S)_PROXY`, `NO_PROXY` cleared; proxy enforces `host_covers` semantics).
+The macOS profile STILL allows all network (Seatbelt cannot filter by destination port/host), so
+a direct dial from the child is **not** blocked on macOS — the enforced deny-rest leg is
+**Linux-only** (landlock + seccomp). The macOS gap is named in the code (`macos_profile`) and
+must not be read as "macOS enforces Hosts". See `docs/features/orchestrator/agents-skills-tools.md`.
+
 ### 4.3 The `ShellTool` + the airtight `BoundSandbox` seam
 
 **`ShellTool`** (built-in, `agent/tools.rs`; name `shell`, `effect_class: Mutation`):

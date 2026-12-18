@@ -20,8 +20,6 @@ use kernel::types::request::StreamChunk;
 // `ChatModel` / `EmbedModel` methods delegate straight to that core.
 // ---------------------------------------------------------------------------
 
-const DEFAULT_MODEL: &str = "gemma3:27b";
-
 // ---------------------------------------------------------------------------
 // OllamaAdapter
 // ---------------------------------------------------------------------------
@@ -67,6 +65,10 @@ impl OllamaAdapter {
 // ---------------------------------------------------------------------------
 
 impl kernel::adapters::capability::Model for OllamaAdapter {
+    fn uses_router_credential(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         "ollama"
     }
@@ -82,7 +84,7 @@ impl kernel::adapters::capability::ChatModel for OllamaAdapter {
         // Ollama is keyless/local: delegate directly. The shared core's auth
         // is optional and sends no bearer when `resolve_api_key` yields none,
         // matching the previous behaviour.
-        openai_compat::chat(&self.client, &config.url, DEFAULT_MODEL, config, req).await
+        openai_compat::chat(&self.client, &config.url, "ollama", config, req).await
     }
 
     async fn chat_stream(
@@ -91,7 +93,7 @@ impl kernel::adapters::capability::ChatModel for OllamaAdapter {
         req: &ChatRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, GatewayError>> + Send>>, GatewayError>
     {
-        openai_compat::chat_stream(&self.client, &config.url, DEFAULT_MODEL, config, req).await
+        openai_compat::chat_stream(&config.url, "ollama", config, req).await
     }
 }
 
@@ -102,13 +104,9 @@ impl kernel::adapters::capability::EmbedModel for OllamaAdapter {
         config: &RouterConfig,
         req: &kernel::types::io::EmbedRequest,
     ) -> Result<kernel::types::io::EmbedResponse, GatewayError> {
-        openai_compat::embed(&self.client, &config.url, DEFAULT_MODEL, config, req).await
+        openai_compat::embed(&self.client, &config.url, "ollama", config, req).await
     }
 }
-
-/// Default decision model when the request pins none (the engine always pins
-/// the candidate's `api_model_id`, so this only serves direct adapter callers).
-const DEFAULT_DECISION_MODEL: &str = "nimble";
 
 /// Oldest Ollama with `/v1/systemone`.
 const MIN_DECISION_VERSION: (u64, u64) = (0, 35);
@@ -122,7 +120,10 @@ impl kernel::adapters::capability::DecisionModel for OllamaAdapter {
         config: &RouterConfig,
         req: &kernel::types::io::DecisionRequest,
     ) -> Result<kernel::types::io::DecisionResponse, GatewayError> {
-        let model = req.model.as_deref().unwrap_or(DEFAULT_DECISION_MODEL);
+        let model = req
+            .model
+            .as_deref()
+            .ok_or_else(|| crate::base::missing_model_error("ollama", "decision"))?;
         let host = crate::systemone::Host {
             adapter: "ollama",
             dialect: crate::systemone::Dialect::SystemOne,
@@ -258,6 +259,7 @@ mod tests {
         });
 
         let config = RouterConfig {
+            adapter: None,
             url: format!("http://{}", addr),
             api_key_env: None,
             api_key: None,
@@ -294,6 +296,7 @@ mod tests {
         use kernel::adapters::capability::ChatModel;
         let adapter = OllamaAdapter::new().unwrap();
         let config = RouterConfig {
+            adapter: None,
             url: "http://localhost:11434".to_string(),
             api_key_env: None,
             api_key: None,
@@ -317,6 +320,8 @@ mod tests {
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            cacheable: false,
+            thinking: None,
         };
 
         let response = adapter.chat(&config, &req).await.unwrap();
@@ -343,6 +348,7 @@ mod tests {
         });
 
         let config = RouterConfig {
+            adapter: None,
             url: format!("http://{}", addr),
             api_key_env: None,
             api_key: None,
@@ -367,6 +373,115 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(5),
             "request must time out promptly, took {elapsed:?}"
+        );
+    }
+
+    // gh#207: no baked-in fallback models — a call with no `model` is a
+    // clear `InvalidRequest` (chat/embed/decision classes are distinct;
+    // a chat id for embeddings was the wrong-class default).
+    fn keyless_cfg() -> RouterConfig {
+        RouterConfig {
+            adapter: None,
+            url: "http://127.0.0.1:9".into(),
+            api_key_env: None,
+            api_key: None,
+            bearer_token: None,
+            enabled: true,
+            timeout_ms: Some(1000),
+            headers: std::collections::HashMap::new(),
+        }
+    }
+
+    fn assert_missing_model(err: &GatewayError) {
+        match err {
+            GatewayError::InvalidRequest { message } => {
+                assert!(message.contains("ollama"), "names the adapter: {message}");
+                assert!(message.contains("model"), "names the fix: {message}");
+            }
+            other => panic!("expected InvalidRequest missing-model error, got: {other:?}"),
+        }
+    }
+
+    fn none_chat() -> kernel::types::io::ChatRequest {
+        kernel::types::io::ChatRequest {
+            model: None,
+            messages: vec![Message::text(MessageRole::User, "Hello".to_string())],
+            system: None,
+            max_tokens: Some(64),
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let adapter = OllamaAdapter::new().unwrap();
+        let err = adapter
+            .chat(&keyless_cfg(), &none_chat())
+            .await
+            .unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_without_model_is_invalid_request() {
+        use kernel::adapters::capability::ChatModel;
+        let adapter = OllamaAdapter::new().unwrap();
+        let err = match adapter.chat_stream(&keyless_cfg(), &none_chat()).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected InvalidRequest, got Ok"),
+        };
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn embed_without_model_is_invalid_request() {
+        use kernel::adapters::capability::EmbedModel;
+        let adapter = OllamaAdapter::new().unwrap();
+        let req = kernel::types::io::EmbedRequest {
+            model: None,
+            texts: vec!["hi".into()],
+        };
+        let err = adapter.embed(&keyless_cfg(), &req).await.unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[tokio::test]
+    async fn decide_without_model_is_invalid_request() {
+        use kernel::adapters::capability::DecisionModel;
+        let adapter = OllamaAdapter::new().unwrap();
+        let req = kernel::types::io::DecisionRequest {
+            model: None,
+            state: serde_json::json!("state"),
+            questions: kernel::types::decision::DecisionQuestions::from([(
+                "q".to_string(),
+                kernel::types::decision::DecisionQuestion::Noul {
+                    instructions: serde_json::json!("Is this true?"),
+                    criteria: None,
+                },
+            )]),
+            images: Vec::new(),
+            keep_alive: None,
+        };
+        let err = adapter.decide(&keyless_cfg(), &req).await.unwrap_err();
+        assert_missing_model(&err);
+    }
+
+    #[test]
+    fn ollama_presents_router_credentials() {
+        use kernel::adapters::capability::Model as _;
+        let adapter = OllamaAdapter::new().expect("an ollama adapter");
+        assert!(
+            adapter.uses_router_credential(),
+            "this adapter reads the per-call key, so it declares it"
         );
     }
 }

@@ -29,16 +29,35 @@ pub(super) fn instant_to_utc(until: Instant) -> DateTime<Utc> {
     Utc::now() + chrono::Duration::from_std(remaining).unwrap_or_else(|_| chrono::Duration::zero())
 }
 
+/// The human action a terminal lock reason demands. The ONE mapping, shared by
+/// [`contribution_for`] (an attempted candidate's failure) and the walk's
+/// dead-router skip (a same-router candidate skipped after a terminal failure
+/// on its router, gh#196) — the skip must name the same remedy as the failure
+/// that caused it, never a second spelling of the same table.
+pub(super) fn human_action_for_terminal(reason: crate::gates::lockout::LockReason) -> HumanAction {
+    match reason {
+        crate::gates::lockout::LockReason::CreditsExhausted => HumanAction::TopUpCredits,
+        _ => HumanAction::RotateCredential, // Auth
+    }
+}
+
 /// A failed attempt's contribution, from its error + the `Instant` the recorder
 /// pipeline just wrote (for a recoverable limit that locked it).
 pub(super) fn contribution_for(
     err: &GatewayError,
     written_until: Option<Instant>,
 ) -> GateContribution {
-    use crate::gates::lockout::{LockReason, classify};
+    use crate::gates::lockout::classify;
     // SP-DEC-3 D5: decided before `classify`, which returns `None` for it and would
     // otherwise land it on `HardFailure` — a retryable fault it is not.
-    if matches!(err, GatewayError::InputRejected { .. }) {
+    // `StructuredOutputInvalid` (gh#239 S5) is defensive here: the engine
+    // raises it itself as a terminal rejection and it never arrives from
+    // an attempt, but a custom adapter returning one must not be read as
+    // a retryable hard fault either.
+    if matches!(
+        err,
+        GatewayError::InputRejected { .. } | GatewayError::StructuredOutputInvalid(_)
+    ) {
         return GateContribution::InputRejected;
     }
     match classify(err) {
@@ -50,8 +69,7 @@ pub(super) fn contribution_for(
             // failure (the safe default) rather than a timed lock with no deadline.
             None => GateContribution::HardFailure,
         },
-        Some(LockReason::CreditsExhausted) => GateContribution::Terminal(HumanAction::TopUpCredits),
-        Some(_) => GateContribution::Terminal(HumanAction::RotateCredential), // Auth
+        Some(r) => GateContribution::Terminal(human_action_for_terminal(r)),
         None => GateContribution::HardFailure,
     }
 }
@@ -69,6 +87,23 @@ pub(crate) fn render_skipped(skipped: &[SkippedCandidate]) -> Vec<String> {
         .iter()
         .map(|s| format!("{}:{} — {}", s.router, s.model, s.reason))
         .collect()
+}
+
+/// Offer `h` as the reported remedy, keeping the first offered — with ONE
+/// exception (gh#240 S3c): `ProvideCredential` never displaces another
+/// remedy and is displaced by any other. Under `CallerOnly` with a mixed
+/// chain, routers without a caller key are selection skips carrying
+/// `ProvideCredential`; reporting it first would hide a later caller-key
+/// 401's `RotateCredential` from the caller who must act on it. Every
+/// other ordering is unchanged.
+fn offer_remedy(human: &mut Option<HumanAction>, h: HumanAction) {
+    match (*human, h) {
+        (None, h) => *human = Some(h),
+        (Some(HumanAction::ProvideCredential), h) if h != HumanAction::ProvideCredential => {
+            *human = Some(h);
+        }
+        _ => {}
+    }
 }
 
 /// Build the terminal error at chain exhaustion. `Some(AllGated)` iff every
@@ -102,7 +137,7 @@ pub(crate) fn all_gated_error(
             }
             GateStatus::Terminal(h) => {
                 any_gate = true;
-                let _ = human.get_or_insert(h);
+                offer_remedy(&mut human, h);
             }
             GateStatus::Structural => {}
         }
@@ -115,7 +150,7 @@ pub(crate) fn all_gated_error(
             }
             GateContribution::Terminal(h) => {
                 any_gate = true;
-                let _ = human.get_or_insert(*h);
+                offer_remedy(&mut human, *h);
             }
             // `HardFailure` vetoed above; `InputRejected` is neutral — not a gate,
             // so it alone never makes `any_gate` true. Listed so a new variant must
@@ -151,8 +186,70 @@ pub(crate) fn all_gated_error(
     // all-TIMED exhaustion claim a remedy it does not have, and it cannot: `human` is
     // only ever set from a `Terminal` status.
     Some(GatewayError::AllGated {
+        attempts_detail: Vec::new(),
+        attribution: None,
         resume_after,
         skipped: diagnostics,
         human_action: human,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skip_reason::SkipReason;
+
+    fn skipped(reason: SkipReason) -> SkippedCandidate {
+        SkippedCandidate {
+            model: "m".to_string(),
+            router: "r".to_string(),
+            reason,
+        }
+    }
+
+    fn human_action_of(err: Option<GatewayError>) -> Option<HumanAction> {
+        match err {
+            Some(GatewayError::AllGated { human_action, .. }) => human_action,
+            other => panic!("expected AllGated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn provide_credential_is_reported_when_it_is_the_only_remedy() {
+        let got = human_action_of(all_gated_error(
+            &[skipped(SkipReason::CallerCredentialRequired)],
+            &[],
+        ));
+        assert_eq!(got, Some(HumanAction::ProvideCredential));
+    }
+
+    #[test]
+    fn a_missing_caller_credential_yields_to_a_remedy_from_another_candidate() {
+        // Skip first (selection order), contribution second — the order
+        // all_gated_error aggregates in.
+        let skip_first = human_action_of(all_gated_error(
+            &[skipped(SkipReason::CallerCredentialRequired)],
+            &[GateContribution::Terminal(HumanAction::RotateCredential)],
+        ));
+        assert_eq!(
+            skip_first,
+            Some(HumanAction::RotateCredential),
+            "a rejected caller key must be reported, not the missing credential"
+        );
+
+        // Contribution carrying ProvideCredential never displaces an
+        // earlier remedy either.
+        let contribution_second = human_action_of(all_gated_error(
+            &[skipped(SkipReason::OverBudget {
+                estimated: 1.0,
+                budget: 0.5,
+            })],
+            &[GateContribution::Terminal(HumanAction::ProvideCredential)],
+        ));
+        assert_eq!(
+            contribution_second,
+            Some(HumanAction::RaiseBudget),
+            "ProvideCredential never displaces another remedy"
+        );
+    }
 }

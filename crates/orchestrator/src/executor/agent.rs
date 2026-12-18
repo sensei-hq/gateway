@@ -3,7 +3,7 @@
 //! readability; both are `impl Executor` methods and share its private state.
 
 use kernel::types::request::{
-    InferenceRequest, Message, MessageContent, MessageRole, ToolCall, ToolDefinition,
+    InferenceRequest, Message, MessageContent, MessageRole, Payload, ToolCall, ToolDefinition,
 };
 use orchestrator_core::{
     AgentDefinition, AgentRef, ContextKey, EffectClass, EffectId, JournalEvent, NodeId,
@@ -16,7 +16,7 @@ use super::support::{
 };
 use super::{AgentStep, Executor, Fold};
 use crate::agent::prompt::{
-    BudgetRefusal, assemble_prompt_parts, available_context_bytes, plan_budget,
+    BudgetRefusal, PromptParts, assemble_prompt_parts, available_context_bytes, plan_budget,
     render_unbounded_system, replayed_plan, retained_meets_floor, transcript_estimate,
 };
 
@@ -54,6 +54,9 @@ struct AgentRun<'a> {
     confirm_timeout: Option<chrono::Duration>,
     /// AG-15: per-tool call ceilings for this invocation (tool → most calls).
     tool_limits: std::collections::HashMap<String, u32>,
+    /// AG-8 #154: the agent's `min_output_tokens` floor. Every turn request of
+    /// this invocation carries `max_tokens` at least this value.
+    min_output_tokens: Option<u32>,
     /// SP-7b: the MEASURED cut this node's `system` half was rendered under, or `None` when
     /// the prompt was dispatched whole.
     ///
@@ -91,6 +94,10 @@ impl Executor {
     // each distinct and passed positionally at six call sites; bundling them behind a
     // struct would only relocate the plumbing, so the arity is allowed here.
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(
+        skip(self, node_id, agent_ref, input, context, fold),
+        fields(correlation_id = %run.0, node = %node_id.0)
+    )]
     pub(super) async fn drive_agent(
         &self,
         run: RunId,
@@ -131,7 +138,7 @@ impl Executor {
         //    that must never use it. Every activation and unknown-ref rule still lives in
         //    `assemble_prompt_parts` alone, so the two paths cannot drift on what "the
         //    agent's prompt" means.
-        let parts = assemble_prompt_parts(&self.registry, agent, context, &query)?;
+        let parts = assemble_prompt_parts(&self.registry, agent, context, &query, None)?;
 
         // SP-6 s3: a human-backed role answers instead of a model. The branch sits HERE —
         // BEFORE `resolve_chain`, so no chain is resolved, no gateway is touched and zero
@@ -253,6 +260,20 @@ impl Executor {
                     )
                     .await?,
                 ));
+            }
+
+            // AG-8 #141: a human-backed role that LISTS tools becomes a ReAct loop with
+            // a human turn — the human answers in the `tool_calls` contract, the calls
+            // dispatch through the same journaled pipeline, and the loop converges on the
+            // first tool-free round. The `!top_level` refusal above already ran, so this
+            // stays top-level-only like the single-ask path. A role with no tools falls
+            // through to the single-ask path below verbatim (no loop, byte-identical).
+            if !agent.tools.is_empty() {
+                return self
+                    .run_human_agent_react(
+                        run, node_id, agent_ref, agent, &parts, input, context, fold,
+                    )
+                    .await;
             }
 
             // The QUESTION and the SLA, through the seam SP-6 s4's human LOOP GATE shares
@@ -614,6 +635,7 @@ impl Executor {
             confirm_tools: agent.confirm_tools.clone(),
             confirm_timeout: agent.confirm_timeout,
             tool_limits: agent.tool_limits.clone(),
+            min_output_tokens: agent.min_output_tokens,
             context_cut,
         };
 
@@ -661,6 +683,27 @@ impl Executor {
                     .unwrap_or(serde_json::json!([])),
             )?;
             if tool_calls.is_empty() {
+                // gh#202: a `length` turn is a token-cap truncation, not a
+                // final answer — fail the node rather than completing with
+                // the partial text. Reported through the turn output's
+                // `finish_reason` key so a journaled replay decides the same.
+                let truncated =
+                    turn_output.get("finish_reason").and_then(|v| v.as_str()) == Some("length");
+                if truncated {
+                    let message = OrchestratorError::AgentTruncated {
+                        node: node_id.clone(),
+                    }
+                    .to_string();
+                    self.append(
+                        run,
+                        JournalEvent::NodeFailed {
+                            node: node_id.clone(),
+                            error: message.clone(),
+                        },
+                    )
+                    .await?;
+                    return Ok(AgentStep::Failed(message));
+                }
                 return self.finish_agent(&ar, &turn_output).await;
             }
 
@@ -677,6 +720,154 @@ impl Executor {
         }
 
         // Ran out of steps without a final answer.
+        let message = OrchestratorError::AgentMaxStepsExceeded {
+            node: node_id.clone(),
+        }
+        .to_string();
+        self.append(
+            run,
+            JournalEvent::NodeFailed {
+                node: node_id.clone(),
+                error: message.clone(),
+            },
+        )
+        .await?;
+        Ok(AgentStep::Failed(message))
+    }
+
+    /// AG-8 #141 — a human-backed role that lists tools: a ReAct loop with a human turn.
+    ///
+    /// Each round is one `run_human_agent` at the round's own wait id (`{node}/{turn}`),
+    /// so an `AgentAwaited`/`AgentAnswered` pair exists per round — with its own SLA
+    /// deadline, redaction, pause and decided-hook bookkeeping — and the round's answer
+    /// is read in the model contract: if it parses as a JSON object carrying a
+    /// `tool_calls` array, the calls dispatch through [`run_agent_tools`] (ALL effect
+    /// classes, the SP-4 authorization gate, confirm gates, idempotency keys — one code
+    /// path, no special-casing) and their results join the question's context for the next
+    /// round; the first round that produces no tool calls is the final answer, in today's
+    /// `{text, actor}` shape. A round whose answer does not parse as such an object is
+    /// likewise final, with the raw text as the output — a tool-less human notice never
+    /// breaks because JSON parsing failed somewhere.
+    ///
+    /// Zero token spend is structural here too: no chain is resolved, no gateway is
+    /// touched, and `ar.chain` is empty (dispatch reads no chain field — only the model
+    /// turn's `agent_input_hash`/`agent_turn_output` do, and there is no model turn).
+    /// The loop is bounded by `max_steps`, like the model loop's, so a human who never
+    /// converges hits the same `AgentMaxStepsExceeded` node instead of asking forever.
+    ///
+    /// Arity is allowed like [`drive_agent`]'s: each parameter is a distinct
+    /// invocation input passed positionally at one call site.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_human_agent_react(
+        &self,
+        run: RunId,
+        node_id: &NodeId,
+        agent_ref: &AgentRef,
+        agent: &AgentDefinition,
+        parts: &PromptParts,
+        input: &serde_json::Value,
+        context: &[(ContextKey, serde_json::Value)],
+        fold: &Fold,
+    ) -> Result<AgentStep, OrchestratorError> {
+        let ar = AgentRun {
+            run,
+            node_id,
+            chain: String::new(),
+            system: parts.authored.clone(),
+            tools: parts.tools.clone(),
+            fold,
+            agent_tools: agent.tools.clone(),
+            agent_grants: agent.grants.clone(),
+            confirm_tools: agent.confirm_tools.clone(),
+            confirm_timeout: agent.confirm_timeout,
+            tool_limits: agent.tool_limits.clone(),
+            min_output_tokens: agent.min_output_tokens,
+            context_cut: None,
+        };
+        // Context the NEXT round's question carries: the dependency context, the tool
+        // schemas (so the human can name the right verb), then — as rounds accrue — each
+        // tool result. Every entry is run data for the question's truncation rules.
+        let mut round_context: Vec<(ContextKey, serde_json::Value)> = context.to_vec();
+        round_context.push((
+            ContextKey("tools".into()),
+            serde_json::to_value(&parts.tools).unwrap_or(serde_json::json!([])),
+        ));
+        let mut calls_made: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
+
+        for turn in 0..self.max_steps {
+            let round_id = NodeId(format!("{}/{}", node_id.0, turn));
+            let (question, timeout) = self.human_question_for(agent_ref, input, &round_context)?;
+            match self
+                .run_human_agent(run, &round_id, agent_ref, &question, timeout, fold)
+                .await?
+            {
+                super::NodeExec::Failed { message, .. } => {
+                    return Ok(AgentStep::Failed(message));
+                }
+                super::NodeExec::Paused { reason } => {
+                    return Ok(AgentStep::Paused(reason));
+                }
+                super::NodeExec::Completed(output) => {
+                    let raw_text = output["text"].as_str().unwrap_or_default().to_string();
+                    match human_tool_turn(&raw_text) {
+                        None => return Ok(AgentStep::Completed(output)),
+                        Some(parsed) => {
+                            let calls: Vec<ToolCall> = serde_json::from_value(
+                                parsed
+                                    .get("tool_calls")
+                                    .cloned()
+                                    .unwrap_or(serde_json::json!([])),
+                            )?;
+                            if calls.is_empty() {
+                                // JSON-shaped with no calls: a deliberate "done". The
+                                // `text` key carries the final wording, like a model
+                                // turn's text; without it the raw answer is the output.
+                                let text = parsed
+                                    .get("text")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(raw_text.as_str())
+                                    .to_string();
+                                let actor =
+                                    output["actor"].as_str().unwrap_or_default().to_string();
+                                return Ok(AgentStep::Completed(self.redact(&serde_json::json!({
+                                    "text": text,
+                                    "actor": actor,
+                                }))));
+                            }
+                            match self
+                                .run_agent_tools(&ar, turn, &parsed, &mut calls_made)
+                                .await?
+                            {
+                                ToolOutcome::Failed(failure) => {
+                                    return Ok(AgentStep::Failed(failure));
+                                }
+                                ToolOutcome::Paused(reason) => {
+                                    return Ok(AgentStep::Paused(reason));
+                                }
+                                ToolOutcome::Ok(messages) => {
+                                    for message in messages {
+                                        if let MessageContent::ToolResult {
+                                            tool_call_id,
+                                            content,
+                                        } = message.content
+                                        {
+                                            round_context.push((
+                                                ContextKey(format!("tool:{tool_call_id}")),
+                                                serde_json::Value::String(content),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Ran out of steps without a final answer — the same terminal the model loop
+        // hits, journaled the same way.
         let message = OrchestratorError::AgentMaxStepsExceeded {
             node: node_id.clone(),
         }
@@ -864,13 +1055,22 @@ impl Executor {
         }
         // Correlation id (gh#106): the turn's effect id links the gateway
         // trace back to this journaled effect.
-        let request = build_chat_request_with_correlation(
+        let mut request = build_chat_request_with_correlation(
             &ar.chain,
             &ar.system,
             messages.to_vec(),
             ar.tools.clone(),
             Some(eid.0.clone()),
         );
+        // AG-8 #154: the agent's floor rides the turn request as its `max_tokens`
+        // cap. The builder leaves it `None` (model default); only this producer
+        // knows any floor exists. `max_tokens` is not part of the agent's
+        // determinism key, so memo replay is unaffected by the floor.
+        if let Some(floor) = ar.min_output_tokens
+            && let Payload::Chat { max_tokens, .. } = &mut request.payload
+        {
+            *max_tokens = Some(floor);
+        }
         // SP-DATA-5: the token ledger rides as the chokepoint's own `Meter` view rather
         // than the (private, `mod.rs`-owned) `Fold`, so `dispatch_model_turn` stays
         // independent of the fold's shape — and matches the chokepoint's own signature.
@@ -882,6 +1082,7 @@ impl Executor {
         self.dispatch_model_turn(
             ar.run,
             ar.node_id,
+            turn,
             eid,
             ih,
             request,
@@ -1506,6 +1707,12 @@ impl Executor {
                 }
             }
         }
+        // AG-8 #161: reversible tokenization — the tool receives per-call opaque
+        // tokens, never the secrets themselves; `backref` undoes them on the
+        // tool's result (and feeds the real secrets to the scrub below). The
+        // tokens live only in this call's frame: never journaled/hashed, and
+        // useless after the call ends.
+        let (tokenized, backref) = super::content::tokenize_secrets(&resolved);
         // SP-4 s5: thread the effective idempotency key into the tool via `call_ctx`
         // (journaled in the Intent for a Mutation; the structural key for Pure/
         // Observation, which ignore it) so a real tool can send the SAME key to its
@@ -1522,7 +1729,7 @@ impl Executor {
         let ctx = crate::agent::tools::ToolContext {
             idempotency_key: idempotency_key.to_string(),
             effect_id: teid.clone(),
-            credentials: std::sync::Arc::new(resolved),
+            credentials: std::sync::Arc::new(tokenized),
             workspace_root,
             sandbox,
             timeout_secs: Some(60),
@@ -1530,14 +1737,20 @@ impl Executor {
         };
         match self.tools.execute_ctx_async(&call.name, args, &ctx).await {
             Ok(result) => {
+                // AG-8 #161: undo the tokenization — tokens the tool echoed back are
+                // restored to the real secrets, so everything downstream (scrub,
+                // pattern redactor, journal, prompt) behaves exactly like an
+                // un-tokenized call.
+                let restored = super::content::restore_tokens(&result, &backref);
                 // SP-4 broker: scrub the EXACT injected credential VALUES first. A tool echoes
                 // its own credential verbatim, so a whole-value match always succeeds here;
                 // doing this BEFORE the s2 pattern redactor prevents a wrapped/composite secret
                 // (whose high-entropy span the pattern would fragment) from partially surviving.
                 // Per-call + pure ⇒ a tool holds only its own creds, so this stays
                 // determinism-safe.
-                let result =
-                    super::content::scrub_secret_values(&result, &ctx.exposed_secret_values());
+                let secret_values: Vec<&str> =
+                    backref.iter().map(|(_, secret)| secret.as_str()).collect();
+                let result = super::content::scrub_secret_values(&restored, &secret_values);
                 // SP-4 s2: then pattern-redact the residual. Both passes are pure ⇒ the
                 // journaled record and the value fed back to the agent are identical (live ==
                 // journaled == replayed).
@@ -1612,14 +1825,56 @@ impl Executor {
         &self,
         run: RunId,
         node_id: &NodeId,
+        turn: usize,
         eid: EffectId,
         ih: String,
         request: InferenceRequest,
         meter: &super::dispatch::Meter<'_>,
         attempts_so_far: u32,
     ) -> Result<ToolOutcome<serde_json::Value>, OrchestratorError> {
-        match self.dispatch_metered(&request, meter).await {
+        // #205: streaming is opted in per executor (`with_agent_streaming`,
+        // default off). The streamed turn assembles the SAME
+        // `InferenceResponse` and journals the SAME `EffectRecorded` — only
+        // HOW the content arrives differs, and the chunks/attempts fire their
+        // hooks inside the streamed dispatch.
+        let dispatched = if self.streaming {
+            self.dispatch_metered_stream(run, node_id, turn, &request, meter)
+                .await
+        } else {
+            self.dispatch_metered(&request, meter).await
+        };
+        match dispatched {
             Ok(Ok(response)) => {
+                // #205: the unary fallover trail is already the response's own
+                // `attempts` — bubble each step to `on_agent_model_attempt`
+                // before journaling. (The streamed path fires the same hook
+                // live per `ProviderSwitch`/`Done` inside its dispatch; a
+                // streamed `Done` carries no `attempts` vec to read.) Changes
+                // nothing journaled: hooks are observation only.
+                if !self.streaming
+                    && let Some(hooks) = &self.hooks
+                {
+                    for attempt in &response.attempts {
+                        hooks
+                            .on_agent_model_attempt(
+                                run,
+                                node_id,
+                                turn,
+                                &orchestrator_core::ModelAttempt {
+                                    sequence: attempt.sequence,
+                                    adapter: attempt.adapter.clone(),
+                                    model: attempt.model.clone(),
+                                    succeeded: matches!(
+                                        attempt.status,
+                                        kernel::types::trace::AttemptStatus::Success
+                                    ),
+                                    error: attempt.error.clone(),
+                                    fallback_triggered: attempt.fallback_triggered,
+                                },
+                            )
+                            .await;
+                    }
+                }
                 // SP-4 s2: `model_output` builds `{model, text}` with `text` scrubbed
                 // (the single redaction chokepoint) before journal + feed-back; the
                 // ReAct path then appends `tool_calls` (the structured call args the
@@ -1627,6 +1882,11 @@ impl Executor {
                 // its tools correctly. Same `{model, text, tool_calls}` shape as before.
                 let mut output = self.model_output(&response);
                 output["tool_calls"] = serde_json::json!(response.tool_calls);
+                // gh#202: the turn's normalised finish reason, so the ReAct
+                // loop can tell a `length` truncation from a final answer —
+                // on both the live turn and a journaled replay alike.
+                output["finish_reason"] =
+                    serde_json::json!(response.finish_reason.map(|f| f.as_str()));
                 // AG-3 × AG-12: a failure to journal this PAID turn is
                 // `SpendUnrecorded`, never a retryable journal fault.
                 self.record_paid_effect(run, node_id, &output, |recorded| {
@@ -1717,4 +1977,15 @@ impl Executor {
             },
         }
     }
+}
+
+/// AG-8 #141: read a human answer in the model contract. Returns the parsed object
+/// when the answer is a JSON object carrying a `tool_calls` key — meaning the human
+/// issued tool calls this round — and `None` for a plain-text final answer (the raw
+/// text is the output, today's semantics). Malformed `tool_calls` inside such an
+/// object is NOT swallowed here: it fails loudly downstream, exactly as a malformed
+/// model output does, rather than being mistaken for prose.
+fn human_tool_turn(text: &str) -> Option<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    v.as_object()?.contains_key("tool_calls").then_some(v)
 }

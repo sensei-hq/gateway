@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use futures::stream::StreamExt;
 use reqwest::Client;
 
 use kernel::types::config::RouterConfig;
@@ -9,11 +10,25 @@ use kernel::types::error::GatewayError;
 /// (gh#99). A bare `reqwest::Client` has NO timeout, so a wedged endpoint
 /// (accepted but never answered) hangs the caller forever. 120s matches
 /// Ollama's long-standing default and gives slow local models room to answer.
+///
+/// Dual semantics of the knob (gh#194): on unary paths the resolved value is
+/// a **total deadline** for the whole request; on streaming paths the same
+/// value is reused three ways — a **connect deadline** (see
+/// [`build_streaming_client`]), a **time-to-first-byte bound** (the
+/// `tokio::time::timeout` around `send`), and an **inter-chunk idle bound**
+/// (see the crate-internal `bounded_stream` wrapper). A stream that keeps
+/// making progress therefore
+/// outlives any total timeout, while a wedged or stalled one still ends.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 /// Effective timeout for `config`: the operator's `timeout_ms` when set,
 /// otherwise [`DEFAULT_TIMEOUT_SECS`]. Exposed so the default is testable
 /// without waiting out a real timeout.
+///
+/// The value is reused for every bound on the request: on unary paths it is
+/// the total deadline; on streaming paths it bounds connect, the wait for
+/// the first byte, and the gap between streamed chunks (gh#194). See
+/// [`DEFAULT_TIMEOUT_SECS`] for the full dual-semantics note.
 pub fn resolve_timeout(config: &RouterConfig) -> std::time::Duration {
     match config.timeout_ms {
         Some(timeout_ms) => std::time::Duration::from_millis(timeout_ms),
@@ -21,9 +36,12 @@ pub fn resolve_timeout(config: &RouterConfig) -> std::time::Duration {
     }
 }
 
-/// Build a reqwest Client for a router config. Always sets a timeout —
-/// the configured `timeout_ms` or the [`DEFAULT_TIMEOUT_SECS`] default
-/// (gh#99) — so no adapter path ever runs unbounded.
+/// Build a reqwest Client for a router config. Always sets a **total**
+/// timeout — the configured `timeout_ms` or the [`DEFAULT_TIMEOUT_SECS`]
+/// default (gh#99) — so no adapter path ever runs unbounded. For unary
+/// requests this is the whole deadline; streaming paths must use
+/// [`build_streaming_client`] instead, where a total deadline would cut a
+/// long stream mid-generation with no fallover (gh#194).
 pub fn build_client(config: &RouterConfig) -> Result<Client, GatewayError> {
     Client::builder()
         .timeout(resolve_timeout(config))
@@ -35,9 +53,10 @@ pub fn build_client(config: &RouterConfig) -> Result<Client, GatewayError> {
         })
 }
 
-/// Build a reqwest Client with the default timeout, for adapters constructed
-/// without config (`new()`). Replaces the former `Client::new()` (no timeout)
-/// so every construction path is bounded (gh#99).
+/// Build a reqwest Client with the default **total** timeout, for adapters
+/// constructed without config (`new()`). Replaces the former `Client::new()`
+/// (no timeout) so every construction path is bounded (gh#99). Unary only —
+/// see [`default_streaming_client`] for the streaming counterpart.
 pub fn default_client() -> Result<Client, GatewayError> {
     Client::builder()
         .timeout(std::time::Duration::from_secs(DEFAULT_TIMEOUT_SECS))
@@ -47,6 +66,83 @@ pub fn default_client() -> Result<Client, GatewayError> {
             message: e.to_string(),
             status: None,
         })
+}
+
+/// Build a reqwest Client for a **streaming** router request (gh#194).
+///
+/// Unlike [`build_client`], sets NO total `.timeout(...)`: a total deadline
+/// would kill an SSE stream longer than `timeout_ms` mid-generation, after
+/// the first byte, where there is no fallover. Instead the
+/// [`resolve_timeout`] value is applied as a **connect deadline**
+/// (`connect_timeout`). The remaining two legs of the dual semantics are
+/// applied by the caller: the `send` is wrapped in
+/// `tokio::time::timeout(resolve_timeout(config), …)` (the
+/// time-to-first-byte bound) and the returned stream is wrapped in the
+/// crate-internal `bounded_stream` (the inter-chunk idle bound).
+pub fn build_streaming_client(config: &RouterConfig) -> Result<Client, GatewayError> {
+    Client::builder()
+        .connect_timeout(resolve_timeout(config))
+        .build()
+        .map_err(|e| GatewayError::ProviderError {
+            adapter: "http".into(),
+            message: e.to_string(),
+            status: None,
+        })
+}
+
+/// Build a reqwest Client for a **streaming** request with the default
+/// connect deadline, for adapters constructed without config (`new()).
+/// The streaming counterpart of [`default_client`] — again no total
+/// `.timeout(...)`, for the reason [`build_streaming_client`] documents.
+pub fn default_streaming_client() -> Result<Client, GatewayError> {
+    Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| GatewayError::ProviderError {
+            adapter: "http".into(),
+            message: e.to_string(),
+            status: None,
+        })
+}
+
+/// Wrap a chunk stream so every `next()` is bounded by `idle` (gh#194) —
+/// the inter-chunk idle leg of the streaming timeout semantics.
+///
+/// Items the inner stream produces are passed through unchanged. If the
+/// inner stream yields nothing for `idle`, the wrapper emits exactly one
+/// [`GatewayError::Timeout`] tagged with `adapter`/`model` and then ends:
+/// it is fused, so a stalled stream can never resume after the Timeout.
+pub(crate) fn bounded_stream(
+    stream: crate::openai_compat::ChunkStream,
+    idle: std::time::Duration,
+    adapter: &str,
+    model: &str,
+) -> crate::openai_compat::ChunkStream {
+    let adapter = adapter.to_string();
+    let model = model.to_string();
+    let stream = futures::stream::unfold((stream, false), move |(inner, done)| {
+        let adapter = adapter.clone();
+        let model = model.clone();
+        async move {
+            if done {
+                return None;
+            }
+            let mut inner = inner;
+            match tokio::time::timeout(idle, inner.next()).await {
+                Ok(Some(item)) => Some((item, (inner, false))),
+                Ok(None) => None,
+                Err(_) => Some((
+                    Err(GatewayError::Timeout {
+                        adapter,
+                        model,
+                        duration_ms: idle.as_millis() as u64,
+                    }),
+                    (inner, true),
+                )),
+            }
+        }
+    });
+    Box::pin(stream)
 }
 
 /// Map a `reqwest::Error` to a [`GatewayError`], tagged with the caller's
@@ -110,6 +206,27 @@ pub fn require_api_key(config: &RouterConfig, adapter: &str) -> Result<String, G
         adapter: adapter.into(),
         message: "missing API key — set the env var specified in api_key_env".into(),
     })
+}
+
+/// The clear error for a capability call that pins no `model` (gh#207).
+///
+/// Adapters carry no baked-in fallback model — the gateway injects the
+/// resolved model from config/chain, so a missing model means a direct
+/// adapter caller did not choose one. `InvalidRequest` (not a fallback
+/// trigger, never retryable: every adapter rejects it identically, and
+/// adding the model is the fix) matches the decision adapters'
+/// "a decision call to 'X' needs a model" precedent. Shared here so every
+/// adapter reports the same message, naming the capability.
+///
+/// `capability` is the short noun (`chat` / `embed` / `stt` / `tts` /
+/// `image` / `video` / `decision`) since the model ids for different
+/// classes are not interchangeable — the wrong-class default was the bug.
+pub(crate) fn missing_model_error(adapter: &str, capability: &str) -> GatewayError {
+    GatewayError::InvalidRequest {
+        message: format!(
+            "a {capability} call to '{adapter}' needs a model (set `model` on the request)"
+        ),
+    }
 }
 
 /// `config.url` with a trailing slash trimmed, falling back to `default`
@@ -259,10 +376,13 @@ pub(crate) fn map_status_error(
 
 /// POST `body` as JSON with bearer auth and parse the response as `R`.
 ///
-/// A non-success status maps to [`GatewayError::ProviderError`] tagged with
-/// `adapter`, carrying the raw response body and the HTTP status; a JSON parse
-/// failure maps the same way. This is the shared "submit" half of the async-job
-/// (video) adapters — see [`get_json_bearer`] for the poll half.
+/// A non-success status maps through [`error_from_response`], tagged with
+/// `adapter`: `401` → [`GatewayError::Authentication`], `429` →
+/// [`GatewayError::RateLimit`] carrying any `Retry-After`, every other code →
+/// [`GatewayError::ProviderError`] carrying the raw body and the HTTP status.
+/// A JSON parse failure is a `ProviderError` carrying the (success) status.
+/// This is the shared "submit" half of the async-job (video) adapters — see
+/// [`get_json_bearer`] for the poll half.
 pub async fn post_json_bearer<B, R>(
     client: &Client,
     url: &str,
@@ -283,12 +403,7 @@ where
         .map_err(|e| map_reqwest_error(adapter, "(unknown)", e))?;
     let status = resp.status();
     if !status.is_success() {
-        let body_text = resp.text().await.unwrap_or_default();
-        return Err(GatewayError::ProviderError {
-            adapter: adapter.into(),
-            message: body_text,
-            status: Some(status.as_u16()),
-        });
+        return Err(error_from_response(adapter, resp).await);
     }
     resp.json::<R>()
         .await
@@ -301,10 +416,11 @@ where
 
 /// GET with bearer auth and parse the response as `R`.
 ///
-/// A non-success status maps to [`GatewayError::ProviderError`] tagged with
-/// `adapter` (raw body as the message, no HTTP status attached — matching the
-/// poll-loop convention); a JSON parse failure maps the same way. This is the
-/// shared "poll" half of the async-job adapters — see [`post_json_bearer`].
+/// A non-success status maps through [`error_from_response`], exactly as in
+/// [`post_json_bearer`], so a refused poll is classified like a refused
+/// submit. A JSON parse failure is a [`GatewayError::ProviderError`] with no
+/// status: the HTTP exchange succeeded, its body did not parse. This is the
+/// shared "poll" half of the async-job adapters.
 pub async fn get_json_bearer<R>(
     client: &Client,
     url: &str,
@@ -321,12 +437,7 @@ where
         .await
         .map_err(|e| map_reqwest_error(adapter, "(unknown)", e))?;
     if !resp.status().is_success() {
-        let body_text = resp.text().await.unwrap_or_default();
-        return Err(GatewayError::ProviderError {
-            adapter: adapter.into(),
-            message: body_text,
-            status: None,
-        });
+        return Err(error_from_response(adapter, resp).await);
     }
     resp.json::<R>()
         .await
@@ -405,7 +516,9 @@ fn joined(messages: impl Iterator<Item = String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
     use kernel::types::config::RouterConfig;
+    use kernel::types::request::StreamChunk;
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -413,6 +526,7 @@ mod tests {
 
     fn fixture(api_key: Option<String>, env: Option<String>) -> RouterConfig {
         RouterConfig {
+            adapter: None,
             url: "https://x".into(),
             api_key,
             bearer_token: None,
@@ -573,5 +687,223 @@ mod tests {
             }
             other => panic!("expected ProviderError, got {other:?}"),
         }
+    }
+
+    /// What the bearer helper for `http_method` returns when the provider answers
+    /// `response`: `post_json_bearer` for `"POST"`, `get_json_bearer` otherwise.
+    async fn bearer_error(
+        http_method: &'static str,
+        response: wiremock::ResponseTemplate,
+    ) -> GatewayError {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method(http_method))
+            .and(wiremock::matchers::path("/job"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let url = format!("{}/job", server.uri());
+        let client = default_client().unwrap();
+        let outcome: Result<serde_json::Value, GatewayError> = if http_method == "POST" {
+            post_json_bearer(&client, &url, "test-key", "acme", &serde_json::json!({})).await
+        } else {
+            get_json_bearer(&client, &url, "test-key", "acme").await
+        };
+        outcome.expect_err("the helper turns this response into an error")
+    }
+
+    fn refusal(status: u16) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(status).set_body_string("refused")
+    }
+
+    /// gh#240 S0: the submit helper of the async-job adapters maps a refusal like
+    /// `map_status_error`, so `classify` sees a 401 and a 429 for what they are.
+    #[tokio::test]
+    async fn post_json_bearer_maps_401_and_429_to_their_variants() {
+        let unauthorized = bearer_error("POST", refusal(401)).await;
+        assert!(
+            matches!(
+                &unauthorized,
+                GatewayError::Authentication { adapter, message }
+                    if adapter == "acme" && message == "refused"
+            ),
+            "expected Authentication for a 401, got {unauthorized:?}"
+        );
+
+        let limited = bearer_error("POST", refusal(429).insert_header("retry-after", "3")).await;
+        assert!(
+            matches!(
+                &limited,
+                GatewayError::RateLimit { adapter, retry_after_ms: Some(3000) }
+                    if adapter == "acme"
+            ),
+            "expected RateLimit carrying the Retry-After for a 429, got {limited:?}"
+        );
+
+        let forbidden = bearer_error("POST", refusal(403)).await;
+        assert!(
+            matches!(
+                &forbidden,
+                GatewayError::ProviderError { adapter, message, status: Some(403) }
+                    if adapter == "acme" && message == "refused"
+            ),
+            "expected ProviderError carrying the status for a 403, got {forbidden:?}"
+        );
+    }
+
+    /// gh#240 S0: the poll helper used to drop the HTTP status, so no poll refusal could be
+    /// classified. It maps like the submit helper; only a body that cannot be parsed, which
+    /// is not an HTTP failure, still carries no status.
+    #[tokio::test]
+    async fn get_json_bearer_carries_the_status() {
+        for status in [400, 402, 403, 500] {
+            let err = bearer_error("GET", refusal(status)).await;
+            assert!(
+                matches!(
+                    &err,
+                    GatewayError::ProviderError { adapter, message, status: carried }
+                        if adapter == "acme" && message == "refused" && *carried == Some(status)
+                ),
+                "expected ProviderError carrying {status}, got {err:?}"
+            );
+        }
+
+        let unauthorized = bearer_error("GET", refusal(401)).await;
+        assert!(
+            matches!(
+                &unauthorized,
+                GatewayError::Authentication { adapter, message }
+                    if adapter == "acme" && message == "refused"
+            ),
+            "expected Authentication for a 401, got {unauthorized:?}"
+        );
+
+        let limited = bearer_error("GET", refusal(429).insert_header("retry-after", "3")).await;
+        assert!(
+            matches!(
+                &limited,
+                GatewayError::RateLimit { adapter, retry_after_ms: Some(3000) }
+                    if adapter == "acme"
+            ),
+            "expected RateLimit carrying the Retry-After for a 429, got {limited:?}"
+        );
+
+        let unparseable = bearer_error(
+            "GET",
+            wiremock::ResponseTemplate::new(200).set_body_string("not json"),
+        )
+        .await;
+        assert!(
+            matches!(
+                &unparseable,
+                GatewayError::ProviderError { status: None, .. }
+            ),
+            "a body that cannot be parsed carries no status, got {unparseable:?}"
+        );
+    }
+
+    fn chunk(text: &str) -> StreamChunk {
+        StreamChunk {
+            content: text.to_string(),
+            finish_reason: None,
+            usage: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    /// gh#194: a stream that keeps producing chunks outlives any total
+    /// timeout — the wrapper only bounds the gap between chunks.
+    #[tokio::test]
+    async fn bounded_stream_passes_through_a_long_stream() {
+        let inner: crate::openai_compat::ChunkStream =
+            Box::pin(futures::stream::unfold(0u32, |i| async move {
+                if i >= 5 {
+                    return None;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                Some((Ok(chunk(&format!("c{i}"))), i + 1))
+            }));
+        let mut stream = bounded_stream(
+            inner,
+            std::time::Duration::from_millis(100),
+            "acme",
+            "model-x",
+        );
+        let mut collected = String::new();
+        while let Some(item) = stream.next().await {
+            collected.push_str(&item.expect("inner chunk").content);
+        }
+        assert_eq!(collected, "c0c1c2c3c4");
+    }
+
+    /// gh#194: a stream that stalls longer than the idle bound yields
+    /// exactly one Timeout (tagged, with the idle duration) and then ends.
+    #[tokio::test]
+    async fn bounded_stream_yields_one_timeout_then_ends_on_stall() {
+        let inner: crate::openai_compat::ChunkStream = Box::pin(
+            futures::stream::once(async { Ok(chunk("Hello")) }).chain(futures::stream::pending()),
+        );
+        let start = std::time::Instant::now();
+        let mut stream = bounded_stream(
+            inner,
+            std::time::Duration::from_millis(50),
+            "acme",
+            "model-x",
+        );
+
+        let first = stream
+            .next()
+            .await
+            .expect("first chunk")
+            .expect("first chunk is Ok");
+        assert_eq!(first.content, "Hello");
+
+        match stream.next().await.expect("an item after the stall") {
+            Err(GatewayError::Timeout {
+                adapter,
+                model,
+                duration_ms,
+            }) => {
+                assert_eq!(adapter, "acme");
+                assert_eq!(model, "model-x");
+                assert_eq!(duration_ms, 50);
+            }
+            other => panic!("expected GatewayError::Timeout after the stall, got {other:?}"),
+        }
+        assert!(
+            stream.next().await.is_none(),
+            "the wrapper must be fused after the Timeout"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "idle timeout must fire promptly"
+        );
+    }
+
+    /// gh#194: errors the inner stream itself produces pass through
+    /// unchanged — the idle bound only fires on silence.
+    #[tokio::test]
+    async fn bounded_stream_forwards_inner_errors_unchanged() {
+        let inner: crate::openai_compat::ChunkStream = Box::pin(futures::stream::iter(vec![
+            Err::<StreamChunk, GatewayError>(GatewayError::ProviderError {
+                adapter: "acme".into(),
+                message: "boom".into(),
+                status: Some(500),
+            }),
+        ]));
+        let mut stream =
+            bounded_stream(inner, std::time::Duration::from_secs(5), "acme", "model-x");
+        match stream.next().await.expect("the inner error") {
+            Err(GatewayError::ProviderError {
+                adapter,
+                message,
+                status,
+            }) => {
+                assert_eq!(adapter, "acme");
+                assert_eq!(message, "boom");
+                assert_eq!(status, Some(500));
+            }
+            other => panic!("expected the inner ProviderError, got {other:?}"),
+        }
+        assert!(stream.next().await.is_none());
     }
 }
