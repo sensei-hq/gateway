@@ -284,6 +284,7 @@ pub(super) fn check_laya_head_budget(
         let (instruction, options) = estimated_head_parts(q);
         if options > option_room {
             return Err(GatewayError::InputRejected {
+                usage: None,
                 adapter: adapter.into(),
                 message: format!(
                     "the options of question '{name}' need ≈{options} tokens but checkpoint \
@@ -296,6 +297,7 @@ pub(super) fn check_laya_head_budget(
         let estimate = instruction + options;
         if estimate > budget {
             return Err(GatewayError::InputRejected {
+                usage: None,
                 adapter: adapter.into(),
                 message: format!(
                     "question '{name}' needs ≈{estimate} tokens of head but checkpoint \

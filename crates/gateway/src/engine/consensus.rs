@@ -25,11 +25,29 @@ impl super::Gateway {
         self.execute_consensus_inner(spec, input, None).await
     }
 
+    /// Run a consensus workflow **for** `origin` (gh#241 S18): every leg —
+    /// debaters, synthesizer, judge — inherits the origin's full identity
+    /// (inherit_caller), so each leg is charged to
+    /// the caller, counted against their caps, and carries their
+    /// session/project. This is the entry point a per-caller caller (the
+    /// orchestrator's S19 resolver) must use; [`Self::execute_consensus`] above
+    /// stays the anonymous form.
+    pub async fn execute_consensus_for(
+        &self,
+        spec: &crate::types::config::ConsensusConfig,
+        input: &str,
+        origin: &InferenceRequest,
+    ) -> Result<crate::consensus::ConsensusResult, GatewayError> {
+        self.execute_consensus_inner(spec, input, Some(origin))
+            .await
+    }
+
     /// The consensus body, optionally addressed by a caller request
-    /// (`caller`, gh#240 S8): when present, every leg's request inherits the
-    /// caller's credentials and policy via
-    /// [`InferenceRequest::inherit_caller_credentials`]. `None` (the
-    /// unaddressed entry point) leaves every leg exactly as before.
+    /// (`caller`, gh#240 S8 / gh#241 S18): when present, every leg's request
+    /// inherits the caller's FULL identity — auth, session, project, and
+    /// credentials — via inherit_caller, so every leg
+    /// charges the caller. `None` (the unaddressed entry point) leaves
+    /// every leg anonymous, exactly as before 240.
     async fn execute_consensus_inner(
         &self,
         spec: &crate::types::config::ConsensusConfig,
@@ -38,7 +56,7 @@ impl super::Gateway {
     ) -> Result<crate::consensus::ConsensusResult, GatewayError> {
         fn inherit(req: &mut InferenceRequest, caller: Option<&InferenceRequest>) {
             if let Some(caller) = caller {
-                req.inherit_caller_credentials(caller);
+                crate::consensus::inherit_caller(req, caller);
             }
         }
         let cfg = self.config.read().await.clone();
@@ -84,7 +102,63 @@ impl super::Gateway {
         let mut debate_req =
             crate::consensus::build_chat_request(spec.capability.clone(), input, None);
         inherit(&mut debate_req, caller);
+        // The workflow's identity gate runs ONCE, before any leg is charged
+        // (gh#241 S18): under require_auth an anonymous consensus refuses
+        // here and nowhere reaches a provider; configured limits without a
+        // holding store fail closed the same way a single call's preflight
+        // would. Legs re-check per execute — this is the fail-fast surface.
+        super::util::validate_auth(&cfg.constraints, &debate_req)?;
+        self.preflight_limits(&cfg, &debate_req)?;
         let panel = self.execute_panel(&debate_req, &spec.panel).await?;
+        // A caller REFUSAL in any slot aborts the whole workflow (gh#241
+        // S18): caps are the caller's, not the debaters' — synthesizing on
+        // from the survivors would spend past the cap the refusal just
+        // enforced. The scan collects EVERY served leg first (the panel
+        // already ran concurrently; paid legs past the refused slot are
+        // still named), then returns the first refusal seen. Non-refusal
+        // slot failures stay per-slot results, exactly as before.
+        let mut served: Vec<kernel::types::cost::Attribution> = Vec::new();
+        let mut refusal: Option<GatewayError> = None;
+        let mut slots = Vec::with_capacity(panel.slots.len());
+        for slot in panel.slots {
+            match slot.result {
+                Ok(resp) => {
+                    if let Some(a) = &resp.attribution {
+                        served.push((**a).clone());
+                    }
+                    slots.push(crate::panel::PanelSlotResult {
+                        label: slot.label,
+                        chain: slot.chain,
+                        family: slot.family,
+                        result: Ok(resp),
+                    });
+                }
+                Err(e)
+                    if matches!(
+                        e,
+                        GatewayError::QuotaExceeded { .. } | GatewayError::InvalidRequest { .. }
+                    ) =>
+                {
+                    if refusal.is_none() {
+                        refusal = Some(e);
+                    }
+                }
+                Err(e) => slots.push(crate::panel::PanelSlotResult {
+                    label: slot.label,
+                    chain: slot.chain,
+                    family: slot.family,
+                    result: Err(e),
+                }),
+            }
+        }
+        if let Some(source) = refusal {
+            return Err(crate::consensus::abort_workflow(source, served));
+        }
+        let panel = crate::panel::PanelResponse {
+            slots,
+            total_cost: panel.total_cost,
+            collisions: panel.collisions,
+        };
         if panel.slots.iter().all(|s| s.result.is_err()) {
             return Err(GatewayError::ProviderError {
                 adapter: spec.id.clone(),
@@ -102,7 +176,13 @@ impl super::Gateway {
         );
         inherit(&mut synth_req, caller);
         synth_req.chain = Some(spec.synthesizer.chain.clone());
-        let synthesis = self.execute(&synth_req).await?;
+        let synthesis = match self.execute(&synth_req).await {
+            Ok(r) => r,
+            Err(e) => return Err(crate::consensus::abort_workflow(e, served)),
+        };
+        if let Some(a) = &synthesis.attribution {
+            served.push((**a).clone());
+        }
         let synthesis_output = crate::consensus::text_of(&synthesis);
 
         // 3. Judge (optional) — a single independent judge, or a quorum panel.
@@ -116,7 +196,10 @@ impl super::Gateway {
             );
             inherit(&mut judge_req, caller);
             judge_req.chain = Some(judge.chain.clone());
-            let j = self.execute(&judge_req).await?;
+            let j = match self.execute(&judge_req).await {
+                Ok(r) => r,
+                Err(e) => return Err(crate::consensus::abort_workflow(e, served)),
+            };
             let jo = crate::consensus::text_of(&j);
             (Some(j), Some(jo), None)
         } else if let Some(quorum) = &spec.judge_quorum {
@@ -126,7 +209,10 @@ impl super::Gateway {
             let mut quorum_req =
                 crate::consensus::build_chat_request(spec.capability.clone(), &judge_input, None);
             inherit(&mut quorum_req, caller);
-            let panel = self.execute_panel(&quorum_req, quorum).await?;
+            let panel = match self.execute_panel(&quorum_req, quorum).await {
+                Ok(p) => p,
+                Err(e) => return Err(crate::consensus::abort_workflow(e, served)),
+            };
             (None, None, Some(panel))
         } else {
             (None, None, None)

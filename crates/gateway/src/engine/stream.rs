@@ -77,6 +77,9 @@ impl super::Gateway {
         // stream exists: a request must not be judged differently depending on
         // the entry point (`engine::util::preflight`).
         super::util::preflight(&config, request)?;
+        // Enforceability before selection (gh#241 S14), mirroring
+        // `execute`: unenforceable limits refuse before selection.
+        let _ = self.preflight_limits(&config, request)?;
 
         // 3. Build SelectionCriteria from request — the ONE construction site
         // (shared with `execute` and the `selected_pricing` probe). Streaming
@@ -89,7 +92,8 @@ impl super::Gateway {
 
         // 4. Select all candidates.
         let svc = self.selection_service(&config);
-        let result = svc.select_all(&criteria);
+        let mut result = svc.select_all(&criteria);
+        Self::withhold_unpriced(&mut result, &config, request);
 
         // No candidates? If every skip was a gate (health-lock / cooling /
         // breaker-open / model-lockout / over-budget / over-context-window) this is an
@@ -115,7 +119,21 @@ impl super::Gateway {
         // error returned before any stream. The reservation moves into the
         // stream below and is ended (`commit_quota` once a terminal row is
         // recorded, `release_quota` when none is), mirroring `execute`.
-        let reservation = self.reserve_quota(&config, request, input_tokens).await?;
+        let attemptable: &[crate::selection::SelectedModel] = if request.allow_fallback {
+            &result.all_candidates
+        } else {
+            &result.all_candidates[..1]
+        };
+        let reservation = self
+            .reserve_quota(&config, request, input_tokens, attemptable)
+            .await?;
+
+        // Abandon settlement (gh#241 S15): created beside the
+        // reservation, moved into the stream; dropping the stream
+        // mid-flight drops the guard, which settles the in-flight
+        // candidate as a row (or releases when idle).
+        let abandon_guard =
+            super::attribution::AbandonGuard::new(self.store.clone(), reservation.clone());
 
         // Owned state moved into the stream (it must be `'static`).
         // Move the selection-skips out for the `'static` closure — consumed only
@@ -190,6 +208,13 @@ impl super::Gateway {
             // exhaustion branch, whose code/message this reproduces).
             let mut last_fail_code = String::new();
             let mut last_fail_message = String::new();
+
+            // One attribution identity per call (gh#241 S8), whether
+            // or not a store is attached; setup failures charge their
+            // presumption into the running total the terminal
+            // attribution (or its failed row) carries.
+            let call_id = Uuid::new_v4();
+            let mut prior_charged_micros: u64 = 0;
 
             for (idx, candidate) in candidates.iter().enumerate() {
                 let has_more = idx + 1 < total;
@@ -325,6 +350,7 @@ impl super::Gateway {
                         },
                     );
                     let stream_start = Instant::now();
+
                     tracing::debug!(adapter = %candidate.router, model = %candidate.model, "streaming candidate");
                     for ev in pending_switches.drain(..) {
                         yield ev;
@@ -333,11 +359,33 @@ impl super::Gateway {
                     // Forward chunks. Accumulate the latest usage (the terminal
                     // chunk carries it) for the final `Done` event.
                     let mut usage_acc: Option<TokenUsage> = None;
+                    abandon_guard.dispatching(super::attribution::AbandonFacts {
+                        request: request.clone(),
+                        candidate: candidate.clone(),
+                        call_id,
+                        usage: usage_acc.clone(),
+                        presumption: super::util::hold_usd(
+                            candidate,
+                            super::util::estimate_input_tokens_pessimistic(&request.payload),
+                            match &request.payload {
+                                crate::types::request::Payload::Chat { max_tokens, .. } => {
+                                    *max_tokens
+                                }
+                                _ => None,
+                            },
+                        )
+                        .unwrap_or(0.0),
+                        prior_charged_micros,
+                        started: attempt_start,
+                        fallback_sequence: idx as u8,
+                        credential_source,
+                    });
                     while let Some(item) = inner.next().await {
                         match item {
                             Ok(chunk) => {
                                 if chunk.usage.is_some() {
                                     usage_acc = chunk.usage;
+                                    abandon_guard.note_usage(usage_acc.as_ref());
                                 }
                                 // Yield content and tool-call deltas. A
                                 // terminal chunk carrying only `finish_reason`
@@ -450,82 +498,74 @@ impl super::Gateway {
                                 // observation, but the tokens a provider
                                 // reported on its last good chunk are tokens it
                                 // BILLS. This row is accounting.
-                                let failed_call = store.as_ref().map(|_| InferenceCall {
-                                    id: Uuid::new_v4(),
-                                    session_id: request.session_id,
-                                    project_id: request.project_id,
-                                    capability: request.capability.clone(),
-                                    chain_id: request.chain.clone(),
-                                    adapter: candidate.router.clone(),
-                                    model: candidate.model.clone(),
-                                    api_model_id: Some(candidate.api_model_id.clone()),
-                                    input_tokens: usage_acc.as_ref().map(|u| u.input_tokens),
-                                    output_tokens: usage_acc.as_ref().map(|u| u.output_tokens),
-                                    // Costed from the usage that WAS reported,
-                                    // where `execute` writes 0.0 — not a
-                                    // divergence in policy but in information:
-                                    // `execute` has no partial-success concept
-                                    // and never holds usage for a failed call.
-                                    // Discarding it here would knowingly
-                                    // under-count spend on tokens we know were
-                                    // generated.
-                                    cost_usd: usage_acc
-                                        .as_ref()
-                                        .zip(candidate.model_config.pricing.as_ref())
-                                        .map(|(u, p)| {
-                                            Cost::from_usage_with_fee_and_cached(
-                                                u,
-                                                p.input_per_1k,
-                                                p.output_per_1k,
-                                                p.cached_input_per_1k,
-                                                p.cache_write_per_1k,
-                                                p.per_request.unwrap_or(0.0),
-                                            )
-                                            .total_cost
-                                        })
-                                        .unwrap_or(0.0),
-                                    cost_estimated: candidate
-                                        .cost_estimate
-                                        .as_ref()
-                                        .map(|e| e.estimated),
-                                    // The TOTAL attempt span, as AC3 requires of
-                                    // every persisted row on both paths. (The
-                                    // dispatch above uses `stream_start` for a
-                                    // documented reason that applies to health
-                                    // observations, not to this column.)
-                                    duration_ms: attempt_start.elapsed().as_millis() as u64,
-                                    status: CallStatus::Failed,
-                                    error_type: Some(e.to_string()),
-                                    fallback_sequence: idx as u8,
-                                    recorded_at: Utc::now(),
-                                    subject_id: request.auth.as_ref().map(|a| a.subject_id),
-                                    tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
-                                    run_id: None,
-                                    credential_source,
+                                let presumption = super::util::hold_usd(
+                                    candidate,
+                                    super::util::estimate_input_tokens_pessimistic(
+                                        &request.payload,
+                                    ),
+                                    None,
+                                );
+                                let mut attribution = Box::new(super::attribution::attribute(
+                                    call_id,
+                                    candidate,
+                                    &candidate.api_model_id,
+                                    usage_acc.as_ref(),
+                                    super::attribution::Outcome::Failed(
+                                        super::attribution::Billing::Unknown,
+                                    ),
+                                    presumption,
+                                    prior_charged_micros,
+                                ));
+                                attribution.credential_source = credential_source;
+                                let failed_call = store.as_ref().map(|_| {
+                                    super::attribution::ledger_row(
+                                        &attribution,
+                                        super::attribution::RowFacts {
+                                            request: &request,
+                                            status: CallStatus::Failed,
+                                            error_type: Some(e.to_string()),
+                                            // The TOTAL attempt span, as AC3
+                                            // requires of every persisted row on
+                                            // both paths (the dispatch above uses
+                                            // `stream_start` for a documented
+                                            // health-observation reason).
+                                            duration_ms: attempt_start
+                                                .elapsed()
+                                                .as_millis()
+                                                as u64,
+                                            fallback_sequence: idx as u8,
+                                            credential_source,
+                                            reservations: reservation.iter().map(|r| r.id).collect(),
+                                        },
+                                    )
                                 });
-                                record_call_bounded(&store, failed_call.clone()).await;
-                                // The failed row was recorded (or nothing was
-                                // recorded — no store), so end the reservation
-                                // accordingly, AFTER the record.
-                                match &failed_call {
-                                    Some(call) => {
-                                        super::commit_quota(&store, &reservation, call).await
-                                    }
-                                    None => super::release_quota(&store, &reservation).await,
-                                }
+                                abandon_guard.disarm();
+                                let accepted =
+                                    record_call_bounded(&store, failed_call.clone()).await;
+                                super::settle_quota(
+                                    &store,
+                                    &reservation,
+                                    failed_call.as_ref(),
+                                    accepted,
+                                )
+                                .await;
                                 // Mid-stream failure: bytes already sent, so no
                                 // fallback — surface and stop.
                                 yield StreamEvent::Error {
                                     code: stream_error_code(&e),
                                     message: e.to_string(),
                                     resume_after: None,
+                                    attribution: Some(attribution),
                                 };
                                 return;
                             }
                         }
                     }
 
-                    let tokens = usage_acc.unwrap_or_default();
+                    // The stream finished: no candidate is dispatched
+                    // anymore; the completion outcome below disarms.
+                    abandon_guard.idle();
+                    let tokens = usage_acc.clone().unwrap_or_default();
 
                     // Throughput is only knowable here. The acquisition dispatch at the
                     // top of this block recorded LATENCY (time until the stream started
@@ -567,55 +607,43 @@ impl super::Gateway {
                         },
                     );
 
-                    let cost = candidate
-                        .model_config
-                        .pricing
-                        .as_ref()
-                        .map(|p| {
-                            Cost::from_usage_with_fee_and_cached(
-                                &tokens,
-                                p.input_per_1k,
-                                p.output_per_1k,
-                                p.cached_input_per_1k,
-                                p.cache_write_per_1k,
-                                p.per_request.unwrap_or(0.0),
-                            )
-                            .total_cost
-                        })
-                        .unwrap_or(0.0);
+                    let presumption = super::util::hold_usd(
+                        candidate,
+                        super::util::estimate_input_tokens_pessimistic(&request.payload),
+                        None,
+                    );
+                    let mut attribution = Box::new(super::attribution::attribute(
+                        call_id,
+                        candidate,
+                        &candidate.api_model_id,
+                        usage_acc.as_ref(),
+                        super::attribution::Outcome::Served,
+                        presumption,
+                        prior_charged_micros,
+                    ));
+                    attribution.credential_source = credential_source;
 
-                    // Built before `tokens` moves into the event below.
-                    // Best-effort: a store error never surfaces.
-                    let call = store.as_ref().map(|_| InferenceCall {
-                        id: Uuid::new_v4(),
-                        session_id: request.session_id,
-                        project_id: request.project_id,
-                        capability: request.capability.clone(),
-                        chain_id: request.chain.clone(),
-                        adapter: candidate.router.clone(),
-                        model: candidate.model.clone(),
-                        api_model_id: Some(candidate.api_model_id.clone()),
-                        input_tokens: Some(tokens.input_tokens),
-                        output_tokens: Some(tokens.output_tokens),
-                        cost_usd: cost,
-                        // The selection-time estimate (§D LN-4, gh#208).
-                        cost_estimated: candidate.cost_estimate.as_ref().map(|e| e.estimated),
-                        // `attempt_start`, NOT `stream_start` — the same parity
-                        // the completion dispatch above already restored, on the
-                        // PERSISTED column. `execute` writes this very column
-                        // with the whole attempt's wall time, so reporting
-                        // generation time alone here left `inference_calls`
-                        // mixing two quantities under one name, with nothing to
-                        // tell an analytics query which one a row carries.
-                        duration_ms: attempt_start.elapsed().as_millis() as u64,
-                        status: CallStatus::Success,
-                        error_type: None,
-                        fallback_sequence: idx as u8,
-                        recorded_at: Utc::now(),
-                        subject_id: request.auth.as_ref().map(|a| a.subject_id),
-                        tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
-                        run_id: None,
-                        credential_source,
+                    // Built before `attribution` moves into the event below.
+                    // Best-effort: a store error never surfaces. The row is
+                    // a projection of the attribution (gh#241 S8), the
+                    // only place the engine builds one — input tokens
+                    // stay `None` until usage is actually reported.
+                    let call = store.as_ref().map(|_| {
+                        super::attribution::ledger_row(
+                            &attribution,
+                            super::attribution::RowFacts {
+                                request: &request,
+                                status: CallStatus::Success,
+                                error_type: None,
+                                // `attempt_start`, NOT `stream_start` — the same
+                                // parity the completion dispatch above restored,
+                                // on the PERSISTED column (see `execute`).
+                                duration_ms: attempt_start.elapsed().as_millis() as u64,
+                                fallback_sequence: idx as u8,
+                                credential_source,
+                                reservations: reservation.iter().map(|r| r.id).collect(),
+                            },
+                        )
                     });
                     // Before the `yield`, for the reason spelled out above the
                     // completion dispatch: a consumer that stops polling at the
@@ -639,19 +667,15 @@ impl super::Gateway {
                     // and the routing decision, and cancelling the in-flight
                     // write so no row lands either. "Delivered but unbilled"
                     // must not become "not delivered and unbilled".
-                    record_call_bounded(&store, call.clone()).await;
-                    // The success row was recorded (or nothing was — no
-                    // store), so end the reservation accordingly, AFTER the
-                    // record and BEFORE the terminal yields — code after a
-                    // `yield` may never run (see the note above).
-                    match &call {
-                        Some(call) => super::commit_quota(&store, &reservation, call).await,
-                        None => super::release_quota(&store, &reservation).await,
-                    }
+                    abandon_guard.disarm();
+                    let accepted = record_call_bounded(&store, call.clone()).await;
+                    // Settlement (gh#241 S13), AFTER the record and BEFORE
+                    // the terminal yields — code after a `yield` may
+                    // never run (see the note above).
+                    super::settle_quota(&store, &reservation, call.as_ref(), accepted).await;
                     yield StreamEvent::Done {
                         model: candidate.model.clone(),
-                        tokens,
-                        cost,
+                        attribution,
                         routing: decision,
                     };
                     return;
@@ -713,6 +737,42 @@ impl super::Gateway {
                     "streaming candidate failed before first byte"
                 );
 
+                // Attribute the failed attempt (gh#241 S8/S9): the
+                // terminal attribution's charged total includes every
+                // attempt the walk made, and an exhausted walk's
+                // `Error` carries this attempt's attribution — the
+                // same value its failed row is built from below.
+                let failure_attribution = {
+                    let presumption = super::util::hold_usd(
+                        candidate,
+                        super::util::estimate_input_tokens_pessimistic(&request.payload),
+                        None,
+                    );
+                    let fail_usage = match &fail_error {
+                        Some(GatewayError::InputRejected { usage, .. }) => usage.clone(),
+                        _ => None,
+                    };
+                    let outcome = super::attribution::Outcome::Failed(
+                        fail_error
+                            .as_ref()
+                            .map_or(super::attribution::Billing::NotBilled, |e| {
+                                super::attribution::billing_of(e)
+                            }),
+                    );
+                    let mut attribution = Box::new(super::attribution::attribute(
+                        call_id,
+                        candidate,
+                        &candidate.api_model_id,
+                        fail_usage.as_ref(),
+                        outcome,
+                        presumption,
+                        prior_charged_micros,
+                    ));
+                    attribution.credential_source = credential_source;
+                    prior_charged_micros = attribution.charged_usd_micros;
+                    attribution
+                };
+
                 // The next candidate this walk will actually try: the first
                 // one after this exit whose router is not dead. A terminal
                 // failure above has just dead-routered its own router, so a
@@ -747,37 +807,30 @@ impl super::Gateway {
                 // `Some(0)` would claim knowledge a setup failure does not give
                 // us — the request may have been processed and billed before
                 // the stream could be established.
-                let exhausted_call = store.as_ref().map(|_| InferenceCall {
-                    id: Uuid::new_v4(),
-                    session_id: request.session_id,
-                    project_id: request.project_id,
-                    capability: request.capability.clone(),
-                    chain_id: request.chain.clone(),
-                    adapter: candidate.router.clone(),
-                    model: candidate.model.clone(),
-                    api_model_id: Some(candidate.api_model_id.clone()),
-                    input_tokens: None,
-                    output_tokens: None,
-                    cost_usd: 0.0,
-                    cost_estimated: candidate.cost_estimate.as_ref().map(|e| e.estimated),
-                    duration_ms: attempt_start.elapsed().as_millis() as u64,
-                    status: CallStatus::Failed,
-                    error_type: Some(fail_message.clone()),
-                    fallback_sequence: idx as u8,
-                    recorded_at: Utc::now(),
-                    subject_id: request.auth.as_ref().map(|a| a.subject_id),
-                    tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
-                    run_id: None,
-                    credential_source,
+                let exhausted_call = store.as_ref().map(|_| {
+                    super::attribution::ledger_row(
+                        &failure_attribution,
+                        super::attribution::RowFacts {
+                            request: &request,
+                            status: CallStatus::Failed,
+                            error_type: Some(fail_message.clone()),
+                            duration_ms: attempt_start.elapsed().as_millis() as u64,
+                            fallback_sequence: idx as u8,
+                            credential_source,
+                            reservations: reservation.iter().map(|r| r.id).collect(),
+                        },
+                    )
                 });
-                record_call_bounded(&store, exhausted_call.clone()).await;
-                // The exhaustion row was recorded (or nothing was — no
-                // store), so end the reservation accordingly, AFTER the
-                // record and before the terminal yields.
-                match &exhausted_call {
-                    Some(call) => super::commit_quota(&store, &reservation, call).await,
-                    None => super::release_quota(&store, &reservation).await,
-                }
+                abandon_guard.disarm();
+                let accepted =
+                    record_call_bounded(&store, exhausted_call.clone()).await;
+                super::settle_quota(
+                    &store,
+                    &reservation,
+                    exhausted_call.as_ref(),
+                    accepted,
+                )
+                .await;
 
                 // No further candidates to try (or a non-fallback stop): flush
                 // the switch history, then a terminal Error.
@@ -796,6 +849,7 @@ impl super::Gateway {
                                 code: "all_gated".to_string(),
                                 message: fail_message,
                                 resume_after,
+                                attribution: Some(failure_attribution.clone()),
                             };
                         }
                         _ => {
@@ -803,6 +857,7 @@ impl super::Gateway {
                                 code: fail_code,
                                 message: fail_message,
                                 resume_after: None,
+                                attribution: Some(failure_attribution.clone()),
                             };
                         }
                     }
@@ -811,6 +866,7 @@ impl super::Gateway {
                         code: fail_code,
                         message: fail_message,
                         resume_after: None,
+                        attribution: Some(failure_attribution),
                     };
                 }
                 return;
@@ -826,12 +882,22 @@ impl super::Gateway {
             for ev in pending_switches.drain(..) {
                 yield ev;
             }
+            // No row is built on this path, so the hold ends by
+            // release (gh#241 S13) — never left neither committed nor
+            // released. (Unreachable by construction today — switch
+            // targets always attempt — but settlement must not depend
+            // on that proof.)
+            abandon_guard.disarm();
+            for r in &reservation {
+                super::release_quota(&store, &Some(r.clone())).await;
+            }
             match super::exhaustion::all_gated_error(&skipped_owned, &contributions) {
                 Some(GatewayError::AllGated { resume_after, .. }) => {
                     yield StreamEvent::Error {
                         code: "all_gated".to_string(),
                         message: last_fail_message,
                         resume_after,
+                        attribution: None,
                     };
                 }
                 _ => {
@@ -839,6 +905,7 @@ impl super::Gateway {
                         code: last_fail_code,
                         message: last_fail_message,
                         resume_after: None,
+                        attribution: None,
                     };
                 }
             }
@@ -854,7 +921,7 @@ impl super::Gateway {
 /// stream open. There is no configuration knob on purpose: this is not a tuning
 /// parameter but a liveness guarantee, and a deployment that could raise it
 /// would reintroduce exactly the head-of-line block it exists to prevent.
-const METERING_WRITE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+use super::attribution::METERING_WRITE_BUDGET;
 
 /// Persist one metering row, bounded by [`METERING_WRITE_BUDGET`].
 ///
@@ -869,18 +936,25 @@ const METERING_WRITE_BUDGET: std::time::Duration = std::time::Duration::from_sec
 ///
 /// `None` store or `None` call is a no-op, which keeps every store-less
 /// configuration byte-identical.
-async fn record_call_bounded(store: &Option<Arc<dyn GatewayStore>>, call: Option<InferenceCall>) {
+async fn record_call_bounded(
+    store: &Option<Arc<dyn GatewayStore>>,
+    call: Option<InferenceCall>,
+) -> bool {
     let (Some(store), Some(call)) = (store, call) else {
-        return;
+        return true;
     };
     match tokio::time::timeout(METERING_WRITE_BUDGET, store.insert_inference_call(&call)).await {
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => true,
         Ok(Err(e)) => {
-            tracing::warn!(error = %e, "failed to record streaming call (metering is best-effort)")
+            tracing::warn!(error = %e, "failed to record streaming call (metering is best-effort)");
+            false
         }
-        Err(_) => tracing::warn!(
-            budget = ?METERING_WRITE_BUDGET,
-            "metering write exceeded its budget; dropping the row to release the terminal event"
-        ),
+        Err(_) => {
+            tracing::warn!(
+                budget = ?METERING_WRITE_BUDGET,
+                "metering write exceeded its budget; dropping the row to release the terminal event"
+            );
+            false
+        }
     }
 }

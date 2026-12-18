@@ -81,6 +81,7 @@ impl<'a> AttemptAuth<'a> {
                 // admitted some other way, and the operator's slots must
                 // still never be presented.
                 return Err(GatewayError::InputRejected {
+                    usage: None,
                     adapter: candidate.router.clone(),
                     message: format!(
                         "request requires a caller credential for router '{}'",
@@ -119,6 +120,7 @@ impl<'a> AttemptAuth<'a> {
     ) -> Result<&RouterConfig, GatewayError> {
         if self.source == CredentialSource::Caller && !adapter.uses_router_credential() {
             return Err(GatewayError::InputRejected {
+                usage: None,
                 adapter: adapter.id().to_string(),
                 message: format!(
                     "adapter '{}' does not present per-request credentials",
@@ -197,9 +199,14 @@ impl<'a> AttemptAuth<'a> {
                 message: scrub_field(&message, &secrets, true),
                 status,
             },
-            GatewayError::InputRejected { adapter, message } => GatewayError::InputRejected {
+            GatewayError::InputRejected {
+                adapter,
+                message,
+                usage,
+            } => GatewayError::InputRejected {
                 adapter: scrub_field(&adapter, &secrets, false),
                 message: scrub_field(&message, &secrets, true),
+                usage,
             },
             GatewayError::Unsupported { adapter, what } => GatewayError::Unsupported {
                 adapter: scrub_field(&adapter, &secrets, false),
@@ -709,6 +716,7 @@ mod tests {
                 status: Some(500),
             },
             GatewayError::InputRejected {
+                usage: None,
                 adapter: ROUTER.into(),
                 message: shown.clone(),
             },

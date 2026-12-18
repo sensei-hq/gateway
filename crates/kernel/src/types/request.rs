@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::capability::Capability;
-use super::cost::{Cost, CostEstimate, TokenUsage};
+use super::cost::{Attribution, Cost, CostEstimate, TokenUsage};
 use super::credential::CredentialPolicy;
 use super::io::FinishReason;
 use super::trace::{Attempt, RoutingDecision};
@@ -474,6 +474,21 @@ pub struct AuthContext {
     /// Subscription tier label; selects the configured `TierConstraints`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
+    /// Per-caller caps (gh#241 S16): when set, usage also folds under
+    /// `caller.id` and `caller.limits` are reserved against it
+    /// alongside — never instead of — the subject's tier quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerCaps>,
+}
+
+/// A consumer's per-caller metering key and caps (gh#241 S16).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallerCaps {
+    /// The caller's own key: rows fold under it as well as under the
+    /// subject's, and `limits` are checked against it.
+    pub id: Uuid,
+    /// This caller's own limits, in the same units/windows as tier quota.
+    pub limits: Vec<super::config::QuotaLimit>,
 }
 
 /// serde default for [`InferenceRequest::allow_fallback`]: an absent field
@@ -1013,6 +1028,12 @@ pub struct InferenceResponse {
     /// [`ExecutionTrace`]: super::trace::ExecutionTrace
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<Box<RoutingDecision>>,
+    /// `Some` on every `Ok` returned by `Gateway::execute` (gh#241
+    /// S6b). `None` only on values built outside the engine or
+    /// deserialized from JSON written before this field existed.
+    /// Boxed for the same stack-size reason as `routing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<Box<Attribution>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1102,8 +1123,11 @@ pub enum StreamEvent {
     },
     Done {
         model: String,
-        tokens: TokenUsage,
-        cost: f64,
+        /// The finished call's attribution (gh#241 S8): usage, priced
+        /// cost and basis, and the charge — replacing the ambiguous
+        /// zero-means-unknown `tokens`/`cost` scalars. Boxed to match
+        /// the `InferenceResponse::routing` precedent.
+        attribution: Box<Attribution>,
         /// Why these candidates came out in this order — the same
         /// [`RoutingDecision`] `execute` puts on [`InferenceResponse::routing`].
         /// `None` when no strategy ordered anything (a tier-1 direct request).
@@ -1121,6 +1145,12 @@ pub enum StreamEvent {
         /// `None` for every other error (plain provider failure, mid-stream
         /// fault, terminal all-gated needing human action).
         resume_after: Option<chrono::DateTime<chrono::Utc>>,
+        /// The failed call's attribution (gh#241 S9), mirroring
+        /// [`GatewayError::attribution()`](crate::types::error::GatewayError::attribution):
+        /// `Some` exactly when a failed ledger row was built for this
+        /// call; `None` when no attempt was made (gate rejection,
+        /// no candidates) — never a fabricated zero.
+        attribution: Option<Box<Attribution>>,
     },
 }
 
@@ -1559,6 +1589,7 @@ mod tests {
     #[test]
     fn response_with_attempts() {
         let response = InferenceResponse {
+            attribution: None,
             success: true,
             content: Some("Hello!".to_string()),
             embeddings: None,
@@ -1591,6 +1622,47 @@ mod tests {
         assert!(deserialized.success);
         assert_eq!(deserialized.content, Some("Hello!".to_string()));
         assert!(deserialized.attempts.is_empty());
+    }
+
+    fn bare_response() -> InferenceResponse {
+        InferenceResponse {
+            success: true,
+            content: None,
+            embeddings: None,
+            transcription: None,
+            audio: None,
+            images: None,
+            videos: None,
+            decisions: None,
+            reranked: None,
+            model: None,
+            usage: None,
+            tool_calls: Vec::new(),
+            estimated_cost: None,
+            actual_cost: None,
+            finish_reason: None,
+            attempts: Vec::new(),
+            routing: None,
+            attribution: None,
+        }
+    }
+
+    #[test]
+    fn a_response_without_attribution_serialises_as_before() {
+        let value = serde_json::to_value(bare_response()).expect("serialises");
+        assert!(
+            value.get("attribution").is_none(),
+            "no attribution key when absent: {value}"
+        );
+    }
+
+    #[test]
+    fn a_response_written_before_attribution_still_deserialises() {
+        let mut value = serde_json::to_value(bare_response()).expect("serialises");
+        value.as_object_mut().expect("object").remove("attribution");
+        let back: InferenceResponse =
+            serde_json::from_value(value).expect("pre-attribution JSON deserialises");
+        assert!(back.attribution.is_none());
     }
 
     /// A POPULATED routing decision survives the response's serde round-trip.
@@ -1626,6 +1698,7 @@ mod tests {
             ],
         };
         let response = InferenceResponse {
+            attribution: None,
             success: true,
             content: Some("Hello!".to_string()),
             embeddings: None,
@@ -2076,6 +2149,7 @@ mod tests {
     #[test]
     fn response_with_transcription_serde() {
         let response = InferenceResponse {
+            attribution: None,
             success: true,
             content: None,
             embeddings: None,
@@ -2107,6 +2181,7 @@ mod tests {
     fn response_with_audio_serde() {
         let audio_bytes = vec![0xFF, 0xFB, 0x90, 0x00];
         let response = InferenceResponse {
+            attribution: None,
             success: true,
             content: None,
             embeddings: None,
@@ -2211,6 +2286,7 @@ mod tests {
     #[test]
     fn response_with_images_serde() {
         let response = InferenceResponse {
+            attribution: None,
             success: true,
             content: None,
             embeddings: None,
@@ -2344,6 +2420,7 @@ mod tests {
     #[test]
     fn response_with_videos_serde() {
         let response = InferenceResponse {
+            attribution: None,
             success: true,
             content: None,
             embeddings: None,
@@ -2534,14 +2611,27 @@ mod tests {
 
         let event = StreamEvent::Done {
             model: "m".to_string(),
-            tokens: TokenUsage::default(),
-            cost: 0.01,
+            attribution: Box::new(Attribution {
+                call_id: uuid::Uuid::new_v4(),
+                router: "r".to_string(),
+                model: "m".to_string(),
+                api_model_id: "m".to_string(),
+                usage: None,
+                cost: None,
+                cost_basis: crate::types::cost::CostBasis::Unpriced,
+                cost_estimated: None,
+                charged_usd_micros: 0,
+                credential_source: None,
+            }),
             routing: None,
         };
         match event {
-            StreamEvent::Done { model, cost, .. } => {
+            StreamEvent::Done {
+                model, attribution, ..
+            } => {
                 assert_eq!(model, "m");
-                assert!((cost - 0.01).abs() < f64::EPSILON);
+                assert_eq!(attribution.model, "m");
+                assert!(attribution.cost.is_none());
             }
             _ => panic!("wrong variant"),
         }
@@ -2569,6 +2659,7 @@ mod tests {
             code: "500".into(),
             message: "fail".into(),
             resume_after: None,
+            attribution: None,
         };
         match event {
             StreamEvent::Error { code, message, .. } => {
@@ -2626,6 +2717,7 @@ mod tests {
         let ctx = AuthContext {
             subject_id: id,
             tier: Some("pro".into()),
+            caller: None,
         };
         let json = serde_json::to_string(&ctx).unwrap();
         let back: AuthContext = serde_json::from_str(&json).unwrap();
@@ -2636,6 +2728,30 @@ mod tests {
         let back2: AuthContext =
             serde_json::from_str(&format!("{{\"subject_id\":\"{id}\"}}")).unwrap();
         assert!(back2.tier.is_none());
+
+        // gh#241 S16: without a caller the field is absent from the
+        // wire shape entirely (byte-identical to pre-S16); with one,
+        // id and limits round-trip.
+        assert!(!json.contains("caller"), "no caller key when unset: {json}");
+        let caller_id = Uuid::new_v4();
+        let with_caller = AuthContext {
+            subject_id: id,
+            tier: None,
+            caller: Some(CallerCaps {
+                id: caller_id,
+                limits: vec![crate::types::config::QuotaLimit {
+                    unit: crate::types::config::MeterUnit::Requests,
+                    window: crate::types::config::Window::Day,
+                    limit: 3,
+                }],
+            }),
+        };
+        let json = serde_json::to_string(&with_caller).unwrap();
+        let back: AuthContext = serde_json::from_str(&json).unwrap();
+        let caller = back.caller.expect("caller round-trips");
+        assert_eq!(caller.id, caller_id);
+        assert_eq!(caller.limits.len(), 1);
+        assert_eq!(caller.limits[0].limit, 3);
     }
 
     #[test]

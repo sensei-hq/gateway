@@ -961,3 +961,190 @@ async fn the_money_clamp_prices_at_the_selected_candidate_not_the_worst_case() {
         "max_tokens converts remaining dollars at the SERVING model's price"
     );
 }
+
+// ---------------------------------------------------------------------------
+// gh#241 S8: streamed turns carry attribution; unpriced/unmetered parity
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_streamed_turn_on_an_unpriced_model_is_refused_uncosted_like_a_unary_one() {
+    let (gateway, calls) = metered_gateway(Some(priced_usage())).await;
+    // No pricing set: the chain is unpriced.
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+        .with_registry(tool_agent_registry())
+        .with_tools(calc_tools())
+        .with_agent_streaming(true);
+    let graph = Graph {
+        nodes: vec![agent_node("n1", "a", "hi")],
+    };
+    let out = exec
+        .run_with_budget(run, &graph, money(1_000_000))
+        .await
+        .expect("drives");
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        0,
+        "nothing is dispatched unmeasured"
+    );
+    let (_, error) = out.failed.as_ref().expect("the node fails closed");
+    assert!(error.contains("unpriced"), "{error}");
+}
+
+#[tokio::test]
+async fn a_streamed_turn_without_usage_is_refused_unmetered_like_a_unary_one() {
+    let (gateway, _calls) = metered_gateway(None).await;
+    price_single_chain(&gateway, IN_PER_1K, OUT_PER_1K).await;
+    let journal = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1")
+        .with_registry(tool_agent_registry())
+        .with_tools(calc_tools())
+        .with_agent_streaming(true);
+    let graph = Graph {
+        nodes: vec![agent_node("n1", "a", "hi")],
+    };
+    let out = exec
+        .run_with_budget(run, &graph, money(1_000_000))
+        .await
+        .expect("drives");
+    let (_, error) = out
+        .failed
+        .as_ref()
+        .expect("an unmeasured streamed call fails closed");
+    assert!(error.contains("unmetered"), "{error}");
+}
+
+#[tokio::test]
+async fn a_streamed_turn_carries_its_attribution_and_itemized_cost() {
+    let (gateway, _calls) = metered_gateway(Some(priced_usage())).await;
+    price_single_chain(&gateway, IN_PER_1K, OUT_PER_1K).await;
+    let journal = InMemoryJournal::new();
+    let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1");
+    let run = RunId(uuid::Uuid::new_v4());
+    let node = NodeId("n1".into());
+    let request = gateway::types::request::InferenceRequest {
+        capability: gateway::types::capability::Capability::TextChat,
+        model: None,
+        router: None,
+        chain: Some("c".to_string()),
+        payload: gateway::types::request::Payload::Chat {
+            messages: vec![gateway::types::request::Message::text(
+                gateway::types::request::MessageRole::User,
+                "hi",
+            )],
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        },
+        budget: None,
+        auth: None,
+        panel: None,
+        consensus: None,
+        allow_fallback: true,
+        credentials: Default::default(),
+        credential_policy: Default::default(),
+        routing: None,
+        correlation_id: None,
+        timeout_ms: None,
+        session_id: None,
+        project_id: None,
+    };
+    let response = exec
+        .drain_stream(run, &node, 0, &request)
+        .await
+        .expect("drained");
+    let a = response
+        .attribution
+        .as_deref()
+        .expect("attribution carried");
+    assert_eq!(a.cost_basis, gateway::types::cost::CostBasis::Priced);
+    let actual = response.actual_cost.as_ref().expect("actual cost");
+    let attributed = a.cost.as_ref().expect("attributed cost");
+    assert_eq!(actual.total_cost, attributed.total_cost);
+    assert_eq!(actual.input_cost, attributed.input_cost);
+    assert_eq!(actual.output_cost, attributed.output_cost);
+    // 10 in @ $0.1/1k = $0.001; 100 out @ $0.2/1k = $0.020 — a real split.
+    assert!(
+        (actual.input_cost - 0.001).abs() < 1e-12,
+        "{}",
+        actual.input_cost
+    );
+    assert!(
+        (actual.output_cost - 0.020).abs() < 1e-12,
+        "{}",
+        actual.output_cost
+    );
+    let (ru, au) = (
+        response.usage.as_ref().expect("response usage"),
+        a.usage.as_ref().expect("attributed usage"),
+    );
+    assert_eq!(
+        (ru.input_tokens, ru.output_tokens, ru.total_tokens),
+        (au.input_tokens, au.output_tokens, au.total_tokens)
+    );
+}
+
+#[tokio::test]
+async fn a_streamed_turn_that_fails_at_setup_journals_the_attribution_it_was_told() {
+    let gateway = crate::test_support::failing_stream_gateway().await;
+    price_single_chain(&gateway, IN_PER_1K, OUT_PER_1K).await;
+    let journal = InMemoryJournal::new();
+    let exec = Executor::new(Arc::new(gateway), Arc::new(journal.clone()), "v1");
+    let run = RunId(uuid::Uuid::new_v4());
+    let node = NodeId("n1".into());
+    let request = gateway::types::request::InferenceRequest {
+        capability: gateway::types::capability::Capability::TextChat,
+        model: None,
+        router: None,
+        chain: Some("c".to_string()),
+        payload: gateway::types::request::Payload::Chat {
+            messages: vec![gateway::types::request::Message::text(
+                gateway::types::request::MessageRole::User,
+                "hi",
+            )],
+            system: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
+            cacheable: false,
+            thinking: None,
+        },
+        budget: None,
+        auth: None,
+        panel: None,
+        consensus: None,
+        allow_fallback: true,
+        credentials: Default::default(),
+        credential_policy: Default::default(),
+        routing: None,
+        correlation_id: None,
+        timeout_ms: None,
+        session_id: None,
+        project_id: None,
+    };
+    let err = exec
+        .drain_stream(run, &node, 0, &request)
+        .await
+        .expect_err("setup failure surfaces as the rebuilt gateway error");
+    let a = err
+        .attribution()
+        .expect("the attribution it was told rides the rebuilt error");
+    assert_eq!(a.cost_basis, gateway::types::cost::CostBasis::Unbilled);
+    assert_ne!(a.call_id, uuid::Uuid::nil());
+    assert_eq!(a.model, "m");
+}

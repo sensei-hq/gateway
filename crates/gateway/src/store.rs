@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::types::capability::Capability;
 use crate::types::config::{MeterUnit, QuotaLimit, Window};
+use crate::types::cost::CostBasis;
 use crate::types::credential::CredentialSource;
 use crate::types::error::GatewayError;
 use crate::types::trace::ExecutionTrace;
@@ -76,6 +77,36 @@ pub struct InferenceCall {
     /// this, or the value is dropped without an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_source: Option<CredentialSource>,
+    /// Per-caller metering key (`auth.caller.id`, gh#241 S16): the row
+    /// folds under this key as well as the subject's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_id: Option<Uuid>,
+    /// How `cost_usd` was arrived at (gh#241 S6b). `None` on rows
+    /// written before this field existed or built by a consumer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_basis: Option<CostBasis>,
+    /// What this row charges against dollar caps, in micro-USD, as
+    /// computed by the engine's costing rule. `None` on older rows;
+    /// [`InferenceCall::charged_micros`] then derives it from
+    /// `cost_usd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charged_usd_micros: Option<u64>,
+    /// The reservations this row settles (gh#241 S13): inserting the
+    /// row ends each named hold, so a hold and its row can never both
+    /// count the same call. Empty on rows that settled nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reservations: Vec<Uuid>,
+}
+
+impl InferenceCall {
+    /// `charged_usd_micros` when the engine wrote it, else
+    /// `usd_to_micros_ceil(cost_usd)` for a row that predates it.
+    pub fn charged_micros(&self) -> u64 {
+        match self.charged_usd_micros {
+            Some(charged) => charged,
+            None => kernel::types::cost::usd_to_micros_ceil(self.cost_usd),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,15 +130,19 @@ pub struct Reservation {
 }
 
 /// A subject's aggregated usage over a window, in the units the AUTH quota
-/// enforcer checks. Dollars are integer milli-USD (`cost_usd × 1000`, rounded)
-/// so quota counters stay integer while the f64 `Cost` USD path is untouched.
+/// enforcer checks. Dollars are integer micro-USD (gh#241 S10): each row
+/// contributes its charged amount, so sub-cent calls accumulate instead of
+/// rounding away per call.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageTotals {
     pub requests: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: u64,
-    pub cost_usd_millis: u64,
+    /// Micro-USD charged (gh#241 S10): the sum of each row's charged
+    /// amount, so sub-cent calls accumulate instead of rounding to
+    /// zero per call.
+    pub cost_usd_micros: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -154,12 +189,32 @@ pub trait GatewayStore: Send + Sync {
         since: DateTime<Utc>,
     ) -> Result<UsageTotals, GatewayError>;
 
-    // seam: TTL + sweep for orphaned holds. A crash (or a dropped future)
-    // between `reserve` and `commit`/`release` leaks the hold. The engine
-    // ends every reservation on its terminal paths, so an orphan is a
-    // process crash — in-process holds die with the process, and a
-    // cross-process counter impl needs expiry. Future impls: stamp holds
-    // with a deadline and sweep expired ones.
+    // Hold end conditions (gh#241 S13, hard-cap contract clause 3):
+    // a hold counts as used until one of — a row naming it in
+    // `reservations` is inserted; `commit` or `release` is called for
+    // it; it reaches `held_at + window` for the limit being checked;
+    // it reaches the store's configured hold TTL. Clause 4: inserting
+    // a row that names a hold ends that hold in the same atomic step,
+    // so hold and row are never both counted; a later `commit` is a
+    // no-op. A crash between `reserve` and settlement therefore leaks
+    // at most until window/TTL expiry, never forever.
+    /// Whether this store HOLDS reservations atomically (gh#241 S12):
+    /// `reserve` checks and holds in one critical section, so a
+    /// concurrently reserving call sees the capacity as taken. A store
+    /// answering `false` serves the default soft check, which
+    /// overshoots under concurrency by roughly the in-flight count.
+    ///
+    /// The hard-cap contract: a configured DOLLAR limit
+    /// (`CostUsdMillis`) is enforced only against a holding store —
+    /// the engine refuses the pairing (`InvalidConfig`) rather than
+    /// let concurrent calls jointly overshoot a cap whose whole point
+    /// is the bound. Non-dollar limits keep the soft behaviour.
+    /// DEFAULT: `false` — pre-existing implementors keep compiling and
+    /// serving requests/token caps exactly as before.
+    fn enforces_hard_caps(&self) -> bool {
+        false
+    }
+
     /// Atomically check this call's pre-call `deltas` (one per `(unit,
     /// window)`, see `call_estimate`) against every `limit` — and, for a
     /// store that overrides this, HOLD them so a concurrently reserving call
@@ -199,12 +254,14 @@ pub trait GatewayStore: Send + Sync {
                 .filter(|(unit, window, _)| *unit == limit.unit && *window == limit.window)
                 .map(|(_, _, d)| *d)
                 .sum();
-            if used.saturating_add(delta) > limit.limit {
+            if used.saturating_add(delta) > crate::engine::util::limit_value(limit) {
                 return Err(GatewayError::QuotaExceeded {
                     unit: limit.unit,
                     window: limit.window,
                     limit: limit.limit,
                     used,
+                    subject,
+                    requested: delta,
                 });
             }
         }
@@ -255,6 +312,9 @@ pub trait GatewayStore: Send + Sync {
 struct HeldReservation {
     subject_id: Uuid,
     deltas: Vec<(MeterUnit, Window, u64)>,
+    /// When the hold was taken (gh#241 S13): a hold counts only until
+    /// `held_at + min(ttl, window)` for the limit being checked.
+    held_at: DateTime<Utc>,
 }
 
 #[derive(Default)]
@@ -263,9 +323,59 @@ pub struct InMemoryStore {
     traces: Mutex<Vec<StoredTrace>>,
     /// Live reservation holds, by reservation id. A hold lives between
     /// `reserve` and `commit`/`release` — normally one dispatch long.
-    /// Orphaned holds (a crash or a cancelled future between the two) stay
-    /// until the process ends; see the TTL+sweep seam on the trait.
+    /// Orphaned holds (a crash or a cancelled future between the two)
+    /// stop counting once they age out of their window (gh#241 S13).
     holds: Mutex<HashMap<Uuid, HeldReservation>>,
+    /// Optional hold TTL on top of the per-window expiry: a hold counts
+    /// until `held_at + min(ttl, window)`. `None` (default): a hold
+    /// counts until its window passes.
+    hold_ttl: Option<chrono::Duration>,
+}
+
+impl InMemoryStore {
+    /// Configure the hold TTL (gh#241 S13): past `held_at + ttl` a hold
+    /// stops counting even inside a long window.
+    pub fn with_hold_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.hold_ttl = Some(chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::MAX));
+        self
+    }
+
+    /// Test/conformance seam (gh#241 S13): age `subject`'s holds by
+    /// `by`, so expiry behaviour can be exercised without sleeping.
+    #[cfg(any(test, feature = "conformance"))]
+    pub fn backdate_holds(&self, subject: Uuid, by: chrono::Duration) {
+        let mut holds = self.holds.lock().unwrap();
+        for h in holds.values_mut() {
+            if h.subject_id == subject {
+                h.held_at -= by;
+            }
+        }
+    }
+}
+
+/// One row's charged micro-USD (gh#241 S10): the charged amount the
+/// ledger recorded, or — for a row written before the charged column
+/// existed — its cost ceiled to micros. Summing the CHARGED amount (not
+/// a per-row rounding of `cost_usd`) is what lets a thousand
+/// sub-milli calls accumulate instead of each rounding to zero.
+fn call_charged_micros(c: &InferenceCall) -> u64 {
+    c.charged_usd_micros
+        .unwrap_or_else(|| kernel::types::cost::usd_to_micros_ceil(c.cost_usd.max(0.0)))
+}
+
+/// Fold one recorded call into `totals`. The ONE per-call fold:
+/// `fold_usage_since` and `get_usage_by_model_since` both read through
+/// here, so every usage view charges a row identically.
+fn add_call(totals: &mut UsageTotals, c: &InferenceCall) {
+    let input = c.input_tokens.unwrap_or(0) as u64;
+    let output = c.output_tokens.unwrap_or(0) as u64;
+    totals.requests += 1;
+    totals.input_tokens += input;
+    totals.output_tokens += output;
+    totals.total_tokens += input + output;
+    totals.cost_usd_micros = totals
+        .cost_usd_micros
+        .saturating_add(call_charged_micros(c));
 }
 
 /// Fold a subject's [`UsageTotals`] over the recorded calls since `since`.
@@ -277,26 +387,37 @@ fn fold_usage_since(
     since: DateTime<Utc>,
 ) -> UsageTotals {
     let mut totals = UsageTotals::default();
-    for c in calls
-        .iter()
-        .filter(|c| c.subject_id == Some(subject_id) && c.recorded_at >= since)
-    {
-        let input = c.input_tokens.unwrap_or(0) as u64;
-        let output = c.output_tokens.unwrap_or(0) as u64;
-        totals.requests += 1;
-        totals.input_tokens += input;
-        totals.output_tokens += output;
-        totals.total_tokens += input + output;
-        totals.cost_usd_millis += (c.cost_usd.max(0.0) * 1000.0).round() as u64;
+    for c in calls.iter().filter(|c| {
+        // gh#241 S16: a row folds under BOTH its subject key and
+        // its caller key — `get_usage_since(key)` matches either.
+        (c.subject_id == Some(subject_id) || c.caller_id == Some(subject_id))
+            && c.recorded_at >= since
+    }) {
+        add_call(&mut totals, c);
     }
     totals
 }
 
 #[async_trait]
 impl GatewayStore for InMemoryStore {
+    fn enforces_hard_caps(&self) -> bool {
+        true
+    }
+
     async fn insert_inference_call(&self, call: &InferenceCall) -> Result<Uuid, GatewayError> {
         let id = call.id;
-        self.calls.lock().unwrap().push(call.clone());
+        // Same lock order as `reserve` (calls, then holds): the row
+        // lands and the holds it names end in one atomic step, so the
+        // call is never counted twice — once as a hold, once as a row
+        // (gh#241 S13 clause 4).
+        let mut calls = self.calls.lock().unwrap();
+        calls.push(call.clone());
+        if !call.reservations.is_empty() {
+            let mut holds = self.holds.lock().unwrap();
+            for rid in &call.reservations {
+                holds.remove(rid);
+            }
+        }
         Ok(id)
     }
 
@@ -343,13 +464,7 @@ impl GatewayStore for InMemoryStore {
         let mut map: HashMap<String, UsageTotals> = HashMap::new();
         for c in calls.iter().filter(|c| c.recorded_at >= since) {
             let totals = map.entry(c.model.clone()).or_default();
-            let input = c.input_tokens.unwrap_or(0) as u64;
-            let output = c.output_tokens.unwrap_or(0) as u64;
-            totals.requests += 1;
-            totals.input_tokens += input;
-            totals.output_tokens += output;
-            totals.total_tokens += input + output;
-            totals.cost_usd_millis += (c.cost_usd.max(0.0) * 1000.0).round() as u64;
+            add_call(totals, c);
         }
         let mut result: Vec<(String, UsageTotals)> = map.into_iter().collect();
         result.sort_by(|a, b| a.0.cmp(&b.0)); // determinism: id order
@@ -379,6 +494,14 @@ impl GatewayStore for InMemoryStore {
         let calls = self.calls.lock().unwrap();
         let mut holds = self.holds.lock().unwrap();
 
+        // Prune TTL-expired holds first (gh#241 S13): past
+        // `held_at + ttl` a hold counts for no limit, whatever its
+        // window. Window expiry is applied per-limit below, since the
+        // same hold can be dead for a Day limit and live for a Month.
+        if let Some(ttl) = self.hold_ttl {
+            holds.retain(|_, h| now < h.held_at + ttl);
+        }
+
         // Recorded usage per distinct window (holds add on top below).
         let windows: HashSet<Window> = limits.iter().map(|l| l.window).collect();
         let mut recorded: HashMap<Window, UsageTotals> = HashMap::new();
@@ -394,9 +517,18 @@ impl GatewayStore for InMemoryStore {
             // used: a reserving call behind this one must see this call's
             // capacity as taken. Summed per limit (no `MeterUnit: Hash`
             // derive needed) — holds are few (one per in-flight call).
+            // A hold counts for THIS limit only while unexpired:
+            // `now < held_at + min(ttl, window)` (gh#241 S13 clause 3).
+            let window_end = |h: &HeldReservation| {
+                let by_window = h.held_at + crate::engine::util::window_period(limit.window);
+                match self.hold_ttl {
+                    Some(ttl) => by_window.min(h.held_at + ttl),
+                    None => by_window,
+                }
+            };
             let held: u64 = holds
                 .values()
-                .filter(|h| h.subject_id == subject)
+                .filter(|h| h.subject_id == subject && now < window_end(h))
                 .flat_map(|h| h.deltas.iter())
                 .filter(|(unit, window, _)| *unit == limit.unit && *window == limit.window)
                 .map(|(_, _, d)| *d)
@@ -408,12 +540,14 @@ impl GatewayStore for InMemoryStore {
                 .filter(|(unit, window, _)| *unit == limit.unit && *window == limit.window)
                 .map(|(_, _, d)| *d)
                 .sum();
-            if used.saturating_add(delta) > limit.limit {
+            if used.saturating_add(delta) > crate::engine::util::limit_value(limit) {
                 return Err(GatewayError::QuotaExceeded {
                     unit: limit.unit,
                     window: limit.window,
                     limit: limit.limit,
                     used,
+                    subject,
+                    requested: delta,
                 });
             }
         }
@@ -427,6 +561,7 @@ impl GatewayStore for InMemoryStore {
             HeldReservation {
                 subject_id: subject,
                 deltas: deltas.to_vec(),
+                held_at: now,
             },
         );
         Ok(reservation)
@@ -494,6 +629,8 @@ mod tests {
         recorded_at: DateTime<Utc>,
     ) -> InferenceCall {
         InferenceCall {
+            cost_basis: None,
+            charged_usd_micros: None,
             id: Uuid::new_v4(),
             session_id,
             project_id: None,
@@ -513,8 +650,10 @@ mod tests {
             recorded_at,
             subject_id: None,
             tier: None,
+            caller_id: None,
             run_id: None,
             credential_source: None,
+            reservations: Vec::new(),
         }
     }
 
@@ -833,7 +972,7 @@ mod tests {
         assert_eq!(usage.input_tokens, 200);
         assert_eq!(usage.output_tokens, 100);
         assert_eq!(usage.total_tokens, 300);
-        assert_eq!(usage.cost_usd_millis, 30); // round(0.01*1000)+round(0.02*1000)
+        assert_eq!(usage.cost_usd_micros, 30_000); // $0.01 + $0.02 in micros (gh#241 S10)
     }
 
     // 7c. Unknown subject aggregates to zero.
@@ -873,7 +1012,7 @@ mod tests {
         let m1 = by_model.remove("m1").expect("m1 recorded in window");
         assert_eq!(m1.requests, 2);
         assert_eq!(m1.total_tokens, 300); // make_call: 100 in + 50 out per call
-        assert_eq!(m1.cost_usd_millis, 30);
+        assert_eq!(m1.cost_usd_micros, 30_000);
         let m2 = by_model.remove("m2").expect("m2 recorded in window");
         assert_eq!(m2.requests, 1);
         assert_eq!(m2.total_tokens, 150);
@@ -980,5 +1119,243 @@ mod tests {
         let traces = store.get_traces_by_call(call_id).await.unwrap();
         assert_eq!(traces.len(), 2);
         assert!(traces.iter().all(|t| t.inference_call_id == Some(call_id)));
+    }
+
+    // gh#241 S10 — micro-dollar accounting: the fold sums each row's
+    // CHARGED micros, so sub-milli calls accumulate instead of rounding
+    // to zero per call.
+    #[tokio::test]
+    async fn sub_milli_calls_accumulate_instead_of_rounding_to_zero() {
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        let now = Utc::now();
+        for _ in 0..1000 {
+            let mut c = make_call(None, "m", 0.0000004, now);
+            c.subject_id = Some(subject);
+            store.insert_inference_call(&c).await.unwrap();
+        }
+        let usage = store
+            .get_usage_since(subject, now - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(usage.requests, 1000);
+        assert_eq!(usage.cost_usd_micros, 1000);
+    }
+
+    #[tokio::test]
+    async fn usage_sums_the_charged_amount_not_the_cost() {
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        let mut c = make_call(None, "m", 0.0, Utc::now());
+        c.subject_id = Some(subject);
+        c.charged_usd_micros = Some(5_000);
+        store.insert_inference_call(&c).await.unwrap();
+        let usage = store
+            .get_usage_since(subject, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(usage.cost_usd_micros, 5_000);
+    }
+
+    #[tokio::test]
+    async fn a_row_recorded_before_the_charged_column_is_charged_at_its_cost() {
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        let mut c = make_call(None, "m", 0.01, Utc::now());
+        c.subject_id = Some(subject);
+        // charged_usd_micros stays None (pre-column row).
+        store.insert_inference_call(&c).await.unwrap();
+        let usage = store
+            .get_usage_since(subject, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(usage.cost_usd_micros, 10_000);
+    }
+
+    #[tokio::test]
+    async fn charged_sums_saturate() {
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        for charged in [u64::MAX, 1] {
+            let mut c = make_call(None, "m", 0.0, Utc::now());
+            c.subject_id = Some(subject);
+            c.charged_usd_micros = Some(charged);
+            store.insert_inference_call(&c).await.unwrap();
+        }
+        let usage = store
+            .get_usage_since(subject, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(usage.cost_usd_micros, u64::MAX);
+    }
+
+    // gh#241 S13 — a hold is ended by the row that names it.
+    fn day_request_limit(limit: u64) -> Vec<QuotaLimit> {
+        vec![QuotaLimit {
+            unit: MeterUnit::Requests,
+            window: Window::Day,
+            limit,
+        }]
+    }
+
+    #[tokio::test]
+    async fn a_hold_that_is_never_ended_still_counts() {
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        let deltas = vec![(MeterUnit::Requests, Window::Day, 1)];
+        store
+            .reserve(subject, &deltas, &day_request_limit(1))
+            .await
+            .unwrap();
+        // Never committed, released, or named by a row: still held.
+        let err = store
+            .reserve(subject, &deltas, &day_request_limit(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, GatewayError::QuotaExceeded { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn inserting_a_row_ends_the_holds_it_names() {
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        let deltas = vec![(MeterUnit::Requests, Window::Day, 1)];
+        let reservation = store
+            .reserve(subject, &deltas, &day_request_limit(2))
+            .await
+            .unwrap();
+        let mut row = make_call(None, "m", 0.0, Utc::now());
+        row.subject_id = Some(subject);
+        row.reservations = vec![reservation.id];
+        store.insert_inference_call(&row).await.unwrap();
+
+        // Usage is exactly the row, once — hold and row do not stack.
+        let usage = store
+            .get_usage_since(subject, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(usage.requests, 1);
+        // And the hold is gone: one more fits under the limit of 2
+        // (row 1 + delta 1), which a surviving hold would refuse.
+        store
+            .reserve(subject, &deltas, &day_request_limit(2))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn committing_after_the_row_landed_changes_nothing() {
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        let deltas = vec![(MeterUnit::Requests, Window::Day, 1)];
+        let reservation = store
+            .reserve(subject, &deltas, &day_request_limit(2))
+            .await
+            .unwrap();
+        let mut row = make_call(None, "m", 0.0, Utc::now());
+        row.subject_id = Some(subject);
+        row.reservations = vec![reservation.id];
+        store.insert_inference_call(&row).await.unwrap();
+        let before = store
+            .get_usage_since(subject, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+
+        // The engine's settled path ALSO calls commit after the row
+        // lands: idempotent, changes nothing.
+        store
+            .commit(&reservation, &UsageTotals::default())
+            .await
+            .unwrap();
+        let after = store
+            .get_usage_since(subject, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(before, after);
+        store
+            .reserve(subject, &deltas, &day_request_limit(2))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_hold_stops_counting_once_it_ages_out_of_its_window() {
+        let store = InMemoryStore::default();
+        let day_subject = Uuid::new_v4();
+        let month_subject = Uuid::new_v4();
+        let day_deltas = vec![(MeterUnit::Requests, Window::Day, 1)];
+        let month_deltas = vec![(MeterUnit::Requests, Window::Month, 1)];
+        let month_limit = vec![QuotaLimit {
+            unit: MeterUnit::Requests,
+            window: Window::Month,
+            limit: 1,
+        }];
+        store
+            .reserve(day_subject, &day_deltas, &day_request_limit(1))
+            .await
+            .unwrap();
+        store
+            .reserve(month_subject, &month_deltas, &month_limit)
+            .await
+            .unwrap();
+        store.backdate_holds(day_subject, Duration::hours(25));
+        store.backdate_holds(month_subject, Duration::hours(25));
+
+        // 25h is past the Day window: free again.
+        store
+            .reserve(day_subject, &day_deltas, &day_request_limit(1))
+            .await
+            .expect("day hold aged out");
+        // …but inside the Month window: still held.
+        let err = store
+            .reserve(month_subject, &month_deltas, &month_limit)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, GatewayError::QuotaExceeded { .. }),
+            "month hold still counts: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hold_past_the_configured_ttl_stops_counting() {
+        let store = InMemoryStore::default().with_hold_ttl(std::time::Duration::from_secs(3600));
+        let subject = Uuid::new_v4();
+        let deltas = vec![(MeterUnit::Requests, Window::Day, 1)];
+        store
+            .reserve(subject, &deltas, &day_request_limit(1))
+            .await
+            .unwrap();
+        store.backdate_holds(subject, Duration::hours(2));
+        store
+            .reserve(subject, &deltas, &day_request_limit(1))
+            .await
+            .expect("past the configured TTL, inside the Day window");
+    }
+
+    #[tokio::test]
+    async fn usage_is_counted_for_the_subject_and_for_the_caller() {
+        // gh#241 S16: one row, two keys — the fold matches either id.
+        let store = InMemoryStore::default();
+        let subject = Uuid::new_v4();
+        let caller = Uuid::new_v4();
+        let mut c = make_call(None, "m", 0.0, Utc::now());
+        c.subject_id = Some(subject);
+        c.caller_id = Some(caller);
+        store.insert_inference_call(&c).await.unwrap();
+
+        let as_subject = store
+            .get_usage_since(subject, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(as_subject.requests, 1);
+        let as_caller = store
+            .get_usage_since(caller, Utc::now() - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(as_caller.requests, 1);
     }
 }

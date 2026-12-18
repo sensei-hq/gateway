@@ -28,6 +28,9 @@ impl super::Gateway {
         }
 
         let config = self.config.read().await.clone();
+        // Identity gate first (gh#241 S17): an anonymous panel is
+        // refused as a whole, never Ok with every slot failed.
+        super::util::validate_auth(&config.constraints, request)?;
         let formed = crate::panel::form_panel(&config, panel)?;
 
         // Fan out: one execute() per slot, scoped to the slot's chain.

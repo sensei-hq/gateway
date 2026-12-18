@@ -546,6 +546,16 @@ pub struct ConstraintsConfig {
     /// Applied when a request carries no tier, or a tier absent from `tiers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<TierConstraints>,
+    /// Require an `AuthContext` on every call (gh#241 S17): when set,
+    /// an anonymous request is refused (`InvalidRequest`) before any
+    /// provider call. Defaults off; the flag requires identity, not a
+    /// cap — an identified call with no limits still serves.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_auth: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -957,6 +967,7 @@ mod tests {
             constraints: ConstraintsConfig {
                 tiers,
                 default: None,
+                require_auth: false,
             },
             ..Default::default()
         };
@@ -1123,6 +1134,22 @@ mod tests {
         assert_eq!(back.input_per_1k, p.input_per_1k);
         assert_eq!(back.output_per_1k, p.output_per_1k);
         assert_eq!(back.per_request, p.per_request);
+    }
+
+    #[test]
+    fn require_auth_defaults_off_and_old_configs_load() {
+        // gh#241 S17: an old payload without the field loads as off.
+        let old: ConstraintsConfig =
+            serde_json::from_str(r#"{"tiers":{},"default":null}"#).unwrap();
+        assert!(!old.require_auth);
+        let absent: ConstraintsConfig = serde_json::from_str(r#"{"tiers":{}}"#).unwrap();
+        assert!(!absent.require_auth);
+        let on: ConstraintsConfig =
+            serde_json::from_str(r#"{"tiers":{},"require_auth":true}"#).unwrap();
+        assert!(on.require_auth);
+        // Off serialises by omission (byte-identical legacy shape).
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("require_auth"), "{json}");
     }
 
     #[test]

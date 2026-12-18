@@ -85,6 +85,15 @@ The `// seam: TTL + sweep` pointer on the trait marks where a future impl wires
 that in. `commit`/`release` are idempotent (unknown ids are `Ok`), so a
 double-end after a crash-retry is safe.
 
+**gh#241 update — the TTL shipped (no sweep thread).** Hold expiry is now
+contract clause 3 of the hard-cap contract: a hold counts until a row naming it
+lands, `commit`/`release` ends it, `held_at + window` passes for the limit being
+checked, or the store's configured hold TTL does (`InMemoryStore::with_hold_ttl`;
+expiry is evaluated at reserve time, so no background sweep is needed). A row
+naming `reservations` ends those holds in the same atomic step (clause 4), and
+`gateway::store_conformance::holds_expire` checks the behaviour. Part B (calendar
+windows) remains a sketch.
+
 **Cost:** one extra store round-trip per call (reserve), plus commit. Only for
 subjects with a strict limit; the soft default stays free.
 

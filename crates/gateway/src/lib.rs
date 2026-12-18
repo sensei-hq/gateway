@@ -16,6 +16,8 @@ pub mod resilience;
 pub mod selection;
 pub mod skip_reason;
 pub mod store;
+#[cfg(feature = "conformance")]
+pub mod store_conformance;
 pub mod strategy;
 pub(crate) mod structured;
 #[cfg(test)]

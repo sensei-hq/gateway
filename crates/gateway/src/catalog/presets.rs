@@ -228,7 +228,16 @@ pub fn demo_catalog() -> CatalogConfig {
                     auth_type: Some(AuthType::Keyless),
                     ..Default::default()
                 },
-                None,
+                // gh#241 S14: an explicit zero price — local inference
+                // is free, and `None` (unpriced) would withhold it
+                // under a dollar cap.
+                Some(ModelPricing {
+                    input_per_1k: 0.0,
+                    output_per_1k: 0.0,
+                    per_request: None,
+                    cached_input_per_1k: None,
+                    cache_write_per_1k: None,
+                }),
             ),
         ),
         (
@@ -522,7 +531,7 @@ mod tests {
         // llama3.1-local — locally hosted, unpriced.
         let llama = demo.models["llama3.1-local"].catalog.as_ref().unwrap();
         assert_eq!(llama.locality, Some(Locality::Local));
-        assert!(demo.models["llama3.1-local"].pricing.is_none());
+        assert!(demo.models["llama3.1-local"].pricing.is_some()); // zero-priced (gh#241 S14)
 
         // groq-llama-free — a keyless free tier.
         let groq = demo.models["groq-llama-free"].catalog.as_ref().unwrap();
@@ -726,5 +735,20 @@ mod tests {
             "walked groq → deepseek → llama-local",
         );
         assert_eq!(response.attempts.last().unwrap().model, "llama3.1-local");
+    }
+
+    #[test]
+    fn the_demo_local_model_is_free_not_unpriced() {
+        let catalog = demo_catalog();
+        let model = catalog
+            .models
+            .get("llama3.1-local")
+            .expect("the demo local model is in the catalog");
+        let pricing = model
+            .pricing
+            .as_ref()
+            .expect("llama3.1-local carries an explicit zero price, not None");
+        assert_eq!(pricing.input_per_1k, 0.0);
+        assert_eq!(pricing.output_per_1k, 0.0);
     }
 }

@@ -179,6 +179,8 @@ pub(crate) fn all_gated_error(
     // all-TIMED exhaustion claim a remedy it does not have, and it cannot: `human` is
     // only ever set from a `Terminal` status.
     Some(GatewayError::AllGated {
+        attempts_detail: Vec::new(),
+        attribution: None,
         resume_after,
         skipped: diagnostics,
         human_action: human,

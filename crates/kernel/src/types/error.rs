@@ -1,5 +1,7 @@
 use super::capability::Capability;
 use super::config::{FallbackTrigger, MeterUnit, Window};
+use super::cost::{Attribution, TokenUsage};
+use uuid::Uuid;
 
 /// A caller-actionable remedy attached to a terminal `AllGated` when no candidate
 /// has a timed retry (every candidate is health-locked terminally, over budget, or
@@ -25,6 +27,10 @@ pub enum HumanAction {
     /// The request requires a caller credential and none was supplied for a
     /// candidate's router (gh#240).
     ProvideCredential,
+    /// Every candidate is unpriced under a dollar cap (gh#241 S14): no
+    /// waiting prices a model; the operator must declare pricing (or a
+    /// zero price, for a genuinely free model) for the serving model.
+    DeclarePricing,
 }
 
 /// The remedy as a sentence an operator can act on, because a `Debug`-rendered
@@ -44,6 +50,9 @@ impl std::fmt::Display for HumanAction {
                 "route to a model with a larger context window, or send less"
             }
             HumanAction::ProvideCredential => "supply the caller's provider credential",
+            HumanAction::DeclarePricing => {
+                "declare pricing for the serving model (a zero price for a genuinely free model)"
+            }
         })
     }
 }
@@ -87,12 +96,16 @@ pub enum GatewayError {
 
     /// A subject's subscription quota is exhausted for this unit/window. A hard
     /// stop (per-subject, not per-provider), so it does not trigger fallback.
-    #[error("quota exceeded: {used} of {limit} {unit:?} used in this {window:?}")]
+    #[error("{}", quota_exceeded_message(*unit, *window, *limit, *used, *subject, *requested))]
     QuotaExceeded {
         unit: MeterUnit,
         window: Window,
         limit: u64,
         used: u64,
+        /// The subject whose quota refused (gh#241 S11).
+        subject: Uuid,
+        /// What this call asked for in `unit` (its pre-call delta).
+        requested: u64,
     },
 
     #[error("timeout after {duration_ms}ms for model '{model}' on adapter '{adapter}'")]
@@ -113,7 +126,14 @@ pub enum GatewayError {
     /// an image to a host that ignores images, an over-window state or question, … Falls back
     /// whatever the trigger set, is never retryable, and is never recorded as an endpoint failure.
     #[error("adapter '{adapter}' cannot serve this input: {message}")]
-    InputRejected { adapter: String, message: String },
+    InputRejected {
+        adapter: String,
+        message: String,
+        /// Usage the host reported for a response the adapter then
+        /// rejected (gh#241 S3e). `None` when the rejection happened
+        /// before any response.
+        usage: Option<TokenUsage>,
+    },
 
     #[error("model '{model}' unavailable on adapter '{adapter}'")]
     ModelUnavailable { adapter: String, model: String },
@@ -162,6 +182,9 @@ pub enum GatewayError {
         /// flattened `errors` string so callers can inspect the full
         /// [`Attempt`](crate::types::trace::Attempt) records on total failure.
         attempts_detail: Vec<crate::types::trace::Attempt>,
+        /// The failed call's attribution (gh#241 S7): present exactly
+        /// when a failed ledger row was built for this call.
+        attribution: Option<Box<Attribution>>,
         /// Whether trying again later could plausibly succeed (SP-OPS-1.3).
         ///
         /// `true` iff at least one candidate failed with a **non-limit fault** — a 5xx,
@@ -235,6 +258,28 @@ pub enum GatewayError {
         resume_after: Option<chrono::DateTime<chrono::Utc>>,
         skipped: Vec<String>,
         human_action: Option<HumanAction>,
+        /// The attempts the walk made before every candidate turned
+        /// out gated (gh#241 S7). Empty when selection admitted
+        /// nothing.
+        attempts_detail: Vec<crate::types::trace::Attempt>,
+        /// The failed call's attribution (gh#241 S7), as on
+        /// [`GatewayError::AllAttemptsFailed`].
+        attribution: Option<Box<Attribution>>,
+    },
+
+    /// A multi-leg workflow (consensus, purpose — gh#241 S18) stopped
+    /// mid-flight: `source` is the failure that ended it, and
+    /// `served_attributions` names every leg that was already paid for and
+    /// served, so the caller can reconcile instead of discovering paid legs
+    /// one ledger row at a time. Never constructed with an empty served
+    /// list — with nothing served the workflow returns `source` bare — and
+    /// a caller refusal (`QuotaExceeded` / `InvalidRequest`) is the only
+    /// source kind that aborts a consensus debate; other leg failures stay
+    /// per-leg results.
+    #[error("workflow aborted after {} served leg(s): {source}", served_attributions.len())]
+    WorkflowAborted {
+        source: Box<GatewayError>,
+        served_attributions: Vec<Attribution>,
     },
 
     /// A model in the resolved chain is still provisioning (pulling / loading)
@@ -282,6 +327,33 @@ impl From<reqwest::Error> for GatewayError {
     }
 }
 
+/// The two `QuotaExceeded` sentences (gh#241 S11): who refused and
+/// what was asked, or — when the ask alone exceeds the limit — that
+/// it can never fit (in which form the subject id is not printed).
+fn quota_exceeded_message(
+    unit: MeterUnit,
+    window: Window,
+    limit: u64,
+    used: u64,
+    subject: Uuid,
+    requested: u64,
+) -> String {
+    let effective_limit = if unit == MeterUnit::CostUsdMillis {
+        limit.saturating_mul(1_000)
+    } else {
+        limit
+    };
+    if requested > effective_limit {
+        format!(
+            "quota exceeded: a single request of {requested} {unit:?} can never fit              the {limit} {unit:?} limit for this {window:?}"
+        )
+    } else {
+        format!(
+            "quota exceeded for subject {subject}: requested {requested} {unit:?}              in this {window:?} (used {used} of {limit} {unit:?})"
+        )
+    }
+}
+
 impl GatewayError {
     /// Could trying again later plausibly succeed?
     ///
@@ -291,8 +363,24 @@ impl GatewayError {
     /// used to answer `false` for both — safe, but it is why a transient provider fault
     /// killed an orchestrator run permanently. It now defers to the `retryable` flag the
     /// gateway populates from its own per-attempt classification (SP-OPS-1.3).
+    /// The failed call's attribution, when an attempt was made and a
+    /// failed call was built (gh#241 S7). `None` means no attempt was
+    /// made and no ledger row exists for this error.
+    pub fn attribution(&self) -> Option<&Attribution> {
+        match self {
+            Self::AllAttemptsFailed { attribution, .. } | Self::AllGated { attribution, .. } => {
+                attribution.as_deref()
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_retryable(&self) -> bool {
         match self {
+            // A workflow abort retries exactly when its ending failure
+            // would have (gh#241 S18): a quota refusal never, a provider
+            // fault yes.
+            GatewayError::WorkflowAborted { source, .. } => source.is_retryable(),
             GatewayError::AllAttemptsFailed { retryable, .. } => *retryable,
             other => matches!(
                 other,
@@ -352,6 +440,9 @@ impl GatewayError {
             | GatewayError::NotConfigured
             | GatewayError::InvalidConfig(_)
             | GatewayError::InvalidRequest { .. }
+            // A workflow abort is a whole-workflow outcome, not a
+            // candidate fault to elect fallback on (gh#241 S18).
+            | GatewayError::WorkflowAborted { .. }
             | GatewayError::Network(_)
             | GatewayError::Serialization(_) => false,
             // Handled by the early return above (D5); unreachable here, and `true` to stay correct.
@@ -440,6 +531,8 @@ mod tests {
     #[test]
     fn all_gated_renders_each_candidates_reason_and_the_remedy() {
         let e = GatewayError::AllGated {
+            attempts_detail: Vec::new(),
+            attribution: None,
             resume_after: None,
             skipped: vec![
                 "anthropic:small — estimated 20000 input tokens exceeds the model's \
@@ -479,6 +572,8 @@ mod tests {
     fn all_gated_renders_a_wake_and_a_remedy_together() {
         let t = chrono::Utc::now() + chrono::Duration::minutes(5);
         let shown = GatewayError::AllGated {
+            attempts_detail: Vec::new(),
+            attribution: None,
             resume_after: Some(t),
             skipped: vec![
                 "noop:small — circuit breaker open".to_string(),
@@ -529,6 +624,7 @@ mod tests {
         );
 
         let err = GatewayError::AllAttemptsFailed {
+            attribution: None,
             attempts: 3,
             errors: "x".into(),
             attempts_detail: Vec::new(),
@@ -541,6 +637,44 @@ mod tests {
             err.to_string(),
             "invalid configuration: no routers configured"
         );
+    }
+
+    #[test]
+    fn attribution_is_none_for_variants_that_carry_none() {
+        let variants = [
+            GatewayError::InputRejected {
+                adapter: "a".into(),
+                message: "m".into(),
+                usage: None,
+            },
+            GatewayError::ProviderError {
+                adapter: "a".into(),
+                message: "m".into(),
+                status: Some(500),
+            },
+            GatewayError::Timeout {
+                adapter: "a".into(),
+                model: "m".into(),
+                duration_ms: 1,
+            },
+            GatewayError::AllAttemptsFailed {
+                attempts: 0,
+                errors: String::new(),
+                attempts_detail: Vec::new(),
+                retryable: false,
+                attribution: None,
+            },
+            GatewayError::AllGated {
+                resume_after: None,
+                skipped: Vec::new(),
+                human_action: None,
+                attempts_detail: Vec::new(),
+                attribution: None,
+            },
+        ];
+        for v in &variants {
+            assert!(v.attribution().is_none(), "{v:?}");
+        }
     }
 
     #[test]
@@ -607,6 +741,7 @@ mod tests {
 
         assert!(
             !GatewayError::AllAttemptsFailed {
+                attribution: None,
                 attempts: 3,
                 errors: String::new(),
                 attempts_detail: Vec::new(),
@@ -619,6 +754,7 @@ mod tests {
         // fault. Without this half the assertion above passes on a hardcoded `false`.
         assert!(
             GatewayError::AllAttemptsFailed {
+                attribution: None,
                 attempts: 3,
                 errors: String::new(),
                 attempts_detail: Vec::new(),
@@ -662,8 +798,22 @@ mod tests {
     }
 
     #[test]
+    fn an_input_rejection_without_a_response_has_no_usage() {
+        let err = GatewayError::InputRejected {
+            adapter: "laya".into(),
+            message: "image input".into(),
+            usage: None,
+        };
+        let GatewayError::InputRejected { usage, .. } = &err else {
+            panic!("expected InputRejected, got {err:?}");
+        };
+        assert!(usage.is_none());
+    }
+
+    #[test]
     fn input_rejected_falls_back_whatever_the_trigger_set() {
         let err = GatewayError::InputRejected {
+            usage: None,
             adapter: "laya".into(),
             message: "image input".into(),
         };
@@ -675,6 +825,7 @@ mod tests {
     fn input_rejected_is_never_retryable() {
         assert!(
             !GatewayError::InputRejected {
+                usage: None,
                 adapter: "laya".into(),
                 message: "image input".into(),
             }
@@ -685,6 +836,7 @@ mod tests {
     #[test]
     fn input_rejected_display_names_adapter_and_message() {
         let text = GatewayError::InputRejected {
+            usage: None,
             adapter: "laya".into(),
             message: "image input".into(),
         }
@@ -735,6 +887,7 @@ mod tests {
 
         assert!(
             !GatewayError::AllAttemptsFailed {
+                attribution: None,
                 attempts: 5,
                 errors: String::new(),
                 attempts_detail: Vec::new(),
@@ -799,6 +952,8 @@ mod tests {
             FallbackTrigger::BudgetExceeded,
         ];
         let e = GatewayError::AllGated {
+            attempts_detail: Vec::new(),
+            attribution: None,
             resume_after: None,
             skipped: vec!["r:m — model locked out (Auth)".to_string()],
             human_action: Some(HumanAction::TopUpCredits),
@@ -863,6 +1018,41 @@ mod tests {
                 skipped: Vec::new(),
             }
             .should_trigger_fallback(&all_triggers)
+        );
+    }
+
+    #[test]
+    fn quota_exceeded_display_names_the_request() {
+        let subject = Uuid::new_v4();
+        let err = GatewayError::QuotaExceeded {
+            unit: MeterUnit::Requests,
+            window: Window::Day,
+            limit: 100,
+            used: 100,
+            subject,
+            requested: 5,
+        };
+        let text = err.to_string();
+        assert!(text.contains("5"), "names what was asked: {text}");
+        assert!(text.contains(&subject.to_string()), "names who: {text}");
+    }
+
+    #[test]
+    fn a_request_larger_than_the_limit_says_it_can_never_fit() {
+        let subject = Uuid::new_v4();
+        let err = GatewayError::QuotaExceeded {
+            unit: MeterUnit::Requests,
+            window: Window::Day,
+            limit: 100,
+            used: 0,
+            subject,
+            requested: 500,
+        };
+        let text = err.to_string();
+        assert!(text.contains("can never fit"), "says so plainly: {text}");
+        assert!(
+            !text.contains(&subject.to_string()),
+            "the subject id is not printed: {text}"
         );
     }
 }

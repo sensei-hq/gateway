@@ -357,7 +357,9 @@ async fn cloudflare_also_treats_a_truncated_answer_as_an_input_rejection() {
         .await
         .unwrap_err()
     {
-        GatewayError::InputRejected { adapter, message } => {
+        GatewayError::InputRejected {
+            adapter, message, ..
+        } => {
             assert_eq!(adapter, "cloudflare");
             assert!(
                 message.contains("the host truncated the input"),

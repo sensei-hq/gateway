@@ -291,6 +291,48 @@ impl MoneyRates {
     }
 }
 
+/// gh#241 S19: the smallest dollar cap (micro-dollars) among the stamped
+/// caller's own limits — the config spelling is millis, the hold
+/// arithmetic is micros. `None` when the caller carries no dollar cap.
+fn smallest_dollar_cap_micros(auth: &kernel::types::request::AuthContext) -> Option<u64> {
+    auth.caller.as_ref().and_then(|caller| {
+        caller
+            .limits
+            .iter()
+            .filter(|l| l.unit == kernel::types::config::MeterUnit::CostUsdMillis)
+            .map(|l| l.limit.saturating_mul(1000))
+            .min()
+    })
+}
+
+/// gh#241 S19: bound one turn's hold by the stamped caller's dollar cap.
+/// Sets `max_tokens` — only when the request carries none, never widening
+/// or narrowing a caller's own ceiling — to the output the cap affords at
+/// the chain's worst-case prices, capped by the chain's smallest output
+/// limit. When even `MIN_OUTPUT_TOKENS` is unaffordable the request goes
+/// out unclamped and the gateway's reservation refuses it there if the
+/// cap truly cannot cover one minimal turn: the clamp bounds the hold,
+/// the reservation enforces.
+fn apply_hold_bound(
+    request: &mut InferenceRequest,
+    rates: &MoneyRates,
+    limit_micros: u64,
+    est_input: u64,
+    ceiling: Option<u32>,
+) {
+    let affordable =
+        rates.affordable_output(limit_micros.saturating_sub(rates.reserved(est_input)));
+    if affordable < orchestrator_core::MIN_OUTPUT_TOKENS {
+        return;
+    }
+    let want = affordable.min(ceiling.map_or(u64::MAX, u64::from));
+    if let Payload::Chat { max_tokens, .. } = &mut request.payload
+        && max_tokens.is_none()
+    {
+        *max_tokens = Some(u32::try_from(want).unwrap_or(u32::MAX));
+    }
+}
+
 /// AG-12: a micro-dollar figure as dollars for an operator, exactly — integer division,
 /// no float — e.g. `63000` → `$0.063000`.
 pub(super) fn usd(micro: u64) -> String {
@@ -611,19 +653,6 @@ struct Prepared<'a> {
     _serialised: Option<tokio::sync::MutexGuard<'a, ()>>,
 }
 
-/// Whether a usage is the gateway's "never reported" default (all-zero) rather
-/// than a reported figure. A streamed `Done` from chunks that carried no usage
-/// holds the default; treating it as unreported keeps the charge rules
-/// identical to the unary path, where `usage: None` marks the same thing.
-fn usage_is_default(u: &kernel::types::cost::TokenUsage) -> bool {
-    u.input_tokens == 0
-        && u.output_tokens == 0
-        && u.total_tokens == 0
-        && u.cached_read_tokens == 0
-        && u.cache_write_tokens == 0
-        && u.reasoning_tokens == 0
-}
-
 /// A streamed turn's terminal `Error` event back to a [`GatewayError`] for
 /// the caller's gateway-error classification. A timed all-gated exhaustion
 /// (`resume_after: Some`) still pauses with its deadline; anything else
@@ -636,9 +665,12 @@ fn stream_error_to_gateway(
     code: String,
     message: String,
     resume_after: Option<chrono::DateTime<chrono::Utc>>,
+    attribution: Option<Box<kernel::types::cost::Attribution>>,
 ) -> GatewayError {
     if code == "all_gated" {
         return GatewayError::AllGated {
+            attempts_detail: Vec::new(),
+            attribution,
             resume_after,
             skipped: Vec::new(),
             human_action: None,
@@ -730,6 +762,78 @@ impl Executor {
     /// never drives executor nodes, so a nested `Subgraph`/`Loop`/`Map` child (each of
     /// which reaches this function only from its OWN task, never from inside another's
     /// critical section) blocks on the gate and is woken when the holder releases.
+    /// gh#241 S19: stamp the run's caller onto `request` when it carries
+    /// no auth of its own — resolve the [`CallerResolver`] for the run
+    /// this drive is executing ([`crate::metering::current_run`]) and
+    /// return a clone with `auth` set, hold-bounded by the caller's
+    /// dollar cap. No resolver wired, no run scope, an already-addressed
+    /// request, or a resolver answering `Ok(None)` all dispatch the
+    /// request untouched. A resolver error fails the call before
+    /// anything is dispatched.
+    ///
+    /// [`dispatch_metered`](Self::dispatch_metered) keeps its own inline
+    /// copy of this body — see the nesting note above
+    /// `dispatch_metered_stream`.
+    pub(super) async fn stamp_caller<'a>(
+        &self,
+        request: &'a InferenceRequest,
+    ) -> Result<std::borrow::Cow<'a, InferenceRequest>, GatewayError> {
+        let Some(resolver) = &self.caller_resolver else {
+            return Ok(std::borrow::Cow::Borrowed(request));
+        };
+        if request.auth.is_some() {
+            return Ok(std::borrow::Cow::Borrowed(request));
+        }
+        let Some(run) = crate::metering::current_run() else {
+            return Ok(std::borrow::Cow::Borrowed(request));
+        };
+        let auth = resolver.caller(run).await.map_err(|e| {
+            GatewayError::InvalidConfig(format!("caller resolver failed for run {}: {e}", run.0))
+        })?;
+        let Some(auth) = auth else {
+            return Ok(std::borrow::Cow::Borrowed(request));
+        };
+        let mut stamped = request.clone();
+        stamped.auth = Some(auth);
+        self.bound_hold_by_cap(&mut stamped).await;
+        Ok(std::borrow::Cow::Owned(stamped))
+    }
+
+    /// The hold bound's async half: probe the chain's worst-case pricing
+    /// and smallest output limit, then apply [`apply_hold_bound`]. The
+    /// probes read the CURRENT gateway config — the same race the money
+    /// clamp documents (a hot-reloaded dearer chain can overshoot the
+    /// bound by the price spread; the reservation still enforces). No
+    /// chain, no pricing, no caller dollar cap, or a non-chat payload
+    /// ⇒ the request goes out unclamped.
+    async fn bound_hold_by_cap(&self, request: &mut InferenceRequest) {
+        let Some(chain) = request.chain.clone() else {
+            return;
+        };
+        if !matches!(
+            request.payload,
+            Payload::Chat {
+                max_tokens: None,
+                ..
+            }
+        ) {
+            return;
+        }
+        let Some(auth) = request.auth.clone() else {
+            return;
+        };
+        let Some(limit_micros) = smallest_dollar_cap_micros(&auth) else {
+            return;
+        };
+        let Some(pricing) = self.gateway.worst_case_pricing(&chain).await else {
+            return;
+        };
+        let rates = MoneyRates::from_pricing(&pricing);
+        let est_input = u64::from(gateway::estimate_input_tokens_pessimistic(&request.payload));
+        let ceiling = self.gateway.min_max_output_tokens(&chain).await;
+        apply_hold_bound(request, &rates, limit_micros, est_input, ceiling);
+    }
+
     pub(super) async fn dispatch_metered(
         &self,
         request: &InferenceRequest,
@@ -1299,7 +1403,44 @@ impl Executor {
             }
             _ => request,
         };
-        let response = self.gateway.execute(request).await?;
+        // gh#241 S19: stamp the run's caller — an INLINE copy of
+        // [`stamp_caller`](Self::stamp_caller) (see the nesting note above
+        // `dispatch_metered_stream`): this fn is awaited at the loopest
+        // nesting in the executor, so it gains no helper layer.
+        let mut caller_stamped;
+        let request: &InferenceRequest = match (
+            &self.caller_resolver,
+            &request.auth,
+            crate::metering::current_run(),
+        ) {
+            (Some(resolver), None, Some(run)) => {
+                let auth = resolver.caller(run).await.map_err(|e| {
+                    GatewayError::InvalidConfig(format!(
+                        "caller resolver failed for run {}: {e}",
+                        run.0
+                    ))
+                })?;
+                match auth {
+                    None => request,
+                    Some(auth) => {
+                        caller_stamped = {
+                            let mut stamped = request.clone();
+                            stamped.auth = Some(auth);
+                            stamped
+                        };
+                        self.bound_hold_by_cap(&mut caller_stamped).await;
+                        &caller_stamped
+                    }
+                }
+            }
+            _ => request,
+        };
+        // Boxed: `Gateway::execute` is a very large async fn, and this
+        // call is polled at the bottom of the drive's nesting — its future
+        // state belongs on the heap, not on the (CI-sized) test thread
+        // stack. (gh#241 merge: the hold/reserve plumbing in `execute`
+        // pushed `loop_gate_hooks_*` over the edge on CI.)
+        let response = Box::pin(self.gateway.execute(request)).await?;
         let Some(usage) = &response.usage else {
             if meter.capped() {
                 return Ok(Err(Refusal::Unmetered {
@@ -1456,7 +1597,7 @@ impl Executor {
     /// other terminal stream error fails with its message. Chunks already
     /// forwarded stay forwarded — observation only — and the turn journals
     /// nothing, exactly like a unary gateway failure.
-    async fn drain_stream(
+    pub(super) async fn drain_stream(
         &self,
         run: RunId,
         node: &NodeId,
@@ -1464,12 +1605,15 @@ impl Executor {
         request: &InferenceRequest,
     ) -> Result<InferenceResponse, GatewayError> {
         use futures::StreamExt;
-        let mut stream = self.gateway.execute_stream(request).await?;
+        // gh#241 S19: stamp the run's caller (the streamed twin of the
+        // inline copy in `dispatch_metered`).
+        let stamped_caller = self.stamp_caller(request).await?;
+        // Boxed for the same stack-depth reason as `dispatch_metered`.
+        let mut stream = Box::pin(self.gateway.execute_stream(&stamped_caller)).await?;
         let mut content = String::new();
         let mut tool_calls = Vec::new();
         let mut done_model: Option<String> = None;
-        let mut done_usage: Option<kernel::types::cost::TokenUsage> = None;
-        let mut done_cost = 0.0f64;
+        let mut done_attribution: Option<Box<kernel::types::cost::Attribution>> = None;
         let mut done_routing = None;
         let mut finish_token: Option<String> = None;
         let mut sequence: u8 = 0;
@@ -1529,26 +1673,26 @@ impl Executor {
                 }
                 kernel::types::request::StreamEvent::Done {
                     model,
-                    tokens,
-                    cost,
+                    attribution,
                     routing,
                 } => {
                     finished = true;
                     done_model = Some(model);
-                    done_usage = if usage_is_default(&tokens) {
-                        None
-                    } else {
-                        Some(tokens)
-                    };
-                    done_cost = cost;
+                    done_attribution = Some(attribution);
                     done_routing = routing;
                 }
                 kernel::types::request::StreamEvent::Error {
                     code,
                     message,
                     resume_after,
+                    attribution,
                 } => {
-                    return Err(stream_error_to_gateway(code, message, resume_after));
+                    return Err(stream_error_to_gateway(
+                        code,
+                        message,
+                        resume_after,
+                        attribution,
+                    ));
                 }
             }
         }
@@ -1589,20 +1733,17 @@ impl Executor {
             finish_token.as_deref(),
             !tool_calls.is_empty(),
         );
-        let actual_cost = done_usage.as_ref().map(|u| {
-            kernel::types::cost::Cost {
-                input_tokens: u.input_tokens,
-                output_tokens: u.output_tokens,
-                total_tokens: u.total_tokens,
-                // The stream `Done` carries only the TOTAL cost; nothing
-                // downstream reads the split (the ledger reads the total).
-                input_cost: 0.0,
-                output_cost: 0.0,
-                total_cost: done_cost,
-                currency: "USD".into(),
-            }
-        });
+        // The response is assembled from the attribution alone
+        // (gh#241 S8): usage and the itemized cost are the gateway's,
+        // never re-derived here. A `None` cost (Unpriced/Unmetered)
+        // stays `None`, so the money charge path refuses it exactly
+        // as it refuses a unary one.
+        let (usage, actual_cost) = match &done_attribution {
+            Some(a) => (a.usage.clone(), a.cost.clone()),
+            None => (None, None),
+        };
         Ok(InferenceResponse {
+            attribution: done_attribution,
             success: true,
             content: Some(content),
             embeddings: None,
@@ -1613,7 +1754,7 @@ impl Executor {
             decisions: None,
             reranked: None,
             model: Some(model),
-            usage: done_usage,
+            usage,
             tool_calls,
             estimated_cost: None,
             actual_cost,

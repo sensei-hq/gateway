@@ -198,6 +198,19 @@ streaming: a `spawn_blocking` worker emits a `StreamChunk` for each valid UTF-8
 prefix increment, ending with a final empty chunk whose `finish_reason` is
 `"stop"` (EOS) or `"length"` (hit the token cap).
 
+## Pricing and usage (gh#241)
+
+Embedded models price like any other model — there is no inferred "free":
+
+- With no `pricing` configured a local model is **unpriced**: cost reports as
+  `None` with basis `Unpriced` (never $0), and a budget or dollar cap skips it at
+  selection. Declare `input_per_1k: 0.0, output_per_1k: 0.0` (plus a `per_request`
+  fee if the deployment meters that way) to price it at zero honestly.
+- llama.cpp chat derives prompt/generated token counts from the eval path
+  (gh#241 S21) and reports them as usage. The embedding engines report usage
+  where their runtime exposes counts; where an engine reports none, the call is
+  `Unmetered` and dollar caps charge the candidate's presumption.
+
 ## When to use local vs cloud
 
 Local (embedded) adapters shine when:
