@@ -132,6 +132,10 @@ pub struct ModelPricing {
     /// existed in config but nothing reported cache tokens to price).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_per_1k: Option<f64>,
+    /// Optional USD per 1,000 cache-write tokens (#241 S3d). When `None`,
+    /// cache writes bill at the full input rate; when `Some`, at this rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_1k: Option<f64>,
 }
 
 /// Deserialization shadow for [`ModelPricing`], so [`ModelPricing::validate`]
@@ -146,6 +150,8 @@ struct ModelPricingRaw {
     per_request: Option<f64>,
     #[serde(default)]
     cached_input_per_1k: Option<f64>,
+    #[serde(default)]
+    cache_write_per_1k: Option<f64>,
 }
 
 impl TryFrom<ModelPricingRaw> for ModelPricing {
@@ -156,6 +162,7 @@ impl TryFrom<ModelPricingRaw> for ModelPricing {
             output_per_1k: raw.output_per_1k,
             per_request: raw.per_request,
             cached_input_per_1k: raw.cached_input_per_1k,
+            cache_write_per_1k: raw.cache_write_per_1k,
         };
         p.validate()?;
         Ok(p)
@@ -197,16 +204,21 @@ impl ModelPricing {
         if let Some(cached) = self.cached_input_per_1k {
             check("cached_input_per_1k", cached)?;
         }
+        if let Some(write) = self.cache_write_per_1k {
+            check("cache_write_per_1k", write)?;
+        }
         Ok(())
     }
 
     /// True when no token-denominated rate is non-zero (`input_per_1k`,
-    /// `output_per_1k`, and `cached_input_per_1k` when set). The cost is then
-    /// the flat `per_request` fee and needs no usage.
+    /// `output_per_1k`, `cached_input_per_1k`, and `cache_write_per_1k`
+    /// when set). The cost is then the flat `per_request` fee and needs
+    /// no usage.
     pub fn is_flat(&self) -> bool {
         self.input_per_1k == 0.0
             && self.output_per_1k == 0.0
             && self.cached_input_per_1k.is_none_or(|rate| rate == 0.0)
+            && self.cache_write_per_1k.is_none_or(|rate| rate == 0.0)
     }
 }
 
@@ -731,6 +743,7 @@ mod tests {
                 output_per_1k: 0.015,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }),
             catalog: None,
             supports_structured_output: true,
@@ -978,6 +991,7 @@ mod tests {
             output_per_1k: output,
             per_request,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         }
     }
 
@@ -1075,6 +1089,7 @@ mod tests {
             output_per_1k: 0.004,
             per_request: None,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         };
         assert!(
             bad.validate().is_err(),
@@ -1094,6 +1109,7 @@ mod tests {
 
         let cached = |rate: f64| ModelPricing {
             cached_input_per_1k: Some(rate),
+            cache_write_per_1k: None,
             ..pricing(0.0, 0.0, Some(0.04))
         };
         assert!(
@@ -1111,6 +1127,7 @@ mod tests {
             output_per_1k: 0.004,
             per_request: Some(0.01),
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         };
         let json = serde_json::to_string(&p).unwrap();
         let back: ModelPricing = serde_json::from_str(&json).unwrap();
@@ -1133,5 +1150,38 @@ mod tests {
         // Off serialises by omission (byte-identical legacy shape).
         let json = serde_json::to_string(&old).unwrap();
         assert!(!json.contains("require_auth"), "{json}");
+    }
+
+    #[test]
+    fn a_cache_write_rate_round_trips_and_is_validated() {
+        let mut p = pricing(0.010, 0.030, Some(0.0));
+        p.cache_write_per_1k = Some(0.0125);
+        let back: ModelPricing = serde_json::to_value(&p)
+            .and_then(serde_json::from_value)
+            .expect("cache-write rate round-trips");
+        assert_eq!(back.cache_write_per_1k, Some(0.0125));
+        assert!(back.validate().is_ok());
+
+        p.cache_write_per_1k = Some(-0.001);
+        let err = p
+            .validate()
+            .expect_err("negative cache-write rate rejected");
+        assert!(err.to_string().contains("cache_write_per_1k"), "{err}");
+
+        p.cache_write_per_1k = Some(f64::NAN);
+        let err = p.validate().expect_err("NaN cache-write rate rejected");
+        assert!(err.to_string().contains("cache_write_per_1k"), "{err}");
+    }
+
+    #[test]
+    fn an_old_pricing_without_it_still_loads() {
+        let json = r#"{
+            "input_per_1k": 0.010,
+            "output_per_1k": 0.030,
+            "per_request": 0.0,
+            "currency": "USD"
+        }"#;
+        let p: ModelPricing = serde_json::from_str(json).expect("old pricing JSON loads");
+        assert_eq!(p.cache_write_per_1k, None);
     }
 }

@@ -188,7 +188,7 @@ pub(super) struct ContentBlock {
     input: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct AnthropicUsage {
     #[serde(default)]
     input_tokens: u32,
@@ -205,7 +205,7 @@ pub(super) struct AnthropicUsage {
     output_tokens_details: Option<OutputTokensDetails>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct OutputTokensDetails {
     #[serde(default)]
     thinking_tokens: Option<u32>,
@@ -229,6 +229,16 @@ struct StreamEvent {
     content_block: Option<StreamContentBlockStart>,
     #[serde(default)]
     delta: Option<StreamDelta>,
+    #[serde(default)]
+    usage: Option<AnthropicUsage>,
+    /// `message_start` payload (#241 S3b): carries the input-side usage
+    /// (input + cache counts) the `message_delta` usage omits.
+    #[serde(default)]
+    message: Option<StreamMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamMessage {
     #[serde(default)]
     usage: Option<AnthropicUsage>,
 }
@@ -475,6 +485,48 @@ pub(super) fn usage_from_anthropic(usage: &AnthropicUsage) -> TokenUsage {
     }
 }
 
+/// Merge the `message_start` usage (input side) with the `message_delta`
+/// usage (output side) into the terminal chunk's usage (#241 S3b). A field
+/// the delta leaves at zero falls back to the start value — Anthropic's
+/// `message_delta` usage carries only `output_tokens` on the wire shape
+/// this adapter streams.
+fn merge_stream_usage(
+    start: Option<&AnthropicUsage>,
+    delta: Option<&AnthropicUsage>,
+) -> Option<TokenUsage> {
+    match (start, delta) {
+        (Some(s), Some(d)) => Some(usage_from_anthropic(&AnthropicUsage {
+            input_tokens: if d.input_tokens > 0 {
+                d.input_tokens
+            } else {
+                s.input_tokens
+            },
+            output_tokens: if d.output_tokens > 0 {
+                d.output_tokens
+            } else {
+                s.output_tokens
+            },
+            cache_creation_input_tokens: if d.cache_creation_input_tokens > 0 {
+                d.cache_creation_input_tokens
+            } else {
+                s.cache_creation_input_tokens
+            },
+            cache_read_input_tokens: if d.cache_read_input_tokens > 0 {
+                d.cache_read_input_tokens
+            } else {
+                s.cache_read_input_tokens
+            },
+            output_tokens_details: d
+                .output_tokens_details
+                .clone()
+                .or_else(|| s.output_tokens_details.clone()),
+        })),
+        (Some(s), None) => Some(usage_from_anthropic(s)),
+        (None, Some(d)) => Some(usage_from_anthropic(d)),
+        (None, None) => None,
+    }
+}
+
 /// Extract text from content blocks, joining all text blocks.
 pub(super) fn extract_text(content: &[ContentBlock]) -> String {
     content
@@ -502,6 +554,9 @@ pub(super) struct AnthropicStreamState {
         Pin<Box<dyn Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>>,
     pub(super) line_buf: String,
     pub(super) tool_calls: BTreeMap<u32, StreamingToolCall>,
+    /// Input-side usage remembered from `message_start` (#241 S3b), merged
+    /// into the terminal chunk at `message_delta`.
+    pub(super) usage: Option<AnthropicUsage>,
     pub(super) pending: VecDeque<Result<StreamChunk, GatewayError>>,
     pub(super) eof: bool,
 }
@@ -587,7 +642,7 @@ fn process_sse_line(state: &mut AnthropicStreamState, line: &str) {
                 .as_ref()
                 .and_then(|d| d.stop_reason.clone())
                 .or_else(|| Some("end_turn".to_string()));
-            let usage = event.usage.as_ref().map(usage_from_anthropic);
+            let usage = merge_stream_usage(state.usage.as_ref(), event.usage.as_ref());
             let tool_calls: Vec<ToolCall> = std::mem::take(&mut state.tool_calls)
                 .into_values()
                 .filter_map(StreamingToolCall::finalize)
@@ -619,7 +674,14 @@ fn process_sse_line(state: &mut AnthropicStreamState, line: &str) {
                 }));
             }
         }
-        // ping / message_start / others — framing only.
+        // message_start carries the input-side usage; remember it for the
+        // terminal chunk (#241 S3b).
+        "message_start" => {
+            if let Some(u) = event.message.as_ref().and_then(|m| m.usage.clone()) {
+                state.usage = Some(u);
+            }
+        }
+        // ping / others — framing only.
         _ => {}
     }
 }
@@ -962,6 +1024,45 @@ mod tests {
     }
 
     #[test]
+    fn a_streamed_message_reports_input_and_cache_tokens_from_message_start() {
+        // #241 S3b: message_start carries the input-side usage;
+        // message_delta carries only output. The terminal chunk must
+        // report both, normalised like usage_from_anthropic.
+        let mut state = empty_anthropic_stream_state();
+        process_stream_bytes(
+            &mut state,
+            b"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude\",\"content\":[],\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":20,\"output_tokens\":1}}}\n",
+        );
+        process_stream_bytes(
+            &mut state,
+            b"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n",
+        );
+        process_stream_bytes(
+            &mut state,
+            b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":15}}\n",
+        );
+
+        let terminal = state
+            .pending
+            .back()
+            .expect("message_delta emits the terminal chunk")
+            .as_ref()
+            .expect("terminal chunk is Ok");
+        let usage = terminal
+            .usage
+            .clone()
+            .expect("terminal chunk carries usage");
+        assert_eq!(
+            usage.input_tokens, 120,
+            "input 100 + cache reads 20, normalised"
+        );
+        assert_eq!(usage.cached_read_tokens, 20);
+        assert_eq!(usage.cache_write_tokens, 10);
+        assert_eq!(usage.output_tokens, 15);
+        assert_eq!(usage.total_tokens, 135);
+    }
+
+    #[test]
     fn parse_stream_message_delta() {
         let json = r#"{"type":"message_delta","usage":{"output_tokens":15}}"#;
 
@@ -980,6 +1081,7 @@ mod tests {
             byte_stream: Box::pin(futures::stream::empty()),
             line_buf: String::new(),
             tool_calls: BTreeMap::new(),
+            usage: None,
             pending: VecDeque::new(),
             eof: false,
         }

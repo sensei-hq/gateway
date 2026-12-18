@@ -236,6 +236,7 @@ pub fn demo_catalog() -> CatalogConfig {
                     output_per_1k: 0.0,
                     per_request: None,
                     cached_input_per_1k: None,
+                    cache_write_per_1k: None,
                 }),
             ),
         ),
@@ -274,6 +275,7 @@ pub fn demo_catalog() -> CatalogConfig {
                     output_per_1k: 0.0005,
                     per_request: None,
                     cached_input_per_1k: None,
+                    cache_write_per_1k: None,
                 }),
             ),
         ),
@@ -348,6 +350,7 @@ mod tests {
                 output_per_1k: 0.0005,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             }),
             ..base(id)
         }
