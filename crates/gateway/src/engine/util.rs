@@ -2140,6 +2140,7 @@ mod tests {
                     output_per_1k,
                     per_request: None,
                     cached_input_per_1k: None,
+                    cache_write_per_1k: None,
                 }),
                 catalog: None,
                 supports_structured_output: true,

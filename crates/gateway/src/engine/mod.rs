@@ -822,6 +822,10 @@ impl Gateway {
                         (Some(a), Some(b)) => Some(a.max(b)),
                         (a, b) => a.or(b),
                     },
+                    cache_write_per_1k: match (w.cache_write_per_1k, p.cache_write_per_1k) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    },
                 },
             });
         }
@@ -1760,6 +1764,7 @@ mod min_window_tests {
             output_per_1k,
             per_request,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         });
         m
     }

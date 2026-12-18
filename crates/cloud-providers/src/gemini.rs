@@ -580,11 +580,15 @@ fn extract_text(resp: &GeminiChatResponse) -> String {
 fn usage_from_gemini(usage: &Option<GeminiUsageMetadata>) -> Option<TokenUsage> {
     usage.as_ref().map(|u| TokenUsage {
         input_tokens: u.prompt_token_count,
-        output_tokens: u.candidates_token_count,
+        // #241 S3a: thoughtsTokenCount sits OUTSIDE candidatesTokenCount on
+        // this wire shape (totalTokenCount = prompt + candidates +
+        // thoughts), so thinking tokens are output tokens — priced, not
+        // merely reported in reasoning_tokens.
+        output_tokens: u.candidates_token_count + u.thoughts_token_count,
         total_tokens: if u.total_token_count > 0 {
             u.total_token_count
         } else {
-            u.prompt_token_count + u.candidates_token_count
+            u.prompt_token_count + u.candidates_token_count + u.thoughts_token_count
         },
         // gh#203: cached reads are a subset of promptTokenCount on this
         // wire shape; no separate cache-write count exists.
@@ -1117,12 +1121,33 @@ mod tests {
         let u: GeminiUsageMetadata = serde_json::from_str(json).unwrap();
         let got = usage_from_gemini(&Some(u)).unwrap();
         assert_eq!(got.input_tokens, 1000);
-        assert_eq!(got.output_tokens, 500);
+        assert_eq!(
+            got.output_tokens, 600,
+            "candidates 500 + thoughts 100 (#241 S3a)"
+        );
         assert_eq!(got.total_tokens, 1600);
         assert_eq!(got.cached_read_tokens, 800);
         assert_eq!(got.reasoning_tokens, 100);
         // Gemini reports no separate cache-write count.
         assert_eq!(got.cache_write_tokens, 0);
+    }
+
+    #[test]
+    fn thinking_tokens_are_part_of_output() {
+        // #241 S3a: Gemini counts thoughtsTokenCount OUTSIDE
+        // candidatesTokenCount, and totalTokenCount is their sum with the
+        // prompt — thinking tokens are output tokens and must be priced.
+        let json = r#"{
+            "promptTokenCount": 200,
+            "candidatesTokenCount": 100,
+            "totalTokenCount": 340,
+            "thoughtsTokenCount": 40
+        }"#;
+        let u: GeminiUsageMetadata = serde_json::from_str(json).unwrap();
+        let got = usage_from_gemini(&Some(u)).unwrap();
+        assert_eq!(got.output_tokens, 140, "candidates + thoughts");
+        assert_eq!(got.reasoning_tokens, 40);
+        assert_eq!(got.total_tokens, 340, "prompt + candidates + thoughts");
     }
 
     #[test]

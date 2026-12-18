@@ -579,6 +579,7 @@ mod tests {
             output_per_1k: 0.004,
             per_request: Some(0.0),
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         });
 
         let mut config = GatewayBuilder::new()
@@ -597,6 +598,7 @@ mod tests {
             output_per_1k: 0.004,
             per_request: None,
             cached_input_per_1k: None,
+            cache_write_per_1k: None,
         });
 
         match validate_config(&config) {
