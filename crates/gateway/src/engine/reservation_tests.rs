@@ -1399,6 +1399,7 @@ async fn a_free_model_holds_nothing_against_a_dollar_cap() {
         output_per_1k: 0.0,
         per_request: None,
         cached_input_per_1k: None,
+        cache_write_per_1k: None,
     });
     config.models.insert("free".to_string(), free);
     config.constraints.tiers.insert(

@@ -1,34 +1,21 @@
-# Checkpoint — resume here (2026-12-16, session alpine-enceladus)
+# Checkpoint — #240 stack merge + #239/#241 completion
 
-Worktree: /Users/Jerry/Developer/gateway-239-241 (main checkout untouched
-on feat/assistant-auth-modes). Branch feat/241-workflows-conformance,
-PR #252 OPEN, stacked on feat/241-caps-holds (#251).
-Done: #240 stack merged to main (#242-#246). PR-10 code-complete:
-S18 305ffe95 (workflows charge caller, WorkflowAborted), S19 9798ee63
-(CallerResolver stamps both dispatch sites + hold bound), S20 ba987f11
-(store_conformance behind conformance feature + CI leg). Gates:
-workspace 2706/0, conformance 6/6, clippy/doc/fmt clean (both feature sets).
-Open PRs #247-#252: NONE merged by agent — merge authorization is the
-user's. Merge order (PR-8 #250 vs PR-9 #251 first) is the user's call.
-Reconcile at merge: billed() WorkflowAborted arm when PR-8 lands;
-cost_usd_micros expectations in PR-8 S5 tests; execute/stream/mod.rs overlap.
-Remaining: PR-11 docs sweep + 0.17.0 (spec §8 in
-docs/superpowers/specs/2026-12-15-gh241-*.md: CHANGELOG Breaking +
-Behaviour blocks, upgrading.md 0.16.x->0.17.0 section, feature-doc
-updates incl. site copies; fallback-chains WorkflowAborted row already done).
-Next command: branch feat/241-docs off feat/241-workflows-conformance,
-read spec §8, write PR-11 red tests first (docs-sync gates).
-Coordination: rainy-radiance (StorySmith) caught up — torii owns serving
-(torii#51 AG-16 closest tracker; wire contract torii's to define);
-sidecar shim is STORYSMITH-side wrapper (user decision), gateway provides
-library + kernel wire types (PROTOCOL_VERSION 1); BYOK credentials shape
-{router_id: api_key} + caller_only confirmed from merged code.
-Relay: lemon-pisces deployed sealed-delivery lane init (no secret paste).
-BLOCKED on user clicking "Deliver account key" on gateway-worker card in
-Relay app; then run lane init+register (device 01a28169-...8249, commands
-in lemon-pisces message), report lane code to lemon-pisces, deposit muse
-key, relay secrets once, start claim loop. Coordinate w/ rainy-radiance after.
-Open decisions: 9be58dd throttled-poll revisit (owner); PR-8/PR-9 merge order.
-Known-broken: nothing. Builds volume 97% (4.7Gi free after incremental
-clear); standing rule: reclaim-space --keep-days 0 --apply when a full
-rebuild needs the space. Never plain cargo clean (target symlinks to Builds).
+## Done
+- #242 foundation merged. #240 stack fully merged: #243, #244, #245, #246 all on main (CI green incl. macOS after rerun; CodeQL pass).
+- PR-5 (#241 cold S3a-S3d+S21): PR #247 open off main.
+- PR-7 (#239 cold S0/S3/S4/S8/S9): PR #248 open, stacked on PR-5 branch. Workspace 2513/0 at head. S0 rows unverified (no keys); Gemini stays responseSchema.
+- PR-6 (#241 hot S3e,S5,S6a,S6b,S7,S8,S9) in progress on feat/241-attribution-hot.
+- Relay: controller lemon-pisces sent lane-init step; needs user account secret + muse key deposit.
+
+## Remaining
+- Review + merge #247, then #248 (retarget to main after #247 merges).
+- PR-6 hot slices; PR-8 #239 hot; PR-9 caps; PR-10 workflows/store; PR-11 docs (incl. #240 S9) + 0.17.0.
+
+## Next command
+Finish PR-6 S3e on feat/241-attribution-hot.
+
+## Open questions
+- 9be58dd throttled-poll behaviour (merged with #243; owner revisit candidate).
+
+## Known-broken
+- Nothing known broken. macOS CI capacity cancellations recur; rerun --failed recovers.

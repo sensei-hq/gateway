@@ -71,6 +71,11 @@ jobs:
       # one — the gate proved they build, while the commit that revived them
       # read as though they execute. This is the only step in CI that runs them.
       - name: Test non-default features
+        env:
+          # Deep executor drive nesting + gateway execute chain exceeds
+          # libtest's 2 MiB default thread stack under CI codegen
+          # (hitl_hooks loop-gate tests overflowed deterministically).
+          RUST_MIN_STACK: "8388608"
         run: cargo test -p sensei-gateway --features local --locked
 
       # Feature matrix (gh#111): the default `cloud` feature is on everywhere
@@ -80,9 +85,15 @@ jobs:
         run: cargo build -p sensei-gateway --no-default-features --locked
 
       - name: Test no-default-features
+        env:
+          # See RUST_MIN_STACK note on the Test step above.
+          RUST_MIN_STACK: "8388608"
         run: cargo test -p sensei-gateway --no-default-features --locked
 
       - name: Test
+        env:
+          # See RUST_MIN_STACK note on the Test step above.
+          RUST_MIN_STACK: "8388608"
         run: cargo test --workspace --locked
 
   # Feature matrix (gh#206): the `test` job covers default features, `local`,
@@ -227,6 +238,10 @@ jobs:
 
       - name: Test (feature leg)
         if: matrix.test == 'true'
+        env:
+          # Deep executor drive nesting exceeds libtest's 2 MiB default
+          # thread stack under CI codegen (see the Test step note).
+          RUST_MIN_STACK: "8388608"
         run: cargo test -p "${{ matrix.package }}" ${{ matrix.feature_args }} --locked
 
   # Gates that were previously enforced ONLY by the local pre-commit hook, so they held
@@ -412,6 +427,8 @@ jobs:
         uses: taiki-e/install-action@9458fed45835344deb5e69e06e831be047c96abf # cargo-llvm-cov
 
       - name: Coverage (lcov + fail under 80% lines)
+        env:
+          RUST_MIN_STACK: "8388608"
         # Writes the lcov report *before* evaluating the threshold, so the file
         # exists for the upload step even when the gate trips.
         run: cargo llvm-cov -p sensei-gateway --lcov --output-path target/lcov.info --fail-under-lines 80
