@@ -191,6 +191,13 @@ impl super::Gateway {
             let mut last_fail_code = String::new();
             let mut last_fail_message = String::new();
 
+            // One attribution identity per call (gh#241 S8), whether
+            // or not a store is attached; setup failures charge their
+            // presumption into the running total the terminal
+            // attribution (or its failed row) carries.
+            let call_id = Uuid::new_v4();
+            let mut prior_charged_micros: u64 = 0;
+
             for (idx, candidate) in candidates.iter().enumerate() {
                 let has_more = idx + 1 < total;
                 if let Some(action) = dead_routers.get(&candidate.router) {
@@ -450,58 +457,45 @@ impl super::Gateway {
                                 // observation, but the tokens a provider
                                 // reported on its last good chunk are tokens it
                                 // BILLS. This row is accounting.
-                                let failed_call = store.as_ref().map(|_| InferenceCall {
-                                    id: Uuid::new_v4(),
-                                    session_id: request.session_id,
-                                    project_id: request.project_id,
-                                    capability: request.capability.clone(),
-                                    chain_id: request.chain.clone(),
-                                    adapter: candidate.router.clone(),
-                                    model: candidate.model.clone(),
-                                    api_model_id: Some(candidate.api_model_id.clone()),
-                                    input_tokens: usage_acc.as_ref().map(|u| u.input_tokens),
-                                    output_tokens: usage_acc.as_ref().map(|u| u.output_tokens),
-                                    // Costed from the usage that WAS reported,
-                                    // where `execute` writes 0.0 — not a
-                                    // divergence in policy but in information:
-                                    // `execute` has no partial-success concept
-                                    // and never holds usage for a failed call.
-                                    // Discarding it here would knowingly
-                                    // under-count spend on tokens we know were
-                                    // generated.
-                                    cost_usd: usage_acc
-                                        .as_ref()
-                                        .zip(candidate.model_config.pricing.as_ref())
-                                        .map(|(u, p)| {
-                                            Cost::from_usage_with_fee_and_cached(
-                                                u,
-                                                p.input_per_1k,
-                                                p.output_per_1k,
-                                                p.cached_input_per_1k,
-                                                p.cache_write_per_1k,
-                                                p.per_request.unwrap_or(0.0),
-                                            )
-                                            .total_cost
-                                        })
-                                        .unwrap_or(0.0),
-                                    cost_estimated: candidate
-                                        .cost_estimate
-                                        .as_ref()
-                                        .map(|e| e.estimated),
-                                    // The TOTAL attempt span, as AC3 requires of
-                                    // every persisted row on both paths. (The
-                                    // dispatch above uses `stream_start` for a
-                                    // documented reason that applies to health
-                                    // observations, not to this column.)
-                                    duration_ms: attempt_start.elapsed().as_millis() as u64,
-                                    status: CallStatus::Failed,
-                                    error_type: Some(e.to_string()),
-                                    fallback_sequence: idx as u8,
-                                    recorded_at: Utc::now(),
-                                    subject_id: request.auth.as_ref().map(|a| a.subject_id),
-                                    tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
-                                    run_id: None,
-                                    credential_source,
+                                let presumption = super::util::hold_usd(
+                                    candidate,
+                                    super::util::estimate_input_tokens_pessimistic(
+                                        &request.payload,
+                                    ),
+                                    None,
+                                );
+                                let mut attribution = Box::new(super::attribution::attribute(
+                                    call_id,
+                                    candidate,
+                                    &candidate.api_model_id,
+                                    usage_acc.as_ref(),
+                                    super::attribution::Outcome::Failed(
+                                        super::attribution::Billing::Unknown,
+                                    ),
+                                    presumption,
+                                    prior_charged_micros,
+                                ));
+                                attribution.credential_source = credential_source;
+                                let failed_call = store.as_ref().map(|_| {
+                                    super::attribution::ledger_row(
+                                        &attribution,
+                                        super::attribution::RowFacts {
+                                            request: &request,
+                                            status: CallStatus::Failed,
+                                            error_type: Some(e.to_string()),
+                                            // The TOTAL attempt span, as AC3
+                                            // requires of every persisted row on
+                                            // both paths (the dispatch above uses
+                                            // `stream_start` for a documented
+                                            // health-observation reason).
+                                            duration_ms: attempt_start
+                                                .elapsed()
+                                                .as_millis()
+                                                as u64,
+                                            fallback_sequence: idx as u8,
+                                            credential_source,
+                                        },
+                                    )
                                 });
                                 record_call_bounded(&store, failed_call.clone()).await;
                                 // The failed row was recorded (or nothing was
@@ -519,13 +513,14 @@ impl super::Gateway {
                                     code: stream_error_code(&e),
                                     message: e.to_string(),
                                     resume_after: None,
+                                    attribution: Some(attribution),
                                 };
                                 return;
                             }
                         }
                     }
 
-                    let tokens = usage_acc.unwrap_or_default();
+                    let tokens = usage_acc.clone().unwrap_or_default();
 
                     // Throughput is only knowable here. The acquisition dispatch at the
                     // top of this block recorded LATENCY (time until the stream started
@@ -567,55 +562,42 @@ impl super::Gateway {
                         },
                     );
 
-                    let cost = candidate
-                        .model_config
-                        .pricing
-                        .as_ref()
-                        .map(|p| {
-                            Cost::from_usage_with_fee_and_cached(
-                                &tokens,
-                                p.input_per_1k,
-                                p.output_per_1k,
-                                p.cached_input_per_1k,
-                                p.cache_write_per_1k,
-                                p.per_request.unwrap_or(0.0),
-                            )
-                            .total_cost
-                        })
-                        .unwrap_or(0.0);
+                    let presumption = super::util::hold_usd(
+                        candidate,
+                        super::util::estimate_input_tokens_pessimistic(&request.payload),
+                        None,
+                    );
+                    let mut attribution = Box::new(super::attribution::attribute(
+                        call_id,
+                        candidate,
+                        &candidate.api_model_id,
+                        usage_acc.as_ref(),
+                        super::attribution::Outcome::Served,
+                        presumption,
+                        prior_charged_micros,
+                    ));
+                    attribution.credential_source = credential_source;
 
-                    // Built before `tokens` moves into the event below.
-                    // Best-effort: a store error never surfaces.
-                    let call = store.as_ref().map(|_| InferenceCall {
-                        id: Uuid::new_v4(),
-                        session_id: request.session_id,
-                        project_id: request.project_id,
-                        capability: request.capability.clone(),
-                        chain_id: request.chain.clone(),
-                        adapter: candidate.router.clone(),
-                        model: candidate.model.clone(),
-                        api_model_id: Some(candidate.api_model_id.clone()),
-                        input_tokens: Some(tokens.input_tokens),
-                        output_tokens: Some(tokens.output_tokens),
-                        cost_usd: cost,
-                        // The selection-time estimate (§D LN-4, gh#208).
-                        cost_estimated: candidate.cost_estimate.as_ref().map(|e| e.estimated),
-                        // `attempt_start`, NOT `stream_start` — the same parity
-                        // the completion dispatch above already restored, on the
-                        // PERSISTED column. `execute` writes this very column
-                        // with the whole attempt's wall time, so reporting
-                        // generation time alone here left `inference_calls`
-                        // mixing two quantities under one name, with nothing to
-                        // tell an analytics query which one a row carries.
-                        duration_ms: attempt_start.elapsed().as_millis() as u64,
-                        status: CallStatus::Success,
-                        error_type: None,
-                        fallback_sequence: idx as u8,
-                        recorded_at: Utc::now(),
-                        subject_id: request.auth.as_ref().map(|a| a.subject_id),
-                        tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
-                        run_id: None,
-                        credential_source,
+                    // Built before `attribution` moves into the event below.
+                    // Best-effort: a store error never surfaces. The row is
+                    // a projection of the attribution (gh#241 S8), the
+                    // only place the engine builds one — input tokens
+                    // stay `None` until usage is actually reported.
+                    let call = store.as_ref().map(|_| {
+                        super::attribution::ledger_row(
+                            &attribution,
+                            super::attribution::RowFacts {
+                                request: &request,
+                                status: CallStatus::Success,
+                                error_type: None,
+                                // `attempt_start`, NOT `stream_start` — the same
+                                // parity the completion dispatch above restored,
+                                // on the PERSISTED column (see `execute`).
+                                duration_ms: attempt_start.elapsed().as_millis() as u64,
+                                fallback_sequence: idx as u8,
+                                credential_source,
+                            },
+                        )
                     });
                     // Before the `yield`, for the reason spelled out above the
                     // completion dispatch: a consumer that stops polling at the
@@ -650,8 +632,7 @@ impl super::Gateway {
                     }
                     yield StreamEvent::Done {
                         model: candidate.model.clone(),
-                        tokens,
-                        cost,
+                        attribution,
                         routing: decision,
                     };
                     return;
@@ -713,6 +694,42 @@ impl super::Gateway {
                     "streaming candidate failed before first byte"
                 );
 
+                // Attribute the failed attempt (gh#241 S8/S9): the
+                // terminal attribution's charged total includes every
+                // attempt the walk made, and an exhausted walk's
+                // `Error` carries this attempt's attribution — the
+                // same value its failed row is built from below.
+                let failure_attribution = {
+                    let presumption = super::util::hold_usd(
+                        candidate,
+                        super::util::estimate_input_tokens_pessimistic(&request.payload),
+                        None,
+                    );
+                    let fail_usage = match &fail_error {
+                        Some(GatewayError::InputRejected { usage, .. }) => usage.clone(),
+                        _ => None,
+                    };
+                    let outcome = super::attribution::Outcome::Failed(
+                        fail_error
+                            .as_ref()
+                            .map_or(super::attribution::Billing::NotBilled, |e| {
+                                super::attribution::billing_of(e)
+                            }),
+                    );
+                    let mut attribution = Box::new(super::attribution::attribute(
+                        call_id,
+                        candidate,
+                        &candidate.api_model_id,
+                        fail_usage.as_ref(),
+                        outcome,
+                        presumption,
+                        prior_charged_micros,
+                    ));
+                    attribution.credential_source = credential_source;
+                    prior_charged_micros = attribution.charged_usd_micros;
+                    attribution
+                };
+
                 // The next candidate this walk will actually try: the first
                 // one after this exit whose router is not dead. A terminal
                 // failure above has just dead-routered its own router, so a
@@ -747,28 +764,18 @@ impl super::Gateway {
                 // `Some(0)` would claim knowledge a setup failure does not give
                 // us — the request may have been processed and billed before
                 // the stream could be established.
-                let exhausted_call = store.as_ref().map(|_| InferenceCall {
-                    id: Uuid::new_v4(),
-                    session_id: request.session_id,
-                    project_id: request.project_id,
-                    capability: request.capability.clone(),
-                    chain_id: request.chain.clone(),
-                    adapter: candidate.router.clone(),
-                    model: candidate.model.clone(),
-                    api_model_id: Some(candidate.api_model_id.clone()),
-                    input_tokens: None,
-                    output_tokens: None,
-                    cost_usd: 0.0,
-                    cost_estimated: candidate.cost_estimate.as_ref().map(|e| e.estimated),
-                    duration_ms: attempt_start.elapsed().as_millis() as u64,
-                    status: CallStatus::Failed,
-                    error_type: Some(fail_message.clone()),
-                    fallback_sequence: idx as u8,
-                    recorded_at: Utc::now(),
-                    subject_id: request.auth.as_ref().map(|a| a.subject_id),
-                    tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
-                    run_id: None,
-                    credential_source,
+                let exhausted_call = store.as_ref().map(|_| {
+                    super::attribution::ledger_row(
+                        &failure_attribution,
+                        super::attribution::RowFacts {
+                            request: &request,
+                            status: CallStatus::Failed,
+                            error_type: Some(fail_message.clone()),
+                            duration_ms: attempt_start.elapsed().as_millis() as u64,
+                            fallback_sequence: idx as u8,
+                            credential_source,
+                        },
+                    )
                 });
                 record_call_bounded(&store, exhausted_call.clone()).await;
                 // The exhaustion row was recorded (or nothing was — no
@@ -796,6 +803,7 @@ impl super::Gateway {
                                 code: "all_gated".to_string(),
                                 message: fail_message,
                                 resume_after,
+                                attribution: Some(failure_attribution.clone()),
                             };
                         }
                         _ => {
@@ -803,6 +811,7 @@ impl super::Gateway {
                                 code: fail_code,
                                 message: fail_message,
                                 resume_after: None,
+                                attribution: Some(failure_attribution.clone()),
                             };
                         }
                     }
@@ -811,6 +820,7 @@ impl super::Gateway {
                         code: fail_code,
                         message: fail_message,
                         resume_after: None,
+                        attribution: Some(failure_attribution),
                     };
                 }
                 return;
@@ -832,6 +842,7 @@ impl super::Gateway {
                         code: "all_gated".to_string(),
                         message: last_fail_message,
                         resume_after,
+                        attribution: None,
                     };
                 }
                 _ => {
@@ -839,6 +850,7 @@ impl super::Gateway {
                         code: last_fail_code,
                         message: last_fail_message,
                         resume_after: None,
+                        attribution: None,
                     };
                 }
             }

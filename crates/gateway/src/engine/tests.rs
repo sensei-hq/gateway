@@ -1907,6 +1907,8 @@ async fn in_memory_holds_count_against_the_limit_until_released_or_committed() {
         .unwrap();
     store
         .insert_inference_call(&crate::store::InferenceCall {
+            cost_basis: None,
+            charged_usd_micros: None,
             id: Uuid::new_v4(),
             session_id: None,
             project_id: None,
@@ -5066,15 +5068,14 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
     }
     match &events[2] {
         StreamEvent::Done {
-            model,
-            tokens,
-            cost,
-            ..
+            model, attribution, ..
         } => {
             assert_eq!(model, "priced");
+            let tokens = attribution.usage.as_ref().expect("reported usage");
             assert_eq!(tokens.input_tokens, 1000);
             assert_eq!(tokens.output_tokens, 500);
             // input 1000/1000*0.0008 = 0.0008; output 500/1000*0.004 = 0.002; total 0.0028
+            let cost = attribution.cost.as_ref().expect("priced cost").total_cost;
             assert!((cost - 0.0028).abs() < 1e-9, "got {cost}");
         }
         other => panic!("expected Done, got {other:?}"),
@@ -5480,6 +5481,7 @@ async fn execute_stream_input_rejected_at_setup_falls_back_and_stays_health_neut
     });
     let gw = Gateway::new(ab_chain_config(vec![]), AdapterRegistry::new(), cb.clone());
     register_stream_err(&gw, "A", || GatewayError::InputRejected {
+        usage: None,
         adapter: "A".into(),
         message: "this host ignores images".into(),
     })
@@ -5514,6 +5516,7 @@ async fn execute_stream_exhaustion_of_input_rejections_is_terminal_not_gated() {
     for id in ["A", "B"] {
         let adapter = id.to_string();
         register_stream_err(&gw, id, move || GatewayError::InputRejected {
+            usage: None,
             adapter: adapter.clone(),
             message: "this host ignores images".into(),
         })
@@ -5542,6 +5545,7 @@ async fn execute_stream_exhaustion_of_input_rejections_is_terminal_not_gated() {
 async fn execute_stream_input_rejection_beside_a_setup_rate_limit_is_all_gated() {
     let gw = ab_gateway(ab_chain_config(vec![]));
     register_stream_err(&gw, "A", || GatewayError::InputRejected {
+        usage: None,
         adapter: "A".into(),
         message: "this host ignores images".into(),
     })
@@ -7646,6 +7650,8 @@ async fn all_over_budget_returns_allgated_raise_budget() {
 /// the engine (which would itself attempt a model).
 pub(super) fn seed_request_call(subject: Uuid) -> crate::store::InferenceCall {
     crate::store::InferenceCall {
+        cost_basis: None,
+        charged_usd_micros: None,
         id: Uuid::new_v4(),
         session_id: None,
         project_id: None,
@@ -8082,6 +8088,7 @@ async fn an_over_window_candidate_whose_breaker_is_open_still_lets_the_run_pause
         skipped,
         human_action,
         resume_after,
+        ..
     } = &err
     else {
         panic!("expected AllGated, got: {err:?}");
@@ -8143,6 +8150,7 @@ async fn a_request_over_every_window_is_all_gated_with_the_numbers() {
         skipped,
         human_action,
         resume_after,
+        ..
     } = &err
     else {
         panic!(
@@ -11142,4 +11150,1292 @@ pub(crate) mod span_observability_tests {
             capture.names()
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// gh#241 S5: one costing rule in the engine
+// ---------------------------------------------------------------------------
+
+fn priced_noop_gateway(pricing: Option<ModelPricing>) -> Gateway {
+    let mut config = test_config_with_noop();
+    let model = config.models.get_mut("noop").expect("noop model");
+    model.pricing = pricing;
+    model.capabilities = vec![Capability::TextChat, Capability::ImageGenerate];
+    Gateway::new(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+}
+
+#[tokio::test]
+async fn a_zero_priced_model_that_reports_no_usage_costs_zero_not_none() {
+    let gw = priced_noop_gateway(Some(ModelPricing {
+        input_per_1k: 0.0,
+        output_per_1k: 0.0,
+        per_request: None,
+        cache_write_per_1k: None,
+        cached_input_per_1k: None,
+    }));
+    register_noop(&gw).await;
+    let resp = gw.execute(&chat_request()).await.expect("noop serves");
+    let actual = resp.actual_cost.expect("zero-priced call has a cost");
+    assert_eq!(actual.total_cost, 0.0);
+}
+
+#[tokio::test]
+async fn a_per_request_priced_call_reports_its_fee_without_usage() {
+    let gw = priced_noop_gateway(Some(ModelPricing {
+        input_per_1k: 0.0,
+        output_per_1k: 0.0,
+        per_request: Some(0.04),
+        cached_input_per_1k: None,
+        cache_write_per_1k: None,
+    }));
+    register_noop(&gw).await;
+    let req = InferenceRequest {
+        capability: Capability::ImageGenerate,
+        model: Some("noop".to_string()),
+        router: Some("noop".to_string()),
+        payload: Payload::ImageGenerate {
+            prompt: "a cat".to_string(),
+            size: None,
+            quality: None,
+            style: None,
+            n: 1,
+        },
+        ..chat_request()
+    };
+    let resp = gw.execute(&req).await.expect("noop generates");
+    let actual = resp.actual_cost.expect("fee-priced call has a cost");
+    assert!(
+        (actual.total_cost - 0.04).abs() < 1e-12,
+        "{}",
+        actual.total_cost
+    );
+}
+
+#[tokio::test]
+async fn a_token_priced_call_without_usage_reports_no_actual_cost() {
+    let gw = priced_noop_gateway(Some(ModelPricing {
+        input_per_1k: 0.010,
+        output_per_1k: 0.030,
+        per_request: None,
+        cache_write_per_1k: None,
+        cached_input_per_1k: None,
+    }));
+    register_noop(&gw).await;
+    let resp = gw.execute(&chat_request()).await.expect("noop serves");
+    assert!(resp.actual_cost.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// gh#241 S6b: unary responses carry attribution; rows carry basis + charge
+// ---------------------------------------------------------------------------
+
+fn usage_fake(
+    id: &'static str,
+    input: u32,
+    output: u32,
+) -> Arc<dyn crate::adapters::capability::ChatModel> {
+    struct UsageFake {
+        id: &'static str,
+        input: u32,
+        output: u32,
+    }
+    impl crate::adapters::capability::Model for UsageFake {
+        fn id(&self) -> &str {
+            self.id
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::adapters::capability::ChatModel for UsageFake {
+        async fn chat(
+            &self,
+            _cfg: &RouterConfig,
+            _req: &crate::types::io::ChatRequest,
+        ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+            Ok(crate::types::io::ChatResponse {
+                content: Some("ok".into()),
+                usage: Some(TokenUsage {
+                    input_tokens: self.input,
+                    output_tokens: self.output,
+                    total_tokens: self.input + self.output,
+                    ..TokenUsage::default()
+                }),
+                ..Default::default()
+            })
+        }
+    }
+    Arc::new(UsageFake { id, input, output })
+}
+
+fn chain_gateway_with(
+    models: Vec<ModelConfig>,
+    routers: Vec<&str>,
+    chain: Vec<ChainEntry>,
+) -> Gateway {
+    let mut config = priced_gateway_config();
+    for r in routers {
+        config.routers.insert(
+            r.to_string(),
+            RouterConfig {
+                adapter: None,
+                url: "http://localhost".to_string(),
+                api_key_env: None,
+                api_key: None,
+                bearer_token: None,
+                enabled: true,
+                timeout_ms: None,
+                headers: HashMap::new(),
+            },
+        );
+    }
+    for m in models {
+        config.models.insert(m.id.clone(), m);
+    }
+    config.chains.insert(
+        "c".to_string(),
+        FallbackChainConfig {
+            id: "c".to_string(),
+            capability: Capability::TextChat,
+            models: chain,
+            fallback_triggers: vec![],
+        },
+    );
+    Gateway::new(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+}
+
+fn chain_entry(model: &str, router: &str, priority: u8) -> ChainEntry {
+    ChainEntry {
+        model: model.to_string(),
+        router: Some(router.to_string()),
+        api_model_id: None,
+        priority,
+        plane: Default::default(),
+    }
+}
+
+fn chain_request() -> InferenceRequest {
+    InferenceRequest {
+        chain: Some("c".to_string()),
+        ..chat_request()
+    }
+}
+
+#[tokio::test]
+async fn every_served_response_carries_its_attribution() {
+    let gw = Gateway::new(
+        priced_gateway_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    );
+    gw.adapters.register_chat(Arc::new(UsageAdapter)).await;
+    let resp = gw.execute(&priced_chat_request()).await.expect("serves");
+    let a = resp
+        .attribution
+        .as_deref()
+        .expect("attribution on every Ok");
+    assert_eq!(a.router, "priced");
+    assert_eq!(a.model, "priced");
+    assert_eq!(a.api_model_id, "priced");
+    assert_eq!(a.usage.as_ref().map(|u| u.input_tokens), Some(1000));
+    let cost = resp.actual_cost.as_ref().expect("actual cost");
+    let attributed = a.cost.as_ref().expect("attributed cost");
+    assert_eq!(attributed.total_cost, cost.total_cost);
+    assert_eq!(attributed.input_cost, cost.input_cost);
+    assert_eq!(attributed.output_cost, cost.output_cost);
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Priced);
+    assert_eq!(
+        a.charged_usd_micros,
+        crate::types::cost::usd_to_micros_ceil(cost.total_cost)
+    );
+    assert_eq!(
+        a.credential_source,
+        Some(crate::types::credential::CredentialSource::Operator)
+    );
+}
+
+#[tokio::test]
+async fn the_attribution_names_the_router_that_served_not_the_models_default() {
+    use crate::store::{GatewayStore, InMemoryStore};
+    // Model "priced" defaults to provider "priced"; the chain entry
+    // routes it through router "y", whose adapter reports usage.
+    let mut model = priced_gateway_config().models["priced"].clone();
+    model.id = "m".to_string();
+    model.provider = "priced".to_string();
+    let store = Arc::new(InMemoryStore::default());
+    let gw = chain_gateway_with(vec![model], vec!["y"], vec![chain_entry("m", "y", 1)])
+        .with_store(store.clone());
+    gw.adapters.register_chat(usage_fake("y", 100, 50)).await;
+
+    let session_id = Uuid::new_v4();
+    let mut req = chain_request();
+    req.session_id = Some(session_id);
+    let resp = gw.execute(&req).await.expect("serves via y");
+    let a = resp.attribution.as_deref().expect("attribution");
+    assert_eq!(a.router, "y");
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].adapter, "y");
+}
+
+#[tokio::test]
+async fn the_attribution_names_the_model_the_adapter_received() {
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let mut config = test_config_with_noop();
+    config
+        .models
+        .get_mut("noop")
+        .expect("noop model")
+        .api_model_id = Some("noop-v2".to_string());
+    let gw = Gateway::new(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    );
+    gw.adapters
+        .register_chat(Arc::new(RecordingAdapter {
+            seen_model: seen.clone(),
+        }))
+        .await;
+    let mut req = chat_request();
+    req.chain = Some("chat_chain".to_string());
+    let resp = gw.execute(&req).await.expect("serves");
+    assert_eq!(*seen.lock().unwrap(), Some("noop-v2".to_string()));
+    let a = resp.attribution.as_deref().expect("attribution");
+    assert_eq!(a.api_model_id, "noop-v2");
+    assert_eq!(a.model, "noop");
+}
+
+#[tokio::test]
+async fn the_attribution_names_the_recorded_row() {
+    use crate::store::{GatewayStore, InMemoryStore};
+    let store = Arc::new(InMemoryStore::default());
+    let gw = Gateway::new(
+        priced_gateway_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone());
+    gw.adapters.register_chat(Arc::new(UsageAdapter)).await;
+
+    let session_id = Uuid::new_v4();
+    let mut req = priced_chat_request();
+    req.session_id = Some(session_id);
+    let resp = gw.execute(&req).await.expect("serves");
+    let a = resp.attribution.as_deref().expect("attribution");
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(a.call_id, row.id);
+    assert_eq!(row.cost_basis, Some(crate::types::cost::CostBasis::Priced));
+    let cost = a.cost.as_ref().expect("attributed cost");
+    assert_eq!(row.cost_usd, cost.total_cost);
+    assert_eq!(row.charged_usd_micros, Some(a.charged_usd_micros));
+}
+
+#[tokio::test]
+async fn a_store_less_gateway_still_attributes_the_call() {
+    let gw = Gateway::new(
+        priced_gateway_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    );
+    gw.adapters.register_chat(Arc::new(UsageAdapter)).await;
+    let first = gw.execute(&priced_chat_request()).await.expect("serves");
+    let second = gw.execute(&priced_chat_request()).await.expect("serves");
+    let a = first.attribution.as_deref().expect("attribution");
+    let b = second.attribution.as_deref().expect("attribution");
+    assert_ne!(a.call_id, b.call_id);
+    assert_ne!(a.call_id, Uuid::nil());
+    assert_ne!(b.call_id, Uuid::nil());
+}
+
+#[tokio::test]
+async fn an_unpriced_response_is_attributed_with_no_cost_and_says_why() {
+    let gw = test_gateway();
+    register_noop(&gw).await;
+    let resp = gw.execute(&chat_request()).await.expect("serves");
+    let a = resp.attribution.as_deref().expect("attribution");
+    assert!(a.cost.is_none());
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Unpriced);
+    assert_eq!(a.charged_usd_micros, 0);
+}
+
+#[tokio::test]
+async fn a_fallback_response_attributes_the_candidate_that_served() {
+    struct RateLimitedFake;
+    impl crate::adapters::capability::Model for RateLimitedFake {
+        fn id(&self) -> &str {
+            "bad"
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::adapters::capability::ChatModel for RateLimitedFake {
+        async fn chat(
+            &self,
+            _cfg: &RouterConfig,
+            _req: &crate::types::io::ChatRequest,
+        ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+            Err(GatewayError::RateLimit {
+                adapter: "bad".into(),
+                retry_after_ms: None,
+            })
+        }
+    }
+    let bad_model = ModelConfig {
+        id: "bad".to_string(),
+        api_model_id: None,
+        provider: "bad".to_string(),
+        family: None,
+        capabilities: vec![Capability::TextChat],
+        context_window: 4096,
+        max_output_tokens: 1024,
+        pricing: None,
+        catalog: None,
+        supports_structured_output: true,
+        supports_tool_calling: true,
+        supports_vision: true,
+    };
+    let gw = chain_gateway_with(
+        vec![bad_model],
+        vec!["bad"],
+        vec![
+            chain_entry("bad", "bad", 1),
+            chain_entry("priced", "priced", 2),
+        ],
+    );
+    gw.adapters.register_chat(Arc::new(RateLimitedFake)).await;
+    gw.adapters.register_chat(Arc::new(UsageAdapter)).await;
+
+    let resp = gw.execute(&chain_request()).await.expect("second serves");
+    let a = resp.attribution.as_deref().expect("attribution");
+    assert_eq!(a.model, "priced");
+    assert_eq!(a.router, "priced");
+    assert_eq!(resp.attempts.len(), 2);
+}
+
+#[tokio::test]
+async fn a_rejected_attempt_before_a_fallback_reports_its_tokens_and_cost() {
+    use crate::store::{GatewayStore, InMemoryStore};
+    struct RejectingFake;
+    impl crate::adapters::capability::Model for RejectingFake {
+        fn id(&self) -> &str {
+            "rej"
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::adapters::capability::ChatModel for RejectingFake {
+        async fn chat(
+            &self,
+            _cfg: &RouterConfig,
+            _req: &crate::types::io::ChatRequest,
+        ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+            Err(GatewayError::InputRejected {
+                adapter: "rej".into(),
+                message: "bad input".into(),
+                usage: Some(TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    total_tokens: 150,
+                    ..TokenUsage::default()
+                }),
+            })
+        }
+    }
+    let rej_model = ModelConfig {
+        id: "rej".to_string(),
+        api_model_id: None,
+        provider: "rej".to_string(),
+        family: None,
+        capabilities: vec![Capability::TextChat],
+        context_window: 4096,
+        max_output_tokens: 1024,
+        pricing: Some(ModelPricing {
+            input_per_1k: 0.0008,
+            output_per_1k: 0.004,
+            per_request: None,
+            cache_write_per_1k: None,
+            cached_input_per_1k: None,
+        }),
+        catalog: None,
+        supports_structured_output: true,
+        supports_tool_calling: true,
+        supports_vision: true,
+    };
+    let store = Arc::new(InMemoryStore::default());
+    let gw = chain_gateway_with(
+        vec![rej_model],
+        vec!["rej"],
+        vec![
+            chain_entry("rej", "rej", 1),
+            chain_entry("priced", "priced", 2),
+        ],
+    )
+    .with_store(store.clone());
+    gw.adapters.register_chat(Arc::new(RejectingFake)).await;
+    gw.adapters.register_chat(Arc::new(UsageAdapter)).await;
+
+    let session_id = Uuid::new_v4();
+    let mut req = chain_request();
+    req.session_id = Some(session_id);
+    let resp = gw.execute(&req).await.expect("second serves");
+    let first = &resp.attempts[0];
+    assert_eq!(first.tokens.as_ref().map(|u| u.input_tokens), Some(100));
+    // 100 in @ 0.0008/1k + 50 out @ 0.004/1k = $0.00028.
+    let first_cost = first.cost.expect("rejected attempt costed");
+    assert!((first_cost - 0.00028).abs() < 1e-12, "{first_cost}");
+
+    let a = resp.attribution.as_deref().expect("attribution");
+    let served = crate::types::cost::usd_to_micros_ceil(
+        resp.actual_cost.as_ref().expect("served cost").total_cost,
+    );
+    assert_eq!(a.charged_usd_micros, 280u64.saturating_add(served));
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].charged_micros(), a.charged_usd_micros);
+}
+
+#[tokio::test]
+async fn a_credential_never_reaches_the_attribution_the_error_or_the_row() {
+    use crate::store::{GatewayStore, InMemoryStore};
+    struct CapFake {
+        fail: bool,
+    }
+    impl crate::adapters::capability::Model for CapFake {
+        fn uses_router_credential(&self) -> bool {
+            true
+        }
+        fn id(&self) -> &str {
+            "cap"
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::adapters::capability::ChatModel for CapFake {
+        async fn chat(
+            &self,
+            _cfg: &RouterConfig,
+            _req: &crate::types::io::ChatRequest,
+        ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+            if self.fail {
+                return Err(GatewayError::ProviderError {
+                    adapter: "cap".into(),
+                    message: "boom".into(),
+                    status: Some(500),
+                });
+            }
+            Ok(crate::types::io::ChatResponse {
+                content: Some("ok".into()),
+                usage: Some(TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    total_tokens: 15,
+                    ..TokenUsage::default()
+                }),
+                ..Default::default()
+            })
+        }
+    }
+    const SENTINEL: &str = "SENTINEL-credential-value";
+
+    // Served call: sentinel absent from attribution JSON and row JSON.
+    let mut config = cap_config();
+    config
+        .models
+        .get_mut("cap-model")
+        .expect("cap model")
+        .pricing = Some(ModelPricing {
+        input_per_1k: 0.001,
+        output_per_1k: 0.002,
+        per_request: None,
+        cache_write_per_1k: None,
+        cached_input_per_1k: None,
+    });
+    let store = Arc::new(InMemoryStore::default());
+    let adapters = AdapterRegistry::new();
+    adapters
+        .register_chat(Arc::new(CapFake { fail: false }))
+        .await;
+    let gw = Gateway::new(
+        config.clone(),
+        adapters,
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone());
+    let session_id = Uuid::new_v4();
+    let mut req = chat_request();
+    req.session_id = Some(session_id);
+    req.credentials
+        .insert("cap".to_string(), SENTINEL.to_string());
+    let resp = gw.execute(&req).await.expect("serves on caller key");
+    let a = resp.attribution.as_deref().expect("attribution");
+    assert_eq!(
+        a.credential_source,
+        Some(crate::types::credential::CredentialSource::Caller)
+    );
+    let attribution_json = serde_json::to_string(a).expect("attribution json");
+    assert!(!attribution_json.contains(SENTINEL), "{attribution_json}");
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    let row_json = serde_json::to_string(&rows[0]).expect("row json");
+    assert!(!row_json.contains(SENTINEL), "{row_json}");
+
+    // Failed call: sentinel absent from the error's Display and Debug.
+    let adapters = AdapterRegistry::new();
+    adapters
+        .register_chat(Arc::new(CapFake { fail: true }))
+        .await;
+    let gw = Gateway::new(
+        config,
+        adapters,
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    );
+    let mut req = chat_request();
+    req.credentials
+        .insert("cap".to_string(), SENTINEL.to_string());
+    let err = gw.execute(&req).await.expect_err("fails");
+    assert!(!err.to_string().contains(SENTINEL), "{err}");
+    assert!(!format!("{err:?}").contains(SENTINEL), "{err:?}");
+}
+
+// ---------------------------------------------------------------------------
+// gh#241 S7: exhaustion errors carry the failed call's attribution
+// ---------------------------------------------------------------------------
+
+fn err_fake(
+    id: &'static str,
+    make: fn(&str) -> GatewayError,
+) -> Arc<dyn crate::adapters::capability::ChatModel> {
+    struct ErrFake {
+        id: &'static str,
+        make: fn(&str) -> GatewayError,
+    }
+    impl crate::adapters::capability::Model for ErrFake {
+        fn id(&self) -> &str {
+            self.id
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::adapters::capability::ChatModel for ErrFake {
+        async fn chat(
+            &self,
+            _cfg: &RouterConfig,
+            _req: &crate::types::io::ChatRequest,
+        ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+            Err((self.make)(self.id))
+        }
+    }
+    Arc::new(ErrFake { id, make })
+}
+
+#[tokio::test]
+async fn an_exhausted_call_returns_the_attribution_of_its_failed_row() {
+    use crate::store::{GatewayStore, InMemoryStore};
+    let store = Arc::new(InMemoryStore::default());
+    let gw = Gateway::new(
+        priced_gateway_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone());
+    gw.adapters
+        .register_chat(err_fake("priced", |a| GatewayError::ProviderError {
+            adapter: a.to_string(),
+            message: "boom".into(),
+            status: Some(500),
+        }))
+        .await;
+
+    let session_id = Uuid::new_v4();
+    let mut req = priced_chat_request();
+    req.session_id = Some(session_id);
+    let err = gw.execute(&req).await.expect_err("exhausted");
+    assert!(
+        matches!(err, GatewayError::AllAttemptsFailed { .. }),
+        "got {err:?}"
+    );
+    let a = err.attribution().expect("failed row attribution");
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Unbilled);
+    assert!(a.cost.is_none());
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, crate::store::CallStatus::Failed);
+    assert_eq!(a.call_id, rows[0].id);
+}
+
+#[tokio::test]
+async fn an_all_gated_exhaustion_after_attempts_keeps_its_attempts_and_attribution() {
+    let rate_limited = |a: &str| GatewayError::RateLimit {
+        adapter: a.to_string(),
+        retry_after_ms: Some(60_000),
+    };
+    let bad1 = ModelConfig {
+        id: "bad1".to_string(),
+        api_model_id: None,
+        provider: "bad1".to_string(),
+        family: None,
+        capabilities: vec![Capability::TextChat],
+        context_window: 4096,
+        max_output_tokens: 1024,
+        pricing: None,
+        catalog: None,
+        supports_structured_output: true,
+        supports_tool_calling: true,
+        supports_vision: true,
+    };
+    let bad2 = ModelConfig {
+        id: "bad2".to_string(),
+        provider: "bad2".to_string(),
+        ..bad1.clone()
+    };
+    let gw = chain_gateway_with(
+        vec![bad1, bad2],
+        vec!["bad1", "bad2"],
+        vec![
+            chain_entry("bad1", "bad1", 1),
+            chain_entry("bad2", "bad2", 2),
+        ],
+    );
+    gw.adapters
+        .register_chat(err_fake("bad1", rate_limited))
+        .await;
+    gw.adapters
+        .register_chat(err_fake("bad2", rate_limited))
+        .await;
+
+    let err = gw.execute(&chain_request()).await.expect_err("all gated");
+    match &err {
+        GatewayError::AllGated {
+            attempts_detail,
+            attribution,
+            ..
+        } => {
+            assert_eq!(attempts_detail.len(), 2, "both attempts kept");
+            let a = attribution.as_deref().expect("attribution attached");
+            assert_eq!(a.model, "bad2", "the last attempted candidate");
+        }
+        other => panic!("expected AllGated, got {other:?}"),
+    }
+    assert!(err.attribution().is_some());
+}
+
+#[tokio::test]
+async fn a_walk_that_finds_no_adapter_is_attributed_as_unbilled() {
+    use crate::store::{GatewayStore, InMemoryStore};
+    let store = Arc::new(InMemoryStore::default());
+    let gw = Gateway::new(
+        priced_gateway_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone());
+    // No adapter registered at all.
+
+    let session_id = Uuid::new_v4();
+    let mut req = priced_chat_request();
+    req.session_id = Some(session_id);
+    let err = gw.execute(&req).await.expect_err("no adapter");
+    let a = err.attribution().expect("attributed despite no adapter");
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Unbilled);
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1, "a failed row exists");
+    assert_eq!(a.call_id, rows[0].id);
+}
+
+#[tokio::test]
+async fn an_error_raised_before_any_attempt_has_no_attribution() {
+    use crate::store::{GatewayStore, InMemoryStore};
+    // NoCandidates: nothing configured can serve the request.
+    let store = Arc::new(InMemoryStore::default());
+    let gw = Gateway::new(
+        priced_gateway_config(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone());
+    gw.adapters.register_chat(Arc::new(UsageAdapter)).await;
+    let session_id = Uuid::new_v4();
+    let mut req = priced_chat_request();
+    req.model = Some("ghost".to_string());
+    req.session_id = Some(session_id);
+    let err = gw.execute(&req).await.expect_err("no candidates");
+    assert!(
+        matches!(err, GatewayError::NoCandidates { .. }),
+        "got {err:?}"
+    );
+    assert!(err.attribution().is_none());
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert!(rows.is_empty(), "no row before any attempt");
+
+    // QuotaExceeded: refused pre-flight by the store.
+    let store = Arc::new(InMemoryStore::default());
+    let constraints = ConstraintsConfig {
+        tiers: HashMap::from([(
+            "free".to_string(),
+            TierConstraints {
+                quota: requests_per_day(1),
+                per_capability: HashMap::new(),
+            },
+        )]),
+        default: None,
+    };
+    let gw = constrained_gateway(constraints, store.clone());
+    register_noop(&gw).await;
+    let subject = Uuid::new_v4();
+    let req = authed(subject, Some("free"));
+    gw.execute(&req).await.unwrap();
+    let err = gw.execute(&req).await.expect_err("over quota");
+    assert!(
+        matches!(err, GatewayError::QuotaExceeded { .. }),
+        "got {err:?}"
+    );
+    assert!(err.attribution().is_none());
+}
+
+#[tokio::test]
+async fn a_call_that_times_out_is_presumed_and_charged() {
+    use crate::store::{GatewayStore, InMemoryStore};
+    let mut config = test_config_with_failing_and_noop();
+    config
+        .models
+        .get_mut("fail-model")
+        .expect("fail model")
+        .pricing = Some(ModelPricing {
+        input_per_1k: 0.001,
+        output_per_1k: 0.002,
+        per_request: None,
+        cache_write_per_1k: None,
+        cached_input_per_1k: None,
+    });
+    let store = Arc::new(InMemoryStore::default());
+    let gw = Gateway::new(
+        config.clone(),
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
+    .with_store(store.clone());
+    gw.adapters.register_chat(Arc::new(SlowAdapter)).await;
+
+    let session_id = Uuid::new_v4();
+    let mut req = chat_request();
+    req.chain = Some("chat_chain".to_string());
+    req.allow_fallback = false;
+    req.timeout_ms = Some(50);
+    req.session_id = Some(session_id);
+    let err = gw.execute(&req).await.expect_err("times out");
+    let a = err.attribution().expect("presumed attribution");
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Presumed);
+    assert!(a.cost.is_none(), "no usage was reported");
+
+    let candidate = crate::selection::SelectedModel {
+        model: "fail-model".to_string(),
+        router: "failing".to_string(),
+        router_config: config.routers["failing"].clone(),
+        model_config: config.models["fail-model"].clone(),
+        api_model_id: "fail-model".to_string(),
+        priority: 1,
+        cost_estimate: None,
+        plane: Default::default(),
+    };
+    let presumption = super::util::hold_usd(
+        &candidate,
+        super::util::estimate_input_tokens_pessimistic(&req.payload),
+        None,
+    )
+    .expect("priced candidate has a presumption");
+    assert_eq!(
+        a.charged_usd_micros,
+        crate::types::cost::usd_to_micros_ceil(presumption)
+    );
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].charged_micros(), a.charged_usd_micros);
+}
+
+// ---------------------------------------------------------------------------
+// gh#241 S8: StreamEvent::Done carries attribution
+// ---------------------------------------------------------------------------
+
+struct StreamUsageFake {
+    usage: Option<TokenUsage>,
+}
+
+impl crate::adapters::capability::Model for StreamUsageFake {
+    fn id(&self) -> &str {
+        "priced"
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::adapters::capability::ChatModel for StreamUsageFake {
+    async fn chat(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+        Ok(crate::types::io::ChatResponse::default())
+    }
+
+    async fn chat_stream(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<
+        std::pin::Pin<
+            Box<
+                dyn futures::Stream<Item = Result<crate::types::request::StreamChunk, GatewayError>>
+                    + Send,
+            >,
+        >,
+        GatewayError,
+    > {
+        let usage = self.usage.clone();
+        let chunks = vec![
+            Ok(crate::types::request::StreamChunk {
+                content: "hello".to_string(),
+                finish_reason: None,
+                usage: None,
+                tool_calls: Vec::new(),
+            }),
+            Ok(crate::types::request::StreamChunk {
+                content: String::new(),
+                finish_reason: Some("stop".to_string()),
+                usage,
+                tool_calls: Vec::new(),
+            }),
+        ];
+        Ok(Box::pin(futures::stream::iter(chunks)))
+    }
+}
+
+fn done_attribution(events: &[StreamEvent]) -> Box<crate::types::cost::Attribution> {
+    match events.last() {
+        Some(StreamEvent::Done { attribution, .. }) => attribution.clone(),
+        other => panic!("expected Done, got {other:?}"),
+    }
+}
+
+async fn priced_stream_gateway(
+    pricing: Option<ModelPricing>,
+    usage: Option<TokenUsage>,
+    with_store: bool,
+) -> (Gateway, Option<Arc<InMemoryStore>>) {
+    let mut config = priced_gateway_config();
+    if pricing.is_some() {
+        config
+            .models
+            .get_mut("priced")
+            .expect("priced model")
+            .pricing = pricing;
+    } else {
+        config
+            .models
+            .get_mut("priced")
+            .expect("priced model")
+            .pricing = None;
+    }
+    let gw = Gateway::new(
+        config,
+        AdapterRegistry::new(),
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    );
+    gw.adapters
+        .register_chat(Arc::new(StreamUsageFake { usage }))
+        .await;
+    if with_store {
+        let store = Arc::new(InMemoryStore::default());
+        let store2 = store.clone();
+        (gw.with_store(store), Some(store2))
+    } else {
+        (gw, None)
+    }
+}
+
+#[tokio::test]
+async fn a_finished_stream_carries_the_same_attribution_as_its_row() {
+    use crate::store::GatewayStore;
+    let usage = TokenUsage {
+        input_tokens: 1000,
+        output_tokens: 500,
+        total_tokens: 1500,
+        ..TokenUsage::default()
+    };
+    let (gw, store) = priced_stream_gateway(
+        priced_gateway_config().models["priced"].pricing.clone(),
+        Some(usage),
+        true,
+    )
+    .await;
+    let store = store.expect("store");
+    let session_id = Uuid::new_v4();
+    let mut req = priced_chat_request();
+    req.session_id = Some(session_id);
+    let events = collect_stream(&gw, &req).await;
+    let a = done_attribution(&events);
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Priced);
+    let cost = a.cost.as_ref().expect("priced");
+    assert!(
+        (cost.total_cost - 0.0028).abs() < 1e-12,
+        "{}",
+        cost.total_cost
+    );
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(a.call_id, row.id);
+    assert_eq!(row.cost_basis, Some(crate::types::cost::CostBasis::Priced));
+    assert_eq!(row.cost_usd, cost.total_cost);
+    assert_eq!(row.charged_usd_micros, Some(a.charged_usd_micros));
+    assert_eq!(row.input_tokens, Some(1000));
+}
+
+#[tokio::test]
+async fn a_stream_without_reported_usage_is_unmetered_not_free() {
+    use crate::store::GatewayStore;
+    let (gw, store) = priced_stream_gateway(
+        priced_gateway_config().models["priced"].pricing.clone(),
+        None,
+        true,
+    )
+    .await;
+    let store = store.expect("store");
+    let session_id = Uuid::new_v4();
+    let mut req = priced_chat_request();
+    req.session_id = Some(session_id);
+    let events = collect_stream(&gw, &req).await;
+    let a = done_attribution(&events);
+    assert!(a.cost.is_none(), "unknown cost is never reported as zero");
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Unmetered);
+    assert!(a.usage.is_none());
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].input_tokens, None);
+    assert_eq!(rows[0].cost_usd, 0.0);
+    assert_eq!(
+        rows[0].cost_basis,
+        Some(crate::types::cost::CostBasis::Unmetered)
+    );
+}
+
+#[tokio::test]
+async fn a_fee_priced_stream_without_usage_no_longer_costs_just_the_fee() {
+    use crate::store::GatewayStore;
+    let mut pricing = priced_gateway_config().models["priced"]
+        .pricing
+        .clone()
+        .unwrap();
+    pricing.per_request = Some(0.01);
+    let (gw, store) = priced_stream_gateway(Some(pricing.clone()), None, true).await;
+    let store = store.expect("store");
+    let session_id = Uuid::new_v4();
+    let mut req = priced_chat_request();
+    req.session_id = Some(session_id);
+    let events = collect_stream(&gw, &req).await;
+    let a = done_attribution(&events);
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Unmetered);
+
+    let candidate = crate::selection::SelectedModel {
+        model: "priced".to_string(),
+        router: "priced".to_string(),
+        router_config: priced_gateway_config().routers["priced"].clone(),
+        model_config: {
+            let mut m = priced_gateway_config().models["priced"].clone();
+            m.pricing = Some(pricing);
+            m
+        },
+        api_model_id: "priced".to_string(),
+        priority: 1,
+        cost_estimate: None,
+        plane: Default::default(),
+    };
+    let presumption = super::util::hold_usd(
+        &candidate,
+        super::util::estimate_input_tokens_pessimistic(&req.payload),
+        None,
+    )
+    .expect("priced candidate presumption");
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].cost_usd, 0.0, "not just the fee");
+    assert_eq!(
+        rows[0].cost_basis,
+        Some(crate::types::cost::CostBasis::Unmetered)
+    );
+    assert_eq!(
+        rows[0].charged_micros(),
+        crate::types::cost::usd_to_micros_ceil(presumption)
+    );
+    assert_eq!(a.charged_usd_micros, rows[0].charged_micros());
+}
+
+#[tokio::test]
+async fn a_store_less_stream_still_attributes_the_call() {
+    let (gw, _) = priced_stream_gateway(
+        priced_gateway_config().models["priced"].pricing.clone(),
+        Some(TokenUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            total_tokens: 15,
+            ..TokenUsage::default()
+        }),
+        false,
+    )
+    .await;
+    let first = done_attribution(&collect_stream(&gw, &priced_chat_request()).await);
+    let second = done_attribution(&collect_stream(&gw, &priced_chat_request()).await);
+    assert_ne!(first.call_id, Uuid::nil());
+    assert_ne!(first.call_id, second.call_id);
+}
+
+// ---------------------------------------------------------------------------
+// gh#241 S9: StreamEvent::Error carries attribution
+// ---------------------------------------------------------------------------
+
+struct DiesMidStreamFake;
+
+impl crate::adapters::capability::Model for DiesMidStreamFake {
+    fn id(&self) -> &str {
+        "priced"
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::adapters::capability::ChatModel for DiesMidStreamFake {
+    async fn chat(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<crate::types::io::ChatResponse, GatewayError> {
+        Ok(crate::types::io::ChatResponse::default())
+    }
+
+    async fn chat_stream(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &crate::types::io::ChatRequest,
+    ) -> Result<
+        std::pin::Pin<
+            Box<
+                dyn futures::Stream<Item = Result<crate::types::request::StreamChunk, GatewayError>>
+                    + Send,
+            >,
+        >,
+        GatewayError,
+    > {
+        let chunks: Vec<Result<crate::types::request::StreamChunk, GatewayError>> = vec![
+            Ok(crate::types::request::StreamChunk {
+                content: "partial".to_string(),
+                finish_reason: None,
+                usage: Some(TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                    total_tokens: 110,
+                    ..TokenUsage::default()
+                }),
+                tool_calls: Vec::new(),
+            }),
+            Err(GatewayError::Timeout {
+                adapter: "priced".to_string(),
+                model: "priced".to_string(),
+                duration_ms: 250,
+            }),
+        ];
+        Ok(Box::pin(futures::stream::iter(chunks)))
+    }
+}
+
+fn error_event_attribution(events: &[StreamEvent]) -> Option<Box<crate::types::cost::Attribution>> {
+    match events.last() {
+        Some(StreamEvent::Error { attribution, .. }) => attribution.clone(),
+        other => panic!("expected Error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_stream_that_dies_mid_stream_reports_its_attribution_and_presumed_charge() {
+    use crate::store::GatewayStore;
+    let (gw, store) = priced_stream_gateway(
+        priced_gateway_config().models["priced"].pricing.clone(),
+        None,
+        true,
+    )
+    .await;
+    // Swap the usage fake for the dying one (same adapter id).
+    gw.adapters.register_chat(Arc::new(DiesMidStreamFake)).await;
+    let store = store.expect("store");
+    let session_id = Uuid::new_v4();
+    let mut req = priced_chat_request();
+    req.session_id = Some(session_id);
+    let events = collect_stream(&gw, &req).await;
+    let a = error_event_attribution(&events).expect("attribution on the Error");
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Presumed);
+    assert_eq!(a.usage.as_ref().map(|u| u.input_tokens), Some(100));
+    let lower = a.cost.as_ref().expect("reported usage lower bound");
+    assert!(
+        (lower.total_cost - 0.00012).abs() < 1e-12,
+        "{}",
+        lower.total_cost
+    );
+
+    let candidate = crate::selection::SelectedModel {
+        model: "priced".to_string(),
+        router: "priced".to_string(),
+        router_config: priced_gateway_config().routers["priced"].clone(),
+        model_config: priced_gateway_config().models["priced"].clone(),
+        api_model_id: "priced".to_string(),
+        priority: 1,
+        cost_estimate: None,
+        plane: Default::default(),
+    };
+    let presumption = super::util::hold_usd(
+        &candidate,
+        super::util::estimate_input_tokens_pessimistic(&req.payload),
+        None,
+    )
+    .expect("presumption");
+    let expected = crate::types::cost::usd_to_micros_ceil(presumption)
+        .max(crate::types::cost::usd_to_micros_ceil(lower.total_cost));
+    assert_eq!(a.charged_usd_micros, expected);
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(a.call_id, rows[0].id);
+    assert_eq!(rows[0].charged_micros(), a.charged_usd_micros);
+    assert_eq!(
+        rows[0].cost_basis,
+        Some(crate::types::cost::CostBasis::Presumed)
+    );
+}
+
+#[tokio::test]
+async fn a_stream_that_fails_at_setup_reports_a_failed_row_and_attribution() {
+    use crate::store::GatewayStore;
+    let (gw, store) = priced_stream_gateway(
+        priced_gateway_config().models["priced"].pricing.clone(),
+        None,
+        true,
+    )
+    .await;
+    gw.adapters
+        .register_chat(err_fake("priced", |a| GatewayError::ProviderError {
+            adapter: a.to_string(),
+            message: "boom".into(),
+            status: Some(500),
+        }))
+        .await;
+    let store = store.expect("store");
+    let session_id = Uuid::new_v4();
+    let mut req = priced_chat_request();
+    req.session_id = Some(session_id);
+    let events = collect_stream(&gw, &req).await;
+    let a = error_event_attribution(&events).expect("attribution on the Error");
+    assert_eq!(a.cost_basis, crate::types::cost::CostBasis::Unbilled);
+    assert!(a.cost.is_none());
+
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, crate::store::CallStatus::Failed);
+    assert_eq!(a.call_id, rows[0].id);
+}
+
+#[tokio::test]
+async fn a_stream_rejected_by_a_gate_reports_no_attribution() {
+    use crate::store::GatewayStore;
+    let (gw, store) = priced_stream_gateway(
+        priced_gateway_config().models["priced"].pricing.clone(),
+        None,
+        true,
+    )
+    .await;
+    let store = store.expect("store");
+    // Far beyond the 4096-token context window: gate-rejected at
+    // selection, before any attempt or row.
+    let session_id = Uuid::new_v4();
+    let mut req = chat_request_of_length(200_000);
+    req.model = Some("priced".to_string());
+    req.router = Some("priced".to_string());
+    req.session_id = Some(session_id);
+    let err = match gw.execute_stream(&req).await {
+        Ok(_) => panic!("gate rejected before any stream"),
+        Err(e) => e,
+    };
+    assert!(err.attribution().is_none(), "got {err:?}");
+    let rows = store
+        .get_inference_calls_by_session(session_id)
+        .await
+        .expect("rows");
+    assert!(rows.is_empty(), "no row for a gate rejection");
+}
+
+#[tokio::test]
+async fn a_stream_that_finds_no_candidate_reports_no_attribution() {
+    let (gw, _) = priced_stream_gateway(
+        priced_gateway_config().models["priced"].pricing.clone(),
+        None,
+        false,
+    )
+    .await;
+    let mut req = priced_chat_request();
+    req.model = Some("ghost".to_string());
+    let err = match gw.execute_stream(&req).await {
+        Ok(_) => panic!("no candidates"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, GatewayError::NoCandidates { .. }),
+        "got {err:?}"
+    );
+    assert!(err.attribution().is_none());
 }

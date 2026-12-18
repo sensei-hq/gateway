@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::Utc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -25,7 +24,10 @@ use crate::types::cost::{Cost, TokenUsage};
 use crate::types::error::GatewayError;
 use crate::types::request::{InferenceRequest, InferenceResponse, StreamEvent};
 use crate::types::trace::AttemptStatus;
+#[allow(unused_imports)] // glob-imported by engine children and their tests
+use chrono::Utc;
 
+mod attribution;
 mod consensus;
 mod credential;
 mod dispatch;

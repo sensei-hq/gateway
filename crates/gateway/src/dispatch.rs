@@ -23,6 +23,7 @@ fn wrong_payload(expected: &str) -> GatewayError {
 /// `attempts`/cost afterwards.
 fn empty_response() -> InferenceResponse {
     InferenceResponse {
+        attribution: None,
         success: true,
         content: None,
         embeddings: None,

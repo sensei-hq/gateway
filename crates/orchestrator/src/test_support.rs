@@ -838,6 +838,90 @@ impl ChatModel for MeteredAdapter {
             degraded: false,
         })
     }
+
+    async fn chat_stream(
+        &self,
+        _cfg: &RouterConfig,
+        req: &ChatRequest,
+    ) -> Result<
+        Pin<Box<dyn futures::Stream<Item = Result<StreamChunk, GatewayError>> + Send>>,
+        GatewayError,
+    > {
+        let prompt = req
+            .messages
+            .first()
+            .map(|m| m.as_text().to_string())
+            .unwrap_or_default();
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((req.model.clone(), prompt));
+        let usage = self.usage.clone();
+        let chunks: Vec<Result<StreamChunk, GatewayError>> = vec![
+            Ok(StreamChunk {
+                content: "canned-response".to_string(),
+                finish_reason: None,
+                usage: None,
+                tool_calls: Vec::new(),
+            }),
+            Ok(StreamChunk {
+                content: String::new(),
+                finish_reason: Some("stop".to_string()),
+                usage,
+                tool_calls: Vec::new(),
+            }),
+        ];
+        Ok(Box::pin(futures::stream::iter(chunks)))
+    }
+}
+
+/// Adapter double whose stream fails at setup with a timed rate
+/// limit (gh#241 S9): the exhausted stream reports `all_gated`.
+struct RateLimitedStreamAdapter;
+
+impl Model for RateLimitedStreamAdapter {
+    fn id(&self) -> &str {
+        "r"
+    }
+}
+
+#[async_trait]
+impl ChatModel for RateLimitedStreamAdapter {
+    async fn chat(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &ChatRequest,
+    ) -> Result<ChatResponse, GatewayError> {
+        unreachable!("streaming only")
+    }
+
+    async fn chat_stream(
+        &self,
+        _cfg: &RouterConfig,
+        _req: &ChatRequest,
+    ) -> Result<
+        Pin<Box<dyn futures::Stream<Item = Result<StreamChunk, GatewayError>> + Send>>,
+        GatewayError,
+    > {
+        Err(GatewayError::RateLimit {
+            adapter: "r".to_string(),
+            retry_after_ms: Some(60_000),
+        })
+    }
+}
+
+/// A gateway on chain `"c"` whose adapter fails every stream at setup
+/// with a timed rate limit (gh#241 S9).
+pub async fn failing_stream_gateway() -> Gateway {
+    let adapters = AdapterRegistry::new();
+    adapters
+        .register_chat(Arc::new(RateLimitedStreamAdapter))
+        .await;
+    Gateway::new(
+        single_chain_config(),
+        adapters,
+        CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+    )
 }
 
 /// A gateway on chain `"c"` whose adapter always succeeds and reports `usage` on

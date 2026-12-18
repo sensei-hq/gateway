@@ -1,5 +1,6 @@
 use super::capability::Capability;
 use super::config::{FallbackTrigger, MeterUnit, Window};
+use super::cost::{Attribution, TokenUsage};
 
 /// A caller-actionable remedy attached to a terminal `AllGated` when no candidate
 /// has a timed retry (every candidate is health-locked terminally, over budget, or
@@ -113,7 +114,14 @@ pub enum GatewayError {
     /// an image to a host that ignores images, an over-window state or question, … Falls back
     /// whatever the trigger set, is never retryable, and is never recorded as an endpoint failure.
     #[error("adapter '{adapter}' cannot serve this input: {message}")]
-    InputRejected { adapter: String, message: String },
+    InputRejected {
+        adapter: String,
+        message: String,
+        /// Usage the host reported for a response the adapter then
+        /// rejected (gh#241 S3e). `None` when the rejection happened
+        /// before any response.
+        usage: Option<TokenUsage>,
+    },
 
     #[error("model '{model}' unavailable on adapter '{adapter}'")]
     ModelUnavailable { adapter: String, model: String },
@@ -162,6 +170,9 @@ pub enum GatewayError {
         /// flattened `errors` string so callers can inspect the full
         /// [`Attempt`](crate::types::trace::Attempt) records on total failure.
         attempts_detail: Vec<crate::types::trace::Attempt>,
+        /// The failed call's attribution (gh#241 S7): present exactly
+        /// when a failed ledger row was built for this call.
+        attribution: Option<Box<Attribution>>,
         /// Whether trying again later could plausibly succeed (SP-OPS-1.3).
         ///
         /// `true` iff at least one candidate failed with a **non-limit fault** — a 5xx,
@@ -235,6 +246,13 @@ pub enum GatewayError {
         resume_after: Option<chrono::DateTime<chrono::Utc>>,
         skipped: Vec<String>,
         human_action: Option<HumanAction>,
+        /// The attempts the walk made before every candidate turned
+        /// out gated (gh#241 S7). Empty when selection admitted
+        /// nothing.
+        attempts_detail: Vec<crate::types::trace::Attempt>,
+        /// The failed call's attribution (gh#241 S7), as on
+        /// [`GatewayError::AllAttemptsFailed`].
+        attribution: Option<Box<Attribution>>,
     },
 
     /// A model in the resolved chain is still provisioning (pulling / loading)
@@ -291,6 +309,18 @@ impl GatewayError {
     /// used to answer `false` for both — safe, but it is why a transient provider fault
     /// killed an orchestrator run permanently. It now defers to the `retryable` flag the
     /// gateway populates from its own per-attempt classification (SP-OPS-1.3).
+    /// The failed call's attribution, when an attempt was made and a
+    /// failed call was built (gh#241 S7). `None` means no attempt was
+    /// made and no ledger row exists for this error.
+    pub fn attribution(&self) -> Option<&Attribution> {
+        match self {
+            Self::AllAttemptsFailed { attribution, .. } | Self::AllGated { attribution, .. } => {
+                attribution.as_deref()
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_retryable(&self) -> bool {
         match self {
             GatewayError::AllAttemptsFailed { retryable, .. } => *retryable,
@@ -440,6 +470,8 @@ mod tests {
     #[test]
     fn all_gated_renders_each_candidates_reason_and_the_remedy() {
         let e = GatewayError::AllGated {
+            attempts_detail: Vec::new(),
+            attribution: None,
             resume_after: None,
             skipped: vec![
                 "anthropic:small — estimated 20000 input tokens exceeds the model's \
@@ -479,6 +511,8 @@ mod tests {
     fn all_gated_renders_a_wake_and_a_remedy_together() {
         let t = chrono::Utc::now() + chrono::Duration::minutes(5);
         let shown = GatewayError::AllGated {
+            attempts_detail: Vec::new(),
+            attribution: None,
             resume_after: Some(t),
             skipped: vec![
                 "noop:small — circuit breaker open".to_string(),
@@ -529,6 +563,7 @@ mod tests {
         );
 
         let err = GatewayError::AllAttemptsFailed {
+            attribution: None,
             attempts: 3,
             errors: "x".into(),
             attempts_detail: Vec::new(),
@@ -541,6 +576,44 @@ mod tests {
             err.to_string(),
             "invalid configuration: no routers configured"
         );
+    }
+
+    #[test]
+    fn attribution_is_none_for_variants_that_carry_none() {
+        let variants = [
+            GatewayError::InputRejected {
+                adapter: "a".into(),
+                message: "m".into(),
+                usage: None,
+            },
+            GatewayError::ProviderError {
+                adapter: "a".into(),
+                message: "m".into(),
+                status: Some(500),
+            },
+            GatewayError::Timeout {
+                adapter: "a".into(),
+                model: "m".into(),
+                duration_ms: 1,
+            },
+            GatewayError::AllAttemptsFailed {
+                attempts: 0,
+                errors: String::new(),
+                attempts_detail: Vec::new(),
+                retryable: false,
+                attribution: None,
+            },
+            GatewayError::AllGated {
+                resume_after: None,
+                skipped: Vec::new(),
+                human_action: None,
+                attempts_detail: Vec::new(),
+                attribution: None,
+            },
+        ];
+        for v in &variants {
+            assert!(v.attribution().is_none(), "{v:?}");
+        }
     }
 
     #[test]
@@ -607,6 +680,7 @@ mod tests {
 
         assert!(
             !GatewayError::AllAttemptsFailed {
+                attribution: None,
                 attempts: 3,
                 errors: String::new(),
                 attempts_detail: Vec::new(),
@@ -619,6 +693,7 @@ mod tests {
         // fault. Without this half the assertion above passes on a hardcoded `false`.
         assert!(
             GatewayError::AllAttemptsFailed {
+                attribution: None,
                 attempts: 3,
                 errors: String::new(),
                 attempts_detail: Vec::new(),
@@ -662,8 +737,22 @@ mod tests {
     }
 
     #[test]
+    fn an_input_rejection_without_a_response_has_no_usage() {
+        let err = GatewayError::InputRejected {
+            adapter: "laya".into(),
+            message: "image input".into(),
+            usage: None,
+        };
+        let GatewayError::InputRejected { usage, .. } = &err else {
+            panic!("expected InputRejected, got {err:?}");
+        };
+        assert!(usage.is_none());
+    }
+
+    #[test]
     fn input_rejected_falls_back_whatever_the_trigger_set() {
         let err = GatewayError::InputRejected {
+            usage: None,
             adapter: "laya".into(),
             message: "image input".into(),
         };
@@ -675,6 +764,7 @@ mod tests {
     fn input_rejected_is_never_retryable() {
         assert!(
             !GatewayError::InputRejected {
+                usage: None,
                 adapter: "laya".into(),
                 message: "image input".into(),
             }
@@ -685,6 +775,7 @@ mod tests {
     #[test]
     fn input_rejected_display_names_adapter_and_message() {
         let text = GatewayError::InputRejected {
+            usage: None,
             adapter: "laya".into(),
             message: "image input".into(),
         }
@@ -735,6 +826,7 @@ mod tests {
 
         assert!(
             !GatewayError::AllAttemptsFailed {
+                attribution: None,
                 attempts: 5,
                 errors: String::new(),
                 attempts_detail: Vec::new(),
@@ -799,6 +891,8 @@ mod tests {
             FallbackTrigger::BudgetExceeded,
         ];
         let e = GatewayError::AllGated {
+            attempts_detail: Vec::new(),
+            attribution: None,
             resume_after: None,
             skipped: vec!["r:m — model locked out (Auth)".to_string()],
             human_action: Some(HumanAction::TopUpCredits),

@@ -283,6 +283,22 @@ struct WireUsage {
     options: Option<serde_json::Value>,
 }
 
+/// Host usage → gateway `TokenUsage`: the one mapping, shared by the
+/// success path and the two rejected-response paths (gh#241 S3e) so a
+/// rejected answer keeps exactly the usage a served one would report.
+fn wire_token_usage(u: &WireUsage) -> TokenUsage {
+    TokenUsage {
+        input_tokens: u.input_tokens,
+        output_tokens: u.output_tokens,
+        total_tokens: u.input_tokens.saturating_add(u.output_tokens),
+        // gh#203: the System One wire shape reports no cached or
+        // thinking counts — reported as zero, never fabricated.
+        cached_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
+    }
+}
+
 /// A non-success response, before it becomes a [`GatewayError`] — kept apart
 /// so a caller can reword a status it knows more about (Ollama's two 404s).
 pub(crate) struct Rejection {
@@ -324,6 +340,7 @@ pub(crate) async fn decide(
     // falls back whatever the triggers, not retried, no breaker signal.
     let images =
         encode_images(&req.images, host.images).map_err(|message| GatewayError::InputRejected {
+            usage: None,
             adapter: adapter.into(),
             message,
         })?;
@@ -445,6 +462,7 @@ pub(crate) async fn decide(
             cut.push(format!("questions cut: {qs:?}"));
         }
         return Err(GatewayError::InputRejected {
+            usage: Some(wire_token_usage(u)),
             adapter: adapter.into(),
             message: format!(
                 "the host truncated the input to fit its window ({}); its answers do not cover \
@@ -483,6 +501,7 @@ pub(crate) async fn decide(
         .collect();
     if !collapsed.is_empty() {
         return Err(GatewayError::InputRejected {
+            usage: wire.usage.as_ref().map(wire_token_usage),
             adapter: adapter.into(),
             message: format!(
                 "the host collapsed {} to fit its budget — its answers cannot tell those \
@@ -511,16 +530,7 @@ pub(crate) async fn decide(
 
     Ok(Ok(DecisionResponse {
         answers: wire.answers,
-        usage: wire.usage.map(|u| TokenUsage {
-            input_tokens: u.input_tokens,
-            output_tokens: u.output_tokens,
-            total_tokens: u.input_tokens.saturating_add(u.output_tokens),
-            // gh#203: the System One wire shape reports no cached or
-            // thinking counts — reported as zero, never fabricated.
-            cached_read_tokens: 0,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-        }),
+        usage: wire.usage.as_ref().map(wire_token_usage),
         model: wire.model.or_else(|| Some(model.to_string())),
         degraded: false,
     }))

@@ -152,6 +152,14 @@ impl super::Gateway {
         // How many candidates the walk skipped this way (they count as walked
         // for the `attempted_all` guard below, like selection-time skips do).
         let mut terminal_skips: usize = 0;
+        // One attribution identity per call (gh#241 S6b), whether or
+        // not a store is attached; earlier attempts' charges fold
+        // into the terminal row's `charged_usd_micros`.
+        let call_id = Uuid::new_v4();
+        let mut prior_charged_micros: u64 = 0;
+        // The last failure's attribution inputs (gh#241 S7), captured
+        // where the error still exists; consumed at exhaustion.
+        let mut failure_facts: Option<super::attribution::FailureFacts> = None;
 
         for (sequence, candidate) in (1_u8..).zip(result.all_candidates.iter().take(max_attempts)) {
             if let Some(action) = dead_routers.get(&candidate.router) {
@@ -173,6 +181,9 @@ impl super::Gateway {
                     fallback_triggers,
                     &mut attempts,
                     &mut contributions,
+                    call_id,
+                    &mut prior_charged_micros,
+                    &mut failure_facts,
                 )
                 .await
             {
@@ -293,38 +304,60 @@ impl super::Gateway {
         // withheld list is the only record of what the gates refused. Both lists
         // are the walk's own outcome, not a response's — an exhausted walk has no
         // response to read them from (see [`TraceOutcome`]).
-        let failed_call = attempts.last().map(|last| InferenceCall {
-            id: Uuid::new_v4(),
-            session_id: request.session_id,
-            project_id: request.project_id,
-            capability: request.capability.clone(),
-            chain_id: request.chain.clone(),
-            adapter: last.adapter.clone(),
-            model: last.model.clone(),
-            api_model_id: Some(last.api_model_id.clone()),
-            input_tokens: last.tokens.as_ref().map(|u| u.input_tokens),
-            output_tokens: last.tokens.as_ref().map(|u| u.output_tokens),
-            cost_usd: last.cost.unwrap_or(0.0),
-            // The selection-time estimate of the last attempted candidate
-            // (gh#208): found by router+model; `None` when it was not a
-            // selected candidate (e.g. no adapter) or carried no estimate.
-            cost_estimated: result
+        // The failed call's attribution (gh#241 S7): the last
+        // attempted candidate, found by the existing router-and-model
+        // lookup, costed by the failure the walk captured. The row
+        // below is its projection, so `err.attribution()` exists
+        // exactly when a failed row was built.
+        let failed_attribution = attempts.last().and_then(|last| {
+            let candidate = result
                 .all_candidates
                 .iter()
-                .find(|c| c.router == last.adapter && c.model == last.model)
-                .and_then(|c| c.cost_estimate.as_ref())
-                .map(|e| e.estimated),
-            duration_ms: last.duration_ms,
-            status: CallStatus::Failed,
-            error_type: last.error.clone(),
-            fallback_sequence: last.sequence.saturating_sub(1),
-            recorded_at: Utc::now(),
-            subject_id: request.auth.as_ref().map(|a| a.subject_id),
-            tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
-            run_id: None,
-            // The last attempt's, as every other column of this row is.
-            credential_source: last.credential_source,
+                .find(|c| c.router == last.adapter && c.model == last.model)?;
+            let facts = failure_facts.as_ref();
+            let outcome = facts.map_or(
+                super::attribution::Outcome::Failed(super::attribution::Billing::NotBilled),
+                |f| f.outcome,
+            );
+            let presumption = facts.map_or_else(
+                || {
+                    super::util::hold_usd(
+                        candidate,
+                        super::util::estimate_input_tokens_pessimistic(&request.payload),
+                        None,
+                    )
+                },
+                |f| f.presumption,
+            );
+            let prior = facts.map_or(prior_charged_micros, |f| f.prior_charged_micros);
+            let mut attribution = Box::new(super::attribution::attribute(
+                call_id,
+                candidate,
+                &last.api_model_id,
+                facts
+                    .and_then(|f| f.usage.as_ref())
+                    .or(last.tokens.as_ref()),
+                outcome,
+                presumption,
+                prior,
+            ));
+            attribution.credential_source = last.credential_source;
+            Some(attribution)
         });
+        let failed_call = match (&failed_attribution, attempts.last()) {
+            (Some(attribution), Some(last)) => Some(super::attribution::ledger_row(
+                attribution,
+                super::attribution::RowFacts {
+                    request,
+                    status: CallStatus::Failed,
+                    error_type: last.error.clone(),
+                    duration_ms: last.duration_ms,
+                    fallback_sequence: last.sequence.saturating_sub(1),
+                    credential_source: last.credential_source,
+                },
+            )),
+            _ => None,
+        };
         if let Some(call) = &failed_call {
             self.record_call(call).await;
             self.record_trace(build_trace(
@@ -366,12 +399,22 @@ impl super::Gateway {
             .iter()
             .any(|c| matches!(c, super::exhaustion::GateContribution::HardFailure));
 
-        Err(gated.unwrap_or_else(|| GatewayError::AllAttemptsFailed {
-            attempts: attempts.len(),
-            errors,
-            attempts_detail: attempts,
-            retryable,
-        }))
+        let attempt_count = attempts.len();
+        let err = match gated {
+            Some(g) => super::attribution::attach(g, attempts, failed_attribution),
+            None => super::attribution::attach(
+                GatewayError::AllAttemptsFailed {
+                    attempts: attempt_count,
+                    errors,
+                    attempts_detail: Vec::new(),
+                    retryable,
+                    attribution: None,
+                },
+                attempts,
+                failed_attribution,
+            ),
+        };
+        Err(err)
     }
 
     /// Run one per-attempt step of the fallback-chain walk against a single
@@ -387,7 +430,7 @@ impl super::Gateway {
     /// routing decision, which does not exist until the walk is over (see
     /// [`build_trace`]).
     #[tracing::instrument(
-        skip(self, request, candidate, attempts, contributions),
+        skip(self, request, candidate, attempts, contributions, call_id, prior_charged_micros, failure_facts),
         fields(
             sequence,
             router = %candidate.router,
@@ -395,6 +438,7 @@ impl super::Gateway {
             correlation_id = request.correlation_id.as_deref().unwrap_or("")
         )
     )]
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn attempt_candidate(
         &self,
         request: &InferenceRequest,
@@ -403,6 +447,9 @@ impl super::Gateway {
         fallback_triggers: &[FallbackTrigger],
         attempts: &mut Vec<Attempt>,
         contributions: &mut Vec<super::exhaustion::GateContribution>,
+        call_id: Uuid,
+        prior_charged_micros: &mut u64,
+        failure_facts: &mut Option<super::attribution::FailureFacts>,
     ) -> StepOutcome {
         let start = Instant::now();
 
@@ -507,25 +554,27 @@ impl super::Gateway {
                     phase: crate::gates::AttemptPhase::Complete,
                 });
 
-                // Fill cost: the pre-call estimate from selection, and the
-                // actual dollar cost from the returned token usage × the
-                // model's pricing (when both are known).
+                // Fill cost through the one costing rule (gh#241 S5):
+                // the pre-call estimate from selection, and the actual
+                // cost — `Some` for a flat-priced usage-less call, `None`
+                // when the cost is unknown (Unmetered/Unpriced).
                 response.estimated_cost = candidate.cost_estimate.clone();
-                if let (Some(pricing), Some(usage)) = (
-                    candidate.model_config.pricing.as_ref(),
-                    response.usage.clone(),
-                ) {
-                    response.actual_cost = Some(Cost::from_usage_with_fee_and_cached(
-                        &usage,
-                        pricing.input_per_1k,
-                        pricing.output_per_1k,
-                        // gh#203: cached reads price at the cached rate;
-                        // `None` bills them at the full input rate.
-                        pricing.cached_input_per_1k,
-                        pricing.cache_write_per_1k,
-                        pricing.per_request.unwrap_or(0.0),
-                    ));
-                }
+                let presumption = super::util::hold_usd(
+                    candidate,
+                    super::util::estimate_input_tokens_pessimistic(&request.payload),
+                    None,
+                );
+                let mut attribution = Box::new(super::attribution::attribute(
+                    call_id,
+                    candidate,
+                    &candidate.api_model_id,
+                    response.usage.as_ref(),
+                    super::attribution::Outcome::Served,
+                    presumption,
+                    *prior_charged_micros,
+                ));
+                attribution.credential_source = credential_source;
+                response.actual_cost = attribution.cost.clone();
 
                 let cost = response.actual_cost.as_ref().map(|c| c.total_cost);
                 tracing::info!(
@@ -557,34 +606,23 @@ impl super::Gateway {
 
                 // Best-effort record of the successful terminal call so
                 // burn-rate/spend (and, on the AUTH track, quota) have data.
-                let usage = response.usage.as_ref();
-                let call = InferenceCall {
-                    id: Uuid::new_v4(),
-                    session_id: request.session_id,
-                    project_id: request.project_id,
-                    capability: request.capability.clone(),
-                    chain_id: request.chain.clone(),
-                    adapter: candidate.router.clone(),
-                    model: candidate.model.clone(),
-                    api_model_id: Some(candidate.api_model_id.clone()),
-                    input_tokens: usage.map(|u| u.input_tokens),
-                    output_tokens: usage.map(|u| u.output_tokens),
-                    cost_usd: cost.unwrap_or(0.0),
-                    // The selection-time estimate, snapshotted beside the
-                    // actual for estimate-vs-actual reconciliation (§D LN-4,
-                    // gh#208). `response.estimated_cost` is this same value.
-                    cost_estimated: candidate.cost_estimate.as_ref().map(|e| e.estimated),
-                    duration_ms,
-                    status: CallStatus::Success,
-                    error_type: None,
-                    fallback_sequence: sequence.saturating_sub(1),
-                    recorded_at: Utc::now(),
-                    subject_id: request.auth.as_ref().map(|a| a.subject_id),
-                    tier: request.auth.as_ref().and_then(|a| a.tier.clone()),
-                    run_id: None,
-                    credential_source,
-                };
+                // The row is a projection of the attribution (gh#241
+                // S6b): `attribution.rs::ledger_row` is the only place
+                // the engine builds one, so row and response cannot
+                // disagree about cost, basis or charge.
+                let call = super::attribution::ledger_row(
+                    &attribution,
+                    super::attribution::RowFacts {
+                        request,
+                        status: CallStatus::Success,
+                        error_type: None,
+                        duration_ms,
+                        fallback_sequence: sequence.saturating_sub(1),
+                        credential_source,
+                    },
+                );
                 self.record_call(&call).await;
+                response.attribution = Some(attribution);
 
                 // The row rides the outcome so `execute` can link this call's trace
                 // to it — see the variant's own note.
@@ -638,6 +676,37 @@ impl super::Gateway {
                     "inference attempt failed"
                 );
 
+                // Cost this attempt through the one costing rule
+                // (gh#241 S6b): a served-then-rejected response
+                // (InputRejected holding its usage, S3e) keeps the
+                // tokens and cost it was billed; an outcome-unknown
+                // failure charges its presumption into the call's
+                // running total for the terminal row.
+                let presumption = super::util::hold_usd(
+                    candidate,
+                    super::util::estimate_input_tokens_pessimistic(&request.payload),
+                    None,
+                );
+                let attempt_usage = match &err {
+                    GatewayError::InputRejected { usage, .. } => usage.clone(),
+                    _ => None,
+                };
+                let outcome =
+                    super::attribution::Outcome::Failed(super::attribution::billing_of(&err));
+                let (attempt_cost, _basis, attempt_charged) = super::attribution::cost_of(
+                    candidate.model_config.pricing.as_ref(),
+                    attempt_usage.as_ref(),
+                    outcome,
+                    presumption,
+                );
+                *failure_facts = Some(super::attribution::FailureFacts {
+                    outcome,
+                    usage: attempt_usage.clone(),
+                    presumption,
+                    prior_charged_micros: *prior_charged_micros,
+                });
+                *prior_charged_micros = prior_charged_micros.saturating_add(attempt_charged);
+
                 attempts.push(Attempt {
                     sequence,
                     adapter: candidate.router.clone(),
@@ -645,8 +714,8 @@ impl super::Gateway {
                     api_model_id: candidate.api_model_id.clone(),
                     status: AttemptStatus::Failed,
                     duration_ms,
-                    tokens: None,
-                    cost: None,
+                    tokens: attempt_usage,
+                    cost: attempt_cost.map(|c| c.total_cost),
                     error: Some(err.to_string()),
                     fallback_triggered: will_fall_back,
                     location: Some(candidate_location(candidate)),
