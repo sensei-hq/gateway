@@ -1570,6 +1570,28 @@ impl AgentDefinition {
     }
 }
 
+/// Parse an `activate_semantic` scalar into a threshold (gh#238): a finite
+/// number in `[0.0, 1.0]`. Anything else — a list, prose, NaN/infinity
+/// (which `f32::from_str` happily accepts), or an out-of-range value — is a
+/// loud parse error naming the key, never a silently-wrong gate.
+fn parse_semantic_threshold(v: &FmValue) -> Result<f32, OrchestratorError> {
+    let err = |got: &str| {
+        OrchestratorError::FrontmatterParse(format!(
+            "activate_semantic must be a number in [0.0, 1.0], got {got:?}"
+        ))
+    };
+    match v {
+        FmValue::Scalar(s) => {
+            let t: f32 = s.trim().parse().map_err(|_| err(s))?;
+            if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+                return Err(err(s));
+            }
+            Ok(t)
+        }
+        FmValue::List(_) => Err(err("a list")),
+    }
+}
+
 impl SkillDef {
     /// Parse a skill from the md+frontmatter subset.
     pub fn from_frontmatter(input: &str) -> Result<Self, OrchestratorError> {
@@ -1579,18 +1601,32 @@ impl SkillDef {
             Some(FmValue::Scalar(s)) => Some(s.clone()),
             _ => None,
         };
-        // A scalar `activate_on` is a loud parse error: forgetting the brackets
-        // (`activate_on: summarize`) must NOT silently become `Always` and defeat
-        // the gate. Absent → Always; empty list → Always (no gating); non-empty
-        // list → OnKeywords.
-        let activation = match f.get("activate_on") {
-            None => Activation::Always,
-            Some(FmValue::List(kw)) if !kw.is_empty() => Activation::OnKeywords(kw.clone()),
-            Some(FmValue::List(_)) => Activation::Always,
-            Some(FmValue::Scalar(_)) => {
-                return Err(OrchestratorError::FrontmatterParse(
-                    "activate_on must be a list, e.g. [summarize, tldr]".into(),
-                ));
+        // gh#238: `activate_semantic: 0.7` selects semantic activation. The
+        // two activation keys are mutually exclusive — a silent precedence
+        // would defeat whichever gate the author meant.
+        if f.contains_key("activate_on") && f.contains_key("activate_semantic") {
+            return Err(OrchestratorError::FrontmatterParse(
+                "activate_on and activate_semantic are mutually exclusive; set only one".into(),
+            ));
+        }
+        let activation = if let Some(v) = f.get("activate_semantic") {
+            Activation::OnSemantic {
+                threshold: parse_semantic_threshold(v)?,
+            }
+        } else {
+            // A scalar `activate_on` is a loud parse error: forgetting the brackets
+            // (`activate_on: summarize`) must NOT silently become `Always` and defeat
+            // the gate. Absent → Always; empty list → Always (no gating); non-empty
+            // list → OnKeywords.
+            match f.get("activate_on") {
+                None => Activation::Always,
+                Some(FmValue::List(kw)) if !kw.is_empty() => Activation::OnKeywords(kw.clone()),
+                Some(FmValue::List(_)) => Activation::Always,
+                Some(FmValue::Scalar(_)) => {
+                    return Err(OrchestratorError::FrontmatterParse(
+                        "activate_on must be a list, e.g. [summarize, tldr]".into(),
+                    ));
+                }
             }
         };
         Ok(SkillDef {

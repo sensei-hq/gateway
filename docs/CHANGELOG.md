@@ -13,6 +13,12 @@ carries its own copy, so bump both together.
   router's declared plane instead of always recording Cloud; a chain entry's own
   `plane` still wins. Configs without the field parse unchanged (Cloud).
 
+- **Skill frontmatter `activate_semantic` (gh#238):** `activate_semantic: 0.7`
+  parses to `Activation::OnSemantic { threshold }`, so semantically activated
+  skills round-trip through markdown files. The key is mutually exclusive with
+  `activate_on`; out-of-range, non-numeric, non-finite, and list values are loud
+  parse errors naming the key.
+
 ## 0.17.0 (2026-12-18) — #239, #240, #241, #242
 
 ### Breaking
