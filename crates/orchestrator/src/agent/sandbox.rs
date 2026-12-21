@@ -1461,6 +1461,51 @@ mod tests {
         assert_eq!(pid_digits(i32::MAX, &mut buf), b"2147483647");
     }
 
+    #[tokio::test]
+    async fn shell_marker_roundtrip_confirms_and_consumes() {
+        // gh#158: marker present \u{21d2} Confirmed(marker value), file consumed;
+        // a second reconcile finds nothing \u{21d2} Indeterminate (never guess).
+        use orchestrator_core::{ReconcileOutcome, ReconcileProvider as _};
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join(".shell-markers");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("k1.json");
+        std::fs::write(
+            &path,
+            r#"{"exit_code":0,"stdout":"hi\n","stderr":"","killed":null,"output_truncated":false}"#,
+        )
+        .unwrap();
+        let rec = ShellReconciler::new(base.path());
+        let out = rec.reconcile("k1", &serde_json::json!({})).await.unwrap();
+        match out {
+            ReconcileOutcome::Confirmed(v) => assert_eq!(v["stdout"], "hi\n"),
+            other => panic!("marker must confirm: {other:?}"),
+        }
+        assert!(!path.exists(), "confirmed marker is consumed");
+        let out2 = rec.reconcile("k1", &serde_json::json!({})).await.unwrap();
+        assert_eq!(out2, ReconcileOutcome::Indeterminate);
+    }
+
+    #[tokio::test]
+    async fn shell_marker_absent_or_corrupt_is_indeterminate() {
+        // gh#158: no marker, corrupt marker, and traversal-ish keys all
+        // resolve to Indeterminate \u{2014} the executor pauses loud rather than guess.
+        use orchestrator_core::{ReconcileOutcome, ReconcileProvider as _};
+        let base = tempfile::tempdir().unwrap();
+        let rec = ShellReconciler::new(base.path());
+        let out = rec.reconcile("nope", &serde_json::json!({})).await.unwrap();
+        assert_eq!(out, ReconcileOutcome::Indeterminate);
+        std::fs::create_dir_all(base.path().join(".shell-markers")).unwrap();
+        std::fs::write(base.path().join(".shell-markers/bad.json"), "{not json").unwrap();
+        let out = rec.reconcile("bad", &serde_json::json!({})).await.unwrap();
+        assert_eq!(out, ReconcileOutcome::Indeterminate);
+        let out = rec
+            .reconcile("../escape", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(out, ReconcileOutcome::Indeterminate);
+    }
+
     #[test]
     fn normal_run_captures_stdout_and_exit_zero() {
         let out = spawn_capped(
