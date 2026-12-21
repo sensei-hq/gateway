@@ -1516,6 +1516,31 @@ mod tests {
     }
 
     #[test]
+    fn shell_writes_a_crash_marker_under_the_workspace_base() {
+        // gh#158: after a successful run the outcome is persisted under the
+        // journaled idempotency key (base/.shell-markers/<key>.json), so an
+        // in-doubt resume can confirm instead of re-running or pausing.
+        let base = tempfile::tempdir().unwrap();
+        let run_ws = base.path().join("run-1");
+        std::fs::create_dir_all(&run_ws).unwrap();
+        let rec = std::sync::Arc::new(RecordingSandbox(std::sync::Mutex::new(None)));
+        let mut ctx = shell_ctx(Some(bound(
+            rec,
+            Default::default(),
+            orchestrator_core::NetworkPolicy::Deny,
+        )));
+        ctx.workspace_root = Some(std::sync::Arc::new(run_ws));
+        ctx.idempotency_key = "abc123".into();
+        let out = ShellTool
+            .call_ctx(serde_json::json!({"argv": ["echo", "hi"]}), &ctx)
+            .unwrap();
+        let marker = base.path().join(".shell-markers").join("abc123.json");
+        let body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+        assert_eq!(body, out, "marker must carry the exact returned outcome");
+    }
+
+    #[test]
     fn shell_without_a_sandbox_refuses_loud() {
         let err = ShellTool
             .call_ctx(
