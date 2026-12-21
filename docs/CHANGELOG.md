@@ -18,6 +18,18 @@ carries its own copy, so bump both together.
   skills round-trip through markdown files. The key is mutually exclusive with
   `activate_on`; out-of-range, non-numeric, non-finite, and list values are loud
   parse errors naming the key.
+- **Sandbox hardening (gh#157):** sandboxed children no longer inherit the daemon
+  environment (only `PATH` + egress-proxy steering survive); captured output is
+  bounded by the new `ResourceCaps::output_bytes` (truncation flagged in the shell
+  result); reads are confined on both backends to the workspace + system prefixes
+  a binary needs to start + the argv0 file; on Linux a delegated cgroup-v2 root
+  adds `memory.max` accounting (explicit `SENSEI_SANDBOX_CGROUP_ROOT` unwritable
+  refuses loud; otherwise rlimits-only fallback).
+- **Shell crash reconciler + workspace cwd (gh#158):** the `shell` tool writes a
+  completion marker per effect (`<base>/.shell-markers/<idempotency_key>.json`);
+  register `ShellReconciler` under `"shell"` and an in-doubt resume confirms from
+  the marker instead of pausing — still no blind re-run without one. Child cwd is
+  now the per-run workspace.
 
 ## 0.17.0 (2026-12-18) — #239, #240, #241, #242
 

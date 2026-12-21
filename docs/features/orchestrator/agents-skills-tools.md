@@ -168,7 +168,7 @@ source: crates/orchestrator*
 > re-spawned); stdout flows through s2 redaction. `Executor::with_sandbox`, default none ⇒
 > byte-identical. **Linux backend (landed):** a `LinuxSandbox` (`#[cfg(target_os="linux")]`) reaches
 > macOS parity UNPRIVILEGED — **landlock** confines WRITE to the per-run workspace (ABI V5 handles
-> TRUNCATE; broad read; `/dev/null` carve-out) and **seccomp** denies IP egress
+> TRUNCATE; reads confined per gh#157 below; `/dev/null` carve-out) and **seccomp** denies IP egress
 > (`socket(AF_INET|AF_INET6|AF_PACKET)` + `io_uring_setup` → EPERM) under `Deny`, built-in-parent /
 > applied-in-child via the `spawn_capped_with` seam, fail-closed (refuse if a mechanism can't be
 > enforced). Verified in a Docker Linux container + `ubuntu-latest` CI (the dev box is macOS).
@@ -187,8 +187,22 @@ source: crates/orchestrator*
 > child could connect to any address on the proxy's ephemeral port (that port listens only on
 > loopback, so other addresses are dead in practice). Proxy setup failure refuses loud, never an
 > unconfined run. `Deny`/`Any`, `ResourceCaps`, and the fs/workspace confinement are unchanged.
-> **Deferred:** a `close_range` egress-hardening, a `shell` reconciler, an output-size cap,
-> read-confinement, cgroups, BSD `pledge`/`unveil`.
+> **gh#157/#158 hardening (landed):** children inherit NO daemon environment
+> (`env_clear` + `PATH` only, then the proxy-steering pairs — a `DATABASE_URL` can no longer leak
+> into a sandboxed command); an optional `ResourceCaps::output_bytes` bounds captured
+> stdout/stderr per stream (the reader drains past the cap discarding, flags
+> `output_truncated`, surfaced in the shell result JSON); READ confinement on both backends
+> (Seatbelt subpaths / landlock: workspace + system prefixes a binary needs to start +
+> `/etc` + `/dev` + the argv0 file itself — tools in `~/.cargo/bin` still run; the macOS
+> profile also carries the literal `/` dyld stats at startup and the xcode-select
+> `developer_dir` shim chain, found by bisecting sys-log denials); child cwd is the
+> per-run workspace; on Linux a delegated cgroup-v2 root (probe `/sys/fs/cgroup`, or
+> `SENSEI_SANDBOX_CGROUP_ROOT` — explicit-but-unwritable refuses loud) adds `memory.max`
+> accounting + `cgroup.kill` teardown (CPU stays `RLIMIT_CPU`: `cpu.max` is a rate,
+> `cpu_ms` is a total); and a `shell` crash reconciler (`ShellReconciler`, register under
+> `"shell"`) confirms in-doubt effects from the completion marker the tool writes to
+> `<base>/.shell-markers/<idempotency_key>.json` — no marker still pauses loud.
+> **Deferred:** a `close_range` egress-hardening, BSD `pledge`/`unveil`.
 >
 > **SP-6 s3 — a human-backed agent (who answers is a REGISTRY fact):** `AgentDefinition`
 > gains **`backed_by: AgentBacking`** — `Model` (the `#[derive(Default)]` variant) or
