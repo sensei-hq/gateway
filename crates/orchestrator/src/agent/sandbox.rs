@@ -631,7 +631,7 @@ fn resolve_argv0(argv0: &str) -> Option<PathBuf> {
 const CGROUP_ROOT_ENV: &str = "SENSEI_SANDBOX_CGROUP_ROOT";
 
 /// Pick the cgroup root for this run (gh#157): the explicit env root when
-/// set (unwritable \u{21d2} `Err` \u{2014} the operator asked for delegation, so refuse
+/// set (unwritable ⇒ `Err` — the operator asked for delegation, so refuse
 /// loud rather than silently account less), else `/sys/fs/cgroup` when
 /// `probe` can create a leaf there, else `None` (rlimits-only fallback:
 /// cpu/mem totals stay enforced by setrlimit; the cgroup adds real memory
@@ -656,7 +656,7 @@ fn pick_cgroup_root(
 }
 
 /// Decimal digits of `pid` in `buf` (gh#157): formatting without allocation
-/// for the post-fork hook. `buf` holds 16 bytes (an i32 pid is \u{2264} 10 digits).
+/// for the post-fork hook. `buf` holds 16 bytes (an i32 pid is ≤ 10 digits).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn pid_digits(pid: i32, buf: &mut [u8; 16]) -> &[u8] {
     let mut n = u64::from(pid.max(0) as u32);
@@ -671,6 +671,71 @@ fn pid_digits(pid: i32, buf: &mut [u8; 16]) -> &[u8] {
         n /= 10;
     }
     &buf[i..]
+}
+
+/// Directory holding shell crash markers (gh#158): `<base>/.shell-markers`,
+/// one `<idempotency_key>.json` per completed shell effect. `base` is the
+/// executor's workspace base (per-run roots are `<base>/<run_id>`).
+pub(crate) fn shell_markers_dir(base: &Path) -> PathBuf {
+    base.join(".shell-markers")
+}
+
+/// The marker path for one effect, or `None` for a key that cannot be a
+/// filename component (empty, `..`, path separators) — such a key simply
+/// gets no marker (resume pauses, the pre-marker behavior). Structural
+/// keys are sha256 hex, so the guard never fires in practice.
+pub(crate) fn shell_marker_path(markers_dir: &Path, idempotency_key: &str) -> Option<PathBuf> {
+    if idempotency_key.is_empty()
+        || idempotency_key.contains(['/', '\\'])
+        || idempotency_key.contains("..")
+    {
+        return None;
+    }
+    Some(markers_dir.join(format!("{idempotency_key}.json")))
+}
+
+/// Crash reconciler for `shell` effects (gh#158): the marker the tool
+/// wrote under the journaled idempotency key is the proof the command
+/// completed. Present + well-formed ⇒ `Confirmed(marker outcome)` (the
+/// executor redacts + journals it like a live result — see
+/// `reconcile_in_doubt`); absent/corrupt ⇒ `Indeterminate` (pause loud,
+/// never guess, never blind re-run). Register it under `"shell"` next to
+/// the workspace base: `.with_provider("shell", Arc::new(ShellReconciler::new(base)))`.
+/// Without registration, shell resumes keep today's pause behavior.
+pub struct ShellReconciler {
+    markers_dir: PathBuf,
+}
+
+impl ShellReconciler {
+    pub fn new(base: &Path) -> Self {
+        Self {
+            markers_dir: shell_markers_dir(base),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl orchestrator_core::ReconcileProvider for ShellReconciler {
+    async fn reconcile(
+        &self,
+        idempotency_key: &str,
+        _args: &serde_json::Value,
+    ) -> Result<orchestrator_core::ReconcileOutcome, OrchestratorError> {
+        let Some(path) = shell_marker_path(&self.markers_dir, idempotency_key) else {
+            return Ok(orchestrator_core::ReconcileOutcome::Indeterminate);
+        };
+        let Ok(body) = std::fs::read_to_string(&path) else {
+            return Ok(orchestrator_core::ReconcileOutcome::Indeterminate);
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+            return Ok(orchestrator_core::ReconcileOutcome::Indeterminate);
+        };
+        if !v.is_object() || v.get("exit_code").is_none() {
+            return Ok(orchestrator_core::ReconcileOutcome::Indeterminate);
+        }
+        let _ = std::fs::remove_file(&path); // consumed
+        Ok(orchestrator_core::ReconcileOutcome::Confirmed(v))
+    }
 }
 
 /// macOS `sandbox-exec` backend: fs writes confined to the workspace subpath, network per policy.
@@ -847,7 +912,7 @@ fn probe_cgroup_root(root: &Path) -> bool {
 
 /// Create this run's cgroup leaf under `root` with `memory.max` set from
 /// the grant's `mem_bytes` (gh#157). CPU deliberately stays RLIMIT_CPU:
-/// `cpu.max` is a *rate* (us per period) while `cpu_ms` is a *total* \u{2014}
+/// `cpu.max` is a *rate* (us per period) while `cpu_ms` is a *total* —
 /// the rlimit enforces the total exactly.
 #[cfg(target_os = "linux")]
 fn setup_cgroup_leaf(root: &Path, mem_bytes: u64) -> std::io::Result<CgroupLeaf> {
@@ -867,8 +932,8 @@ fn setup_cgroup_leaf(root: &Path, mem_bytes: u64) -> std::io::Result<CgroupLeaf>
 }
 
 /// Tear down a run's cgroup leaf (gh#157): `cgroup.kill` terminates every
-/// remaining member \u{2014} including setsid escapees the process-group kill
-/// cannot reach \u{2014} then the empty leaf rmdirs. Best-effort: a leaf that
+/// remaining member — including setsid escapees the process-group kill
+/// cannot reach — then the empty leaf rmdirs. Best-effort: a leaf that
 /// will not rmdir is a leaked kernel directory, not a correctness issue
 /// for the run that already ended.
 #[cfg(target_os = "linux")]
@@ -884,7 +949,7 @@ fn teardown_cgroup_leaf(dir: &Path) {
 
 /// Join the child's own cgroup leaf (gh#157): write our pid to
 /// `cgroup.procs`. Syscalls only (open/write/close, stack-buffer digits)
-/// \u{2014} safe in the post-fork hook. Errno-only failures, like the rest of
+/// — safe in the post-fork hook. Errno-only failures, like the rest of
 /// the hook, so a failed join surfaces as a fail-closed spawn refuse.
 #[cfg(target_os = "linux")]
 fn join_cgroup_self(procs: &std::ffi::CString) -> std::io::Result<()> {
@@ -944,8 +1009,8 @@ impl Sandbox for LinuxSandbox {
         // already baked into the env.
         let prove_net = proxy_port.is_some();
         // gh#157 cgroup memory accounting: only when the grant carries a
-        // mem cap. Explicit env root unwritable \u{21d2} refuse loud; no
-        // delegation anywhere \u{21d2} rlimits-only fallback (totals still
+        // mem cap. Explicit env root unwritable ⇒ refuse loud; no
+        // delegation anywhere ⇒ rlimits-only fallback (totals still
         // enforced; the cgroup adds real RSS accounting + cgroup.kill
         // containment for setsid escapees).
         let (cgroup_dir, cgroup_procs): (Option<PathBuf>, Option<std::ffi::CString>) =
@@ -1463,8 +1528,8 @@ mod tests {
 
     #[tokio::test]
     async fn shell_marker_roundtrip_confirms_and_consumes() {
-        // gh#158: marker present \u{21d2} Confirmed(marker value), file consumed;
-        // a second reconcile finds nothing \u{21d2} Indeterminate (never guess).
+        // gh#158: marker present ⇒ Confirmed(marker value), file consumed;
+        // a second reconcile finds nothing ⇒ Indeterminate (never guess).
         use orchestrator_core::{ReconcileOutcome, ReconcileProvider as _};
         let base = tempfile::tempdir().unwrap();
         let dir = base.path().join(".shell-markers");
@@ -1489,7 +1554,7 @@ mod tests {
     #[tokio::test]
     async fn shell_marker_absent_or_corrupt_is_indeterminate() {
         // gh#158: no marker, corrupt marker, and traversal-ish keys all
-        // resolve to Indeterminate \u{2014} the executor pauses loud rather than guess.
+        // resolve to Indeterminate — the executor pauses loud rather than guess.
         use orchestrator_core::{ReconcileOutcome, ReconcileProvider as _};
         let base = tempfile::tempdir().unwrap();
         let rec = ShellReconciler::new(base.path());

@@ -13063,7 +13063,7 @@ async fn resume_in_doubt_shell(
 }
 
 /// gh#158 e2e: crash between EffectIntent and EffectRecorded; the marker
-/// the live tool wrote confirms on resume \u{2014} sandbox NOT re-spawned, outcome
+/// the live tool wrote confirms on resume — sandbox NOT re-spawned, outcome
 /// journaled from the marker.
 #[tokio::test]
 async fn shell_crash_resume_confirms_from_marker_without_respawning() {
@@ -13093,8 +13093,8 @@ async fn shell_crash_resume_confirms_from_marker_without_respawning() {
     assert!(!marker.exists(), "confirmed marker is consumed");
 }
 
-/// gh#158 contrast: same crash with the marker deleted \u{21d2} Indeterminate
-/// \u{21d2} pause loud (R3), never a blind re-run.
+/// gh#158 contrast: same crash with the marker deleted ⇒ Indeterminate
+/// ⇒ pause loud (R3), never a blind re-run.
 #[tokio::test]
 async fn shell_crash_resume_without_marker_pauses_loud() {
     let base = tempfile::tempdir().unwrap();
@@ -13109,7 +13109,7 @@ async fn shell_crash_resume_without_marker_pauses_loud() {
     let (out, _events) = resume_in_doubt_shell(journal, run, base.path(), spawns.clone()).await;
     assert!(
         out.paused.is_some(),
-        "no marker \u{21d2} Indeterminate \u{21d2} pause loud: {out:?}"
+        "no marker ⇒ Indeterminate ⇒ pause loud: {out:?}"
     );
     assert_eq!(spawns.load(Ordering::SeqCst), 1, "never blind-re-runs");
 }

@@ -798,6 +798,43 @@ impl Tool for FsReadTool {
 /// `{ "argv": ["cmd","arg",...], "stdin"?: "..." }`. Requires a wired sandbox (`ctx.sandbox`);
 /// refuses loud otherwise (fail-closed — never an unconfined run). A cap-kill / nonzero exit is
 /// surfaced IN the result (a normal Ok Value the model reacts to), not a node failure.
+/// Best-effort crash-marker write for `shell` (gh#158): the outcome lands
+/// at `<base>/.shell-markers/<idempotency_key>.json` (0600, temp+rename so
+/// a crash mid-write leaves no partial marker). `base` is the workspace
+/// root's parent (per-run roots are `<base>/<run_id>`). Every failure is
+/// swallowed by design: absence degrades resume to the pre-marker pause,
+/// which is safe; erroring here would fail a command that already ran.
+/// The marker holds the pre-redaction outcome in the per-run workspace
+/// tree (same exposure class as the command's own file outputs); the
+/// executor redacts again when it journals the confirmed value.
+fn write_shell_marker(ctx: &ToolContext, result: &serde_json::Value) {
+    let Some(ws) = ctx.workspace_root.as_ref() else {
+        return;
+    };
+    let Some(base) = ws.parent() else { return };
+    let markers = crate::agent::sandbox::shell_markers_dir(base);
+    let Some(path) = crate::agent::sandbox::shell_marker_path(&markers, &ctx.idempotency_key)
+    else {
+        return;
+    };
+    if std::fs::create_dir_all(&markers).is_err() {
+        return;
+    }
+    let Ok(body) = serde_json::to_string(result) else {
+        return;
+    };
+    let tmp = markers.join(format!(".tmp-{}", ctx.idempotency_key));
+    if std::fs::write(&tmp, body).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    let _ = std::fs::rename(&tmp, &path);
+}
+
 pub struct ShellTool;
 
 impl Tool for ShellTool {
@@ -890,13 +927,21 @@ impl Tool for ShellTool {
             crate::agent::sandbox::KillReason::Mem => "mem".to_string(),
             crate::agent::sandbox::KillReason::Signal(s) => format!("signal:{s}"),
         });
-        Ok(serde_json::json!({
+        let result = serde_json::json!({
             "exit_code": out.exit_code,
             "stdout": out.stdout,
             "stderr": out.stderr,
             "killed": killed,
             "output_truncated": out.output_truncated,
-        }))
+        });
+        // gh#158 crash marker (best-effort): persist the outcome under the
+        // journaled idempotency key BEFORE returning, so an in-doubt resume
+        // (crash between EffectIntent and EffectRecorded) confirms from the
+        // marker instead of re-running or pausing. A failed write degrades
+        // to the pre-marker pause — never a failed command (the side effect
+        // already happened).
+        write_shell_marker(ctx, &result);
+        Ok(result)
     }
 }
 
