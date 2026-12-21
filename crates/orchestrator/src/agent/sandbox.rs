@@ -1038,6 +1038,38 @@ mod tests {
     }
 
     #[test]
+    fn output_cap_truncates_stdout_and_flags_it() {
+        // gh#157: captured output is bounded by ResourceCaps::output_bytes.
+        // The child keeps draining past the cap (no pipe deadlock — it
+        // exits 0) and the outcome flags that truncation happened.
+        let mut c = caps(Some(5000), None);
+        c.output_bytes = Some(1024);
+        let out = spawn_capped(
+            &argv(&["sh", "-c", "head -c 100000 /dev/zero | tr '\\0' x"]),
+            &c,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, Some(0), "capped child deadlocked: {out:?}");
+        assert_eq!(out.killed, None, "capped child must not be killed: {out:?}");
+        assert!(
+            out.stdout.len() <= 1024,
+            "stdout escaped the cap: {} bytes",
+            out.stdout.len()
+        );
+        assert!(out.output_truncated, "truncation must be flagged: {out:?}");
+    }
+
+    #[test]
+    fn output_under_the_cap_is_not_flagged() {
+        let mut c = caps(Some(5000), None);
+        c.output_bytes = Some(1024);
+        let out = spawn_capped(&argv(&["echo", "hi"]), &c, None).unwrap();
+        assert_eq!(out.stdout, "hi\n");
+        assert!(!out.output_truncated, "under-cap output flagged: {out:?}");
+    }
+
+    #[test]
     fn normal_run_captures_stdout_and_exit_zero() {
         let out = spawn_capped(
             &argv(&["sh", "-c", "echo hi"]),
