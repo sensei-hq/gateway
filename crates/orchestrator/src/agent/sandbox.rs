@@ -1352,6 +1352,95 @@ mod tests {
     /// failure can only be Seatbelt, never conn-refused.
     #[cfg(target_os = "macos")]
     #[test]
+    fn macos_denies_read_outside_the_workspace() {
+        // gh#157 read-confinement: a file outside the workspace (and outside
+        // the system prefixes a binary needs to start) must not be readable
+        // by the confined command — broad file-read* is gone.
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().canonicalize().unwrap().join("secret.txt");
+        std::fs::write(&secret, "topsecret").unwrap();
+        let a = argv(&["sh", "-c", &format!("cat {}", secret.display())]);
+        let out = MacosSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(5000), None),
+                network: &orchestrator_core::NetworkPolicy::Deny,
+                stdin: None,
+            })
+            .unwrap();
+        assert!(
+            !out.stdout.contains("topsecret"),
+            "read escaped the workspace (read-confinement is broken): {out:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_allows_reads_the_command_needs_to_start_and_work() {
+        // Contrast (non-vacuous): in-workspace reads and the system prefixes
+        // startup depends on (/bin/sh itself, dyld under /usr + /System)
+        // still work under read-confinement.
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        std::fs::write(root.join("inside.txt"), "from-workspace").unwrap();
+        let a = argv(&[
+            "sh",
+            "-c",
+            &format!(
+                "cat {}/inside.txt; test -r /bin/sh && echo sys-ok",
+                root.display()
+            ),
+        ]);
+        let out = MacosSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(5000), None),
+                network: &orchestrator_core::NetworkPolicy::Deny,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(out.exit_code, Some(0), "confined command failed: {out:?}");
+        assert!(out.stdout.contains("from-workspace"), "{out:?}");
+        assert!(out.stdout.contains("sys-ok"), "{out:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_allows_executing_a_binary_outside_the_system_prefixes() {
+        // The argv0 carve-out: a tool installed outside the system prefixes
+        // (e.g. ~/.cargo/bin) still runs — its own file is readable, its
+        // libraries come from /usr.
+        let outside = tempfile::tempdir().unwrap();
+        let bin = outside.path().canonicalize().unwrap().join("echo-script");
+        // A script, not a copied Mach-O: macOS SIGKILLs copies of system
+        // binaries (sealed signatures), scripts run. The carve-out under
+        // test is the read of the argv0 file itself either way.
+        std::fs::write(&bin, "#!/bin/sh\necho carveout\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let a = vec![bin.to_string_lossy().into_owned()];
+        let out = MacosSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(5000), None),
+                network: &orchestrator_core::NetworkPolicy::Deny,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(out.stdout, "carveout\n", "argv0 carve-out failed: {out:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn macos_network_deny_blocks_a_live_socket_that_any_allows() {
         use std::net::TcpListener;
         // A real listener the sandboxed probe can actually reach (no accept() needed — the kernel
@@ -1606,6 +1695,92 @@ mod tests {
     /// actual `TcpListener` (unsandboxed) and run the SAME connect under `Any` (positive control →
     /// must connect) and `Deny` (must be blocked). Because the port IS listening, a Deny failure can
     /// only be the seccomp `socket(AF_INET)->EPERM`, never connection-refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_denies_read_outside_the_workspace() {
+        // gh#157 read-confinement (landlock parity with the macOS profile):
+        // a file outside the workspace and the system prefixes must not be
+        // readable by the confined command.
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().canonicalize().unwrap().join("secret.txt");
+        std::fs::write(&secret, "topsecret").unwrap();
+        let a = argv(&["sh", "-c", &format!("cat {}", secret.display())]);
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(5000), None),
+                network: &orchestrator_core::NetworkPolicy::Deny,
+                stdin: None,
+            })
+            .unwrap();
+        assert!(
+            !out.stdout.contains("topsecret"),
+            "read escaped the workspace (read-confinement is broken): {out:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_allows_reads_the_command_needs_to_start_and_work() {
+        // Contrast (non-vacuous): in-workspace reads and the system prefixes
+        // startup depends on (/bin/sh, ld.so + libs under /lib, /usr) work.
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        std::fs::write(root.join("inside.txt"), "from-workspace").unwrap();
+        let a = argv(&[
+            "sh",
+            "-c",
+            &format!(
+                "cat {}/inside.txt; test -r /bin/sh && echo sys-ok",
+                root.display()
+            ),
+        ]);
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(5000), None),
+                network: &orchestrator_core::NetworkPolicy::Deny,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(out.exit_code, Some(0), "confined command failed: {out:?}");
+        assert!(out.stdout.contains("from-workspace"), "{out:?}");
+        assert!(out.stdout.contains("sys-ok"), "{out:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_allows_executing_a_binary_outside_the_system_prefixes() {
+        // The argv0 carve-out, landlock parity with macOS.
+        let outside = tempfile::tempdir().unwrap();
+        let bin = outside.path().canonicalize().unwrap().join("echo-script");
+        // A script, not a copied Mach-O: macOS SIGKILLs copies of system
+        // binaries (sealed signatures), scripts run. The carve-out under
+        // test is the read of the argv0 file itself either way.
+        std::fs::write(&bin, "#!/bin/sh\necho carveout\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let a = vec![bin.to_string_lossy().into_owned()];
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(5000), None),
+                network: &orchestrator_core::NetworkPolicy::Deny,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(out.stdout, "carveout\n", "argv0 carve-out failed: {out:?}");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_network_deny_blocks_a_live_socket_that_any_allows() {
