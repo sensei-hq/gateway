@@ -94,7 +94,7 @@ pub(crate) fn spawn_capped(
     caps: &ResourceCaps,
     stdin: Option<&str>,
 ) -> Result<CapOutcome, OrchestratorError> {
-    spawn_capped_with(argv, caps, stdin, None, &[])
+    spawn_capped_with(argv, caps, stdin, None, &[], None)
 }
 
 /// Like `spawn_capped`, but runs `extra_pre_exec` (if any) in the child AFTER the rlimits and
@@ -107,6 +107,7 @@ pub(crate) fn spawn_capped_with(
     stdin: Option<&str>,
     mut extra_pre_exec: Option<Box<dyn FnMut() -> std::io::Result<()> + Send + Sync>>,
     extra_env: &[(String, String)],
+    cwd: Option<&Path>,
 ) -> Result<CapOutcome, OrchestratorError> {
     let (cmd0, rest) = argv.split_first().ok_or_else(|| OrchestratorError::Tool {
         tool: "sandbox".into(),
@@ -134,6 +135,9 @@ pub(crate) fn spawn_capped_with(
     }
     for (k, v) in extra_env {
         command.env(k, v);
+    }
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
     }
 
     // `.max(1)`: a `Some(0)` cap must not become RLIMIT_CPU=0 (an instant SIGXCPU on start).
@@ -595,6 +599,32 @@ fn relay(client: TcpStream, upstream: TcpStream) {
     let _ = h.join();
 }
 
+/// Resolve argv[0] to the absolute file it would exec, for the read
+/// carve-out (gh#157): an absolute path as-is; a relative path against the
+/// daemon cwd; a bare name via PATH (first hit). `None` when unresolvable
+/// (missing file) — the spawn then fails on its own. Canonicalized so
+/// Seatbelt/landlock path matching sees the real path.
+fn resolve_argv0(argv0: &str) -> Option<PathBuf> {
+    let p = Path::new(argv0);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else if argv0.contains('/') {
+        std::env::current_dir().ok()?.join(p)
+    } else {
+        let path_var = std::env::var_os("PATH")?;
+        let mut found = None;
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(argv0);
+            if cand.is_file() {
+                found = Some(cand);
+                break;
+            }
+        }
+        found?
+    };
+    std::fs::canonicalize(abs).ok()
+}
+
 /// macOS `sandbox-exec` backend: fs writes confined to the workspace subpath, network per policy.
 #[cfg(target_os = "macos")]
 pub struct MacosSandbox;
@@ -617,7 +647,22 @@ impl Sandbox for MacosSandbox {
                 message: "workspace path contains characters unsafe for a sandbox profile".into(),
             });
         }
-        let profile = macos_profile(spec.workspace, spec.network);
+        // gh#157 read carve-out: the argv0 file itself stays readable even
+        // outside the profile's system prefixes (e.g. ~/.cargo/bin/cargo).
+        // Same metacharacter refusal as the workspace path above.
+        let argv0 = spec.argv.first().and_then(|a0| resolve_argv0(a0));
+        if let Some(a0) = &argv0 {
+            match a0.to_str() {
+                Some(s) if !s.contains(['"', '\\', '\n']) => {}
+                _ => {
+                    return Err(OrchestratorError::Tool {
+                        tool: "sandbox".into(),
+                        message: "argv0 path is unsafe for a sandbox profile".into(),
+                    });
+                }
+            }
+        }
+        let profile = macos_profile(spec.workspace, spec.network, argv0.as_deref());
         let mut wrapped = Vec::with_capacity(spec.argv.len() + 3);
         wrapped.push("sandbox-exec".to_string());
         wrapped.push("-p".to_string());
@@ -633,20 +678,74 @@ impl Sandbox for MacosSandbox {
             NetworkPolicy::Hosts(hosts) => {
                 let proxy = EgressProxy::start(hosts.clone())?;
                 let env = proxy_env(proxy.port());
-                let out = spawn_capped_with(&wrapped, spec.caps, spec.stdin, None, &env);
+                let out = spawn_capped_with(
+                    &wrapped,
+                    spec.caps,
+                    spec.stdin,
+                    None,
+                    &env,
+                    Some(spec.workspace),
+                );
                 drop(proxy); // shut the proxy down once the child has exited
                 out
             }
-            _ => spawn_capped(&wrapped, spec.caps, spec.stdin),
+            _ => spawn_capped_with(
+                &wrapped,
+                spec.caps,
+                spec.stdin,
+                None,
+                &[],
+                Some(spec.workspace),
+            ),
         }
     }
 }
 
-/// Build a Seatbelt profile: deny by default, allow exec + broad READ (a binary needs it to
-/// start), confine WRITES to the workspace subpath, deny network unless the policy allows it.
+/// Build a Seatbelt profile: deny by default, allow exec, confine READS
+/// (gh#157) to the workspace and the system prefixes a binary needs to
+/// start plus the argv0 file, confine WRITES to the workspace subpath,
+/// deny network unless the policy allows it.
 #[cfg(target_os = "macos")]
-fn macos_profile(workspace: &Path, network: &NetworkPolicy) -> String {
+fn macos_profile(workspace: &Path, network: &NetworkPolicy, argv0: Option<&Path>) -> String {
     let ws = workspace.display();
+    // gh#157 read-confinement: dyld + libraries live under /usr and /System
+    // (/bin is a firmlink into the Data volume under /System); /etc and its
+    // /private/etc symlink target carry resolver/passwd/localtime; /dev for
+    // device reads. $HOME, /tmp and other workspaces are unreadable. The
+    // argv0 literal covers tools installed outside the prefixes.
+    // The developer_dir literals cover xcode-select shim resolution
+    // (/usr/bin/python3 &c read /var/select/developer_dir to find the real
+    // tool — system tooling infrastructure, not user data); the metadata
+    // literals cover component traversal (stat checks every component;
+    // `file-read-metadata /var` is denied otherwise).
+    let mut reads = format!(
+        // The literal "/" is load-bearing: dyld reads/stats the root path
+        // itself during startup, and deny-default without a rule for it
+        // aborts every confined binary in dyld (found by bisecting the
+        // profile against /bin/echo; no prefix rule substitutes).
+        "(allow file-read* (literal \"/\"))\n\
+         (allow file-read* (subpath \"{ws}\"))\n\
+         (allow file-read* (subpath \"/usr\"))\n\
+         (allow file-read* (subpath \"/System\"))\n\
+         (allow file-read* (subpath \"/Library\"))\n\
+         (allow file-read* (subpath \"/bin\"))\n\
+         (allow file-read* (subpath \"/sbin\"))\n\
+         (allow file-read* (subpath \"/etc\"))\n\
+         (allow file-read* (subpath \"/private/etc\"))\n\
+         (allow file-read* (subpath \"/dev\"))\n\
+         (allow file-read-metadata (literal \"/var\"))\n\
+         (allow file-read-metadata (literal \"/var/select\"))\n\
+         (allow file-read-metadata (literal \"/private/var\"))\n\
+         (allow file-read-metadata (literal \"/private/var/select\"))\n\
+         (allow file-read* (literal \"/private/var/select/developer_dir\"))\n\
+         (allow file-read* (literal \"/var/select/developer_dir\"))\n"
+    );
+    if let Some(a0) = argv0 {
+        reads.push_str(&format!(
+            "(allow file-read* (literal \"{}\"))\n",
+            a0.display()
+        ));
+    }
     let net = match network {
         // `Hosts(_)` is allow-ALL at the Seatbelt layer (proxy steering only): Seatbelt cannot
         // filter network by destination host/port, so a child that ignores the proxy env and
@@ -658,7 +757,7 @@ fn macos_profile(workspace: &Path, network: &NetworkPolicy) -> String {
     };
     format!(
         "(version 1)\n(deny default)\n(allow process-fork)\n(allow process-exec*)\n\
-         (allow file-read*)\n(allow file-write* (subpath \"{ws}\"))\n\
+         {reads}(allow file-write* (subpath \"{ws}\"))\n\
          (allow file-write-data (literal \"/dev/null\") (literal \"/dev/stdout\") (literal \"/dev/stderr\"))\n\
          {net}\n"
     )
@@ -687,7 +786,12 @@ impl Sandbox for LinuxSandbox {
         // BUILD the confinement in the PARENT (the landlock ruleset + seccomp BPF program allocate).
         // Refuse-loud if the fs-confinement can't be built (e.g. an unopenable workspace) — never an
         // unconfined run.
-        let mut ruleset = Some(build_landlock_ruleset(spec.workspace, proxy_port)?);
+        let argv0 = spec.argv.first().and_then(|a0| resolve_argv0(a0));
+        let mut ruleset = Some(build_landlock_ruleset(
+            spec.workspace,
+            proxy_port,
+            argv0.as_deref(),
+        )?);
         // Egress control is a seccomp filter, built in the PARENT (it allocates); refuse-loud if the
         // build fails. `Deny` denies `socket(AF_INET|AF_INET6)` (EPERM); `Hosts` denies non-TCP IP
         // sockets + AF_PACKET + io_uring (TCP stays open for the proxy; landlock restricts the
@@ -744,13 +848,21 @@ impl Sandbox for LinuxSandbox {
             }
             Ok(())
         });
-        let out = spawn_capped_with(spec.argv, spec.caps, spec.stdin, Some(hook), &env);
+        let out = spawn_capped_with(
+            spec.argv,
+            spec.caps,
+            spec.stdin,
+            Some(hook),
+            &env,
+            Some(spec.workspace),
+        );
         drop(proxy); // shut the proxy down once the child has exited
         out
     }
 }
 
-/// Build a landlock ruleset: broad READ+execute on `/` (a binary must start + read shared libs),
+/// Build a landlock ruleset: confined READ+execute on the system prefixes (gh#157; a binary
+/// must start + read shared libs),
 /// WRITE (+create/remove/make-* + TRUNCATE/REFER/IOCTL_DEV) confined to the canonical `workspace`
 /// subpath, plus a WriteFile+Truncate carve-out for safe pseudo-devices (`/dev/null` &c) so common
 /// redirects work. Handles the ABI V5 access set (`CompatLevel::BestEffort` degrades gracefully on
@@ -772,6 +884,7 @@ impl Sandbox for LinuxSandbox {
 fn build_landlock_ruleset(
     workspace: &std::path::Path,
     proxy_port: Option<u16>,
+    argv0: Option<&std::path::Path>,
 ) -> Result<landlock::RulesetCreated, OrchestratorError> {
     use landlock::{
         ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, PathBeneath, PathFd,
@@ -821,11 +934,21 @@ fn build_landlock_ruleset(
     } else {
         builder
     };
+    // gh#157 read-confinement (parity with the Seatbelt profile): READ
+    // (+execute) only on the system prefixes a binary needs to start —
+    // ld.so + libraries under /lib*, /usr; resolver config under /etc;
+    // devices under /dev. Filtered to paths that exist so merged-/usr
+    // layouts still build. /proc is deliberately absent: a ruleset built
+    // in the parent cannot name the child's /proc/self, and programs
+    // degrade without it.
+    let read_dirs: Vec<&str> = ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/dev"]
+        .into_iter()
+        .filter(|p| std::path::Path::new(p).exists())
+        .collect();
     let ruleset = builder
         .create()
         .map_err(|e| mk(e.to_string()))?
-        // Broad READ+execute on `/` so the binary + its shared libs load.
-        .add_rules(path_beneath_rules(["/"], AccessFs::from_read(abi)))
+        .add_rules(path_beneath_rules(read_dirs, AccessFs::from_read(abi)))
         .map_err(|e| mk(e.to_string()))?
         // WRITE (+create/remove/make-*) confined to the workspace subpath (fd opened above so an
         // unopenable workspace already refused-loud). `from_all` is the same access
@@ -854,6 +977,19 @@ fn build_landlock_ruleset(
             .map_err(|e| mk(e.to_string()))?
     } else {
         ruleset
+    };
+    // gh#157 argv0 carve-out (parity with macOS): the executable file
+    // itself stays readable/executable outside the system prefixes
+    // (e.g. ~/.cargo/bin/cargo). Unresolvable argv0 gets no carve-out
+    // (the spawn fails on its own).
+    let ruleset = match argv0 {
+        Some(p) => {
+            let fd = PathFd::new(p).map_err(|e| mk(format!("open argv0: {e}")))?;
+            ruleset
+                .add_rule(PathBeneath::new(fd, AccessFs::from_read(abi)))
+                .map_err(|e| mk(e.to_string()))?
+        }
+        None => ruleset,
     };
     Ok(ruleset)
 }
