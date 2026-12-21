@@ -1246,6 +1246,47 @@ mod tests {
     }
 
     #[test]
+    fn cgroup_root_explicit_unwritable_refuses() {
+        // gh#157: an operator-configured delegation root that is not
+        // writable refuses loud — silently falling back would account less
+        // than the configuration promised.
+        let r = pick_cgroup_root(Some(std::ffi::OsStr::new("/nope")), &|_| false);
+        match r {
+            Err(m) => assert!(m.contains("SENSEI_SANDBOX_CGROUP_ROOT"), "{m}"),
+            other => panic!("explicit unwritable root must refuse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cgroup_root_explicit_writable_wins_over_default() {
+        let r = pick_cgroup_root(Some(std::ffi::OsStr::new("/delegated")), &|root| {
+            root == std::path::Path::new("/delegated")
+        })
+        .unwrap();
+        assert_eq!(r, Some(std::path::PathBuf::from("/delegated")));
+    }
+
+    #[test]
+    fn cgroup_root_default_probe_decides() {
+        // gh#157: no explicit root → the well-known v2 root iff a probe
+        // leaf can be created there; probe miss ⇒ None (rlimits fallback).
+        let hit =
+            pick_cgroup_root(None, &|root| root == std::path::Path::new("/sys/fs/cgroup")).unwrap();
+        assert_eq!(hit, Some(std::path::PathBuf::from("/sys/fs/cgroup")));
+        let miss = pick_cgroup_root(None, &|_| false).unwrap();
+        assert_eq!(miss, None);
+    }
+
+    #[test]
+    fn pid_digits_formats_decimal() {
+        let mut buf = [0u8; 16];
+        assert_eq!(pid_digits(0, &mut buf), b"0");
+        assert_eq!(pid_digits(7, &mut buf), b"7");
+        assert_eq!(pid_digits(12345, &mut buf), b"12345");
+        assert_eq!(pid_digits(i32::MAX, &mut buf), b"2147483647");
+    }
+
+    #[test]
     fn normal_run_captures_stdout_and_exit_zero() {
         let out = spawn_capped(
             &argv(&["sh", "-c", "echo hi"]),
@@ -1988,6 +2029,78 @@ mod tests {
             })
             .unwrap();
         assert_eq!(out.stdout, "carveout\n", "argv0 carve-out failed: {out:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_runs_with_a_mem_cap_without_cgroup_delegation() {
+        // gh#157 fallback half (environment-independent): with no delegated
+        // cgroup root the run proceeds on rlimits and succeeds; delegation
+        // (when present) only changes the accounting mechanism.
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let a = argv(&["sh", "-c", "echo ok"]);
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(5000), Some(64 * 1024 * 1024)),
+                network: &orchestrator_core::NetworkPolicy::Any,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(out.exit_code, Some(0), "mem-capped run failed: {out:?}");
+        assert_eq!(out.stdout, "ok\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_cgroup_memory_cap_kills_a_hog_when_delegated() {
+        // gh#157 enforce half: with a delegated writable cgroup-v2 root, a
+        // 256MiB hog under a 64MiB memory.max must not succeed (real RSS
+        // accounting; RLIMIT_AS bounds virtual size only), while the same
+        // hog uncapped succeeds. AC6-style environment gate: where no
+        // delegation exists this half cannot trigger and the test returns
+        // early — the pick/probe logic is covered unconditionally above.
+        let Some(_root) = pick_cgroup_root(None, &probe_cgroup_root)
+            .expect("probe must not refuse without an explicit root")
+        else {
+            return;
+        };
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let hog = argv(&[
+            "python3",
+            "-c",
+            "x = bytearray(256 * 1024 * 1024); print(len(x))",
+        ]);
+        let capped = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &hog,
+                workspace: &root,
+                caps: &caps(Some(20000), Some(64 * 1024 * 1024)),
+                network: &orchestrator_core::NetworkPolicy::Any,
+                stdin: None,
+            })
+            .unwrap();
+        assert!(
+            capped.exit_code != Some(0),
+            "hog under memory.max must not succeed: {capped:?}"
+        );
+        let free = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &hog,
+                workspace: &root,
+                caps: &caps(Some(20000), None),
+                network: &orchestrator_core::NetworkPolicy::Any,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            free.exit_code,
+            Some(0),
+            "hog without a cap must succeed: {free:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]
