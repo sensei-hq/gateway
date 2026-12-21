@@ -608,6 +608,17 @@ mod tests {
     }
 
     #[test]
+    fn router_config_plane_defaults_to_cloud_and_parses_local() {
+        // gh#237: configs authored before the field parse unchanged (Cloud);
+        // an on-device router declares itself Local (snake_case wire form).
+        let absent: RouterConfig = serde_json::from_str(r#"{"url":"https://x"}"#).unwrap();
+        assert_eq!(absent.plane, Plane::Cloud);
+        let local: RouterConfig =
+            serde_json::from_str(r#"{"url":"https://x","plane":"local"}"#).unwrap();
+        assert_eq!(local.plane, Plane::Local);
+    }
+
+    #[test]
     fn router_config_serde_roundtrip() {
         let config = RouterConfig {
             adapter: None,

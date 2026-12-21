@@ -3107,6 +3107,35 @@ async fn a_split_plane_chain_records_per_step_location_in_one_trace() {
 }
 
 #[tokio::test]
+async fn a_direct_dispatch_records_the_routers_plane() {
+    use crate::types::config::Plane;
+    use crate::types::trace::ExecutionLocation;
+
+    // gh#237: no chain entry — the attempt location comes from the router's
+    // declared plane, so a direct call to an on-device router is not
+    // recorded as cloud.
+    let mut config = test_config_with_failing_and_noop();
+    config.routers.get_mut("noop").unwrap().plane = Plane::Local;
+    let cb = CircuitBreakerManager::new(CircuitBreakerConfig::default());
+    let gw = Gateway::new(config, AdapterRegistry::new(), cb);
+    register_noop(&gw).await;
+
+    let mut req = chat_request();
+    req.model = Some("noop".to_string());
+    req.router = Some("noop".to_string());
+    let response = gw.execute(&req).await.unwrap();
+    assert_eq!(response.attempts.len(), 1);
+    assert_eq!(
+        response.attempts[0].location,
+        Some(ExecutionLocation {
+            plane: Plane::Local,
+            region: None
+        }),
+        "direct dispatch records the router's declared plane"
+    );
+}
+
+#[tokio::test]
 async fn a_401_on_a_bearer_router_is_a_refresh_signal_not_a_lockout() {
     // gh#36: a 401 on a bearer-marked router surfaces as TokenExpired and
     // does NOT lock the model out — the consumer refreshes its bearer and

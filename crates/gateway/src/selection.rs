@@ -1016,6 +1016,74 @@ mod tests {
     }
 
     #[test]
+    fn tier1_direct_selection_uses_the_routers_plane() {
+        // gh#237: a direct (no-chain-entry) candidate takes the plane the
+        // router declares, not the Cloud default.
+        let mut config = test_config();
+        config.routers.get_mut("ollama").unwrap().plane = kernel::types::config::Plane::Local;
+        let cb = test_cb();
+        let cooldown = crate::gates::cooldown::ConnectionCooldownStore::new();
+        let lockout = crate::gates::lockout::ModelLockoutStore::new();
+        let svc = ModelSelectionService::new(&config, &cb, &cooldown, &lockout);
+
+        let result = svc.select(&SelectionCriteria {
+            capability: Capability::TextChat,
+            model: Some("gemma3:27b".to_string()),
+            router: Some("ollama".to_string()),
+            chain: None,
+            budget: None,
+            input_tokens: None,
+            input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
+            preferences: None,
+            caller_credentials: Default::default(),
+        });
+
+        let selected = result.selected.expect("direct candidate admitted");
+        assert_eq!(selected.plane, kernel::types::config::Plane::Local);
+    }
+
+    #[test]
+    fn tier2_chain_entry_plane_wins_over_the_routers_plane() {
+        // gh#237: a chain entry's own plane keeps precedence over the
+        // router's declared plane.
+        let mut config = test_config();
+        for router in config.routers.values_mut() {
+            router.plane = kernel::types::config::Plane::Local;
+        }
+        let cb = test_cb();
+        let cooldown = crate::gates::cooldown::ConnectionCooldownStore::new();
+        let lockout = crate::gates::lockout::ModelLockoutStore::new();
+        let svc = ModelSelectionService::new(&config, &cb, &cooldown, &lockout);
+
+        let result = svc.select_all(&SelectionCriteria {
+            capability: Capability::TextChat,
+            model: None,
+            router: None,
+            chain: Some("chat_chain".to_string()),
+            budget: None,
+            input_tokens: None,
+            input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
+            preferences: None,
+            caller_credentials: Default::default(),
+        });
+
+        assert_eq!(result.all_candidates.len(), 2);
+        assert_eq!(
+            result.all_candidates[0].plane,
+            kernel::types::config::Plane::Cloud,
+            "the chain entry's plane wins over every router's"
+        );
+    }
+
+    #[test]
     fn tier1_direct_unknown_router() {
         let config = test_config();
         let cb = test_cb();
