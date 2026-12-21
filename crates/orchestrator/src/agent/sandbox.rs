@@ -625,6 +625,54 @@ fn resolve_argv0(argv0: &str) -> Option<PathBuf> {
     std::fs::canonicalize(abs).ok()
 }
 
+/// Env override naming a delegated, writable cgroup-v2 root (gh#157).
+// Only the Linux backend calls these; the pure-logic tests run everywhere.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const CGROUP_ROOT_ENV: &str = "SENSEI_SANDBOX_CGROUP_ROOT";
+
+/// Pick the cgroup root for this run (gh#157): the explicit env root when
+/// set (unwritable \u{21d2} `Err` \u{2014} the operator asked for delegation, so refuse
+/// loud rather than silently account less), else `/sys/fs/cgroup` when
+/// `probe` can create a leaf there, else `None` (rlimits-only fallback:
+/// cpu/mem totals stay enforced by setrlimit; the cgroup adds real memory
+/// accounting on top). `probe` is injected so the choice is unit-testable.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pick_cgroup_root(
+    explicit: Option<&std::ffi::OsStr>,
+    probe: &dyn Fn(&Path) -> bool,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(root) = explicit {
+        let root = PathBuf::from(root);
+        if probe(&root) {
+            return Ok(Some(root));
+        }
+        return Err(format!(
+            "{CGROUP_ROOT_ENV}={} is not a writable cgroup root",
+            root.display()
+        ));
+    }
+    let default = PathBuf::from("/sys/fs/cgroup");
+    Ok(probe(&default).then_some(default))
+}
+
+/// Decimal digits of `pid` in `buf` (gh#157): formatting without allocation
+/// for the post-fork hook. `buf` holds 16 bytes (an i32 pid is \u{2264} 10 digits).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pid_digits(pid: i32, buf: &mut [u8; 16]) -> &[u8] {
+    let mut n = u64::from(pid.max(0) as u32);
+    let mut i = buf.len();
+    if n == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    }
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &buf[i..]
+}
+
 /// macOS `sandbox-exec` backend: fs writes confined to the workspace subpath, network per policy.
 #[cfg(target_os = "macos")]
 pub struct MacosSandbox;
@@ -769,6 +817,93 @@ fn macos_profile(workspace: &Path, network: &NetworkPolicy, argv0: Option<&Path>
 /// denied (landlock `ConnectTcp` restricted to the proxy port + a TCP-only seccomp filter).
 /// Unprivileged (landlock ≥ 5.13; the net rules need the landlock network ABI, proven at apply
 /// time by a self-test — see the child hook). Parity target: `MacosSandbox`.
+/// Per-run cgroup leaf (gh#157): `dir` under a delegated root with
+/// `memory.max` set; `procs` is the pre-built `cgroup.procs` CString the
+/// child hook writes its own pid to (syscalls only).
+#[cfg(target_os = "linux")]
+struct CgroupLeaf {
+    dir: PathBuf,
+    procs: std::ffi::CString,
+}
+
+#[cfg(target_os = "linux")]
+static CGROUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Probe whether `root` accepts a new cgroup leaf (gh#157): create +
+/// remove a throwaway leaf. Unwritable roots (the common container case)
+/// fail here and the run falls back to rlimits.
+#[cfg(target_os = "linux")]
+fn probe_cgroup_root(root: &Path) -> bool {
+    let seq = CGROUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe = root.join(format!("gwprobe-{}-{seq}", std::process::id()));
+    match std::fs::create_dir(&probe) {
+        Ok(()) => {
+            let _ = std::fs::remove_dir(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Create this run's cgroup leaf under `root` with `memory.max` set from
+/// the grant's `mem_bytes` (gh#157). CPU deliberately stays RLIMIT_CPU:
+/// `cpu.max` is a *rate* (us per period) while `cpu_ms` is a *total* \u{2014}
+/// the rlimit enforces the total exactly.
+#[cfg(target_os = "linux")]
+fn setup_cgroup_leaf(root: &Path, mem_bytes: u64) -> std::io::Result<CgroupLeaf> {
+    use std::os::unix::ffi::OsStrExt;
+    let seq = CGROUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = root.join(format!("gw-{}-{seq}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    if let Err(e) = std::fs::write(dir.join("memory.max"), mem_bytes.to_string()) {
+        let _ = std::fs::remove_dir(&dir);
+        return Err(e);
+    }
+    let procs =
+        std::ffi::CString::new(dir.join("cgroup.procs").as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "cgroup path contains NUL")
+        })?;
+    Ok(CgroupLeaf { dir, procs })
+}
+
+/// Tear down a run's cgroup leaf (gh#157): `cgroup.kill` terminates every
+/// remaining member \u{2014} including setsid escapees the process-group kill
+/// cannot reach \u{2014} then the empty leaf rmdirs. Best-effort: a leaf that
+/// will not rmdir is a leaked kernel directory, not a correctness issue
+/// for the run that already ended.
+#[cfg(target_os = "linux")]
+fn teardown_cgroup_leaf(dir: &Path) {
+    let _ = std::fs::write(dir.join("cgroup.kill"), "1");
+    for _ in 0..5 {
+        if std::fs::remove_dir(dir).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Join the child's own cgroup leaf (gh#157): write our pid to
+/// `cgroup.procs`. Syscalls only (open/write/close, stack-buffer digits)
+/// \u{2014} safe in the post-fork hook. Errno-only failures, like the rest of
+/// the hook, so a failed join surfaces as a fail-closed spawn refuse.
+#[cfg(target_os = "linux")]
+fn join_cgroup_self(procs: &std::ffi::CString) -> std::io::Result<()> {
+    let fd = unsafe { libc::open(procs.as_ptr(), libc::O_WRONLY) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let pid = unsafe { libc::getpid() };
+    let mut buf = [0u8; 16];
+    let digits = pid_digits(pid, &mut buf);
+    let written = unsafe { libc::write(fd, digits.as_ptr() as *const libc::c_void, digits.len()) };
+    let _ = unsafe { libc::close(fd) };
+    if written < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub struct LinuxSandbox;
 
@@ -808,6 +943,37 @@ impl Sandbox for LinuxSandbox {
         // proxy) — see `verify_connect_restricted`. The bool moves into the hook; the port is
         // already baked into the env.
         let prove_net = proxy_port.is_some();
+        // gh#157 cgroup memory accounting: only when the grant carries a
+        // mem cap. Explicit env root unwritable \u{21d2} refuse loud; no
+        // delegation anywhere \u{21d2} rlimits-only fallback (totals still
+        // enforced; the cgroup adds real RSS accounting + cgroup.kill
+        // containment for setsid escapees).
+        let (cgroup_dir, cgroup_procs): (Option<PathBuf>, Option<std::ffi::CString>) =
+            match spec.caps.mem_bytes {
+                None => (None, None),
+                Some(mem) => {
+                    let explicit = std::env::var_os(CGROUP_ROOT_ENV);
+                    match pick_cgroup_root(explicit.as_deref(), &probe_cgroup_root) {
+                        Err(m) => {
+                            return Err(OrchestratorError::Tool {
+                                tool: "sandbox".into(),
+                                message: m,
+                            });
+                        }
+                        Ok(None) => (None, None),
+                        Ok(Some(root)) => match setup_cgroup_leaf(&root, mem) {
+                            Ok(leaf) => (Some(leaf.dir.clone()), Some(leaf.procs)),
+                            Err(_) if explicit.is_some() => {
+                                return Err(OrchestratorError::Tool {
+                                    tool: "sandbox".into(),
+                                    message: "cgroup leaf setup failed".into(),
+                                });
+                            }
+                            Err(_) => (None, None),
+                        },
+                    }
+                }
+            };
         // APPLY in the CHILD via the extra pre_exec hook. The hook runs post-fork, before execve,
         // so it must be async-signal-safe: it issues syscalls ONLY (`restrict_self` +
         // `apply_filter`; the ruleset AND the BPF program were allocated in the parent) on the
@@ -817,6 +983,12 @@ impl Sandbox for LinuxSandbox {
         // child. The parent surfaces a failed hook as "spawn ... : Operation not permitted" (a
         // fail-closed refuse).
         let hook: Box<dyn FnMut() -> std::io::Result<()> + Send + Sync> = Box::new(move || {
+            // gh#157 cgroup join FIRST: after landlock restrict_self the
+            // write to cgroup.procs would be denied (writes are confined
+            // to the workspace). Syscalls only, like the rest of the hook.
+            if let Some(procs) = cgroup_procs.as_ref() {
+                join_cgroup_self(procs)?;
+            }
             // `let-else`, not `.expect()`: the FnMut runs once so `None` is unreachable, but never
             // panic post-fork.
             let Some(rs) = ruleset.take() else {
@@ -856,6 +1028,9 @@ impl Sandbox for LinuxSandbox {
             &env,
             Some(spec.workspace),
         );
+        if let Some(dir) = &cgroup_dir {
+            teardown_cgroup_leaf(dir);
+        }
         drop(proxy); // shut the proxy down once the child has exited
         out
     }
