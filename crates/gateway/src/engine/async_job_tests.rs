@@ -135,6 +135,7 @@ async fn gateway(provider_url: &str, chain: Chain) -> Gateway {
         "replicate".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: provider_url.to_string(),
             api_key_env: None,
             api_key: Some("operator-key".to_string()),
@@ -150,6 +151,7 @@ async fn gateway(provider_url: &str, chain: Chain) -> Gateway {
             "noop".to_string(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,

@@ -283,6 +283,7 @@ mod tests {
         let adapter = GrokAdapter::new().unwrap();
         let config = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://api.x.ai".to_string(),
             api_key_env: Some("XAI_API_KEY".to_string()),
             api_key: None,
@@ -325,6 +326,7 @@ mod tests {
 
         let config = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://api.x.ai".to_string(),
             api_key_env: Some("__NONEXISTENT_XAI_KEY_FOR_TEST__".to_string()),
             api_key: None,
@@ -365,6 +367,7 @@ mod tests {
     fn keyed_config() -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://127.0.0.1:9".into(),
             api_key_env: None,
             api_key: Some("test-key".into()),

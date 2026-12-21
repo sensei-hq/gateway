@@ -1672,6 +1672,7 @@ mod min_window_tests {
             "r".into(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "http://x".into(),
                 api_key_env: None,
                 api_key: None,

@@ -404,6 +404,7 @@ mod tests {
     fn router(enabled: bool) -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -578,6 +579,7 @@ mod cloud_tests {
     fn router() -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://example.test".to_string(),
             api_key_env: None,
             api_key: None,
@@ -774,6 +776,7 @@ mod cloud_tests {
             .await;
         let laya = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: server.uri(),
             ..router()
         };
@@ -866,12 +869,14 @@ mod cloud_tests {
             url: server_a.uri(),
             api_key: Some("test-groq-key".to_string()),
             adapter: Some("openai".to_string()),
+            plane: Default::default(),
             ..router()
         };
         let azure = RouterConfig {
             url: server_b.uri(),
             api_key: Some("test-azure-key".to_string()),
             adapter: Some("openai".to_string()),
+            plane: Default::default(),
             ..router()
         };
         let routers = HashMap::from([
@@ -1153,6 +1158,7 @@ mod pricing_tests {
     fn bench_router() -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,

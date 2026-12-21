@@ -26,6 +26,7 @@ fn routers() -> HashMap<String, RouterConfig> {
         "noop".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://example.com".to_string(),
             api_key_env: None,
             api_key: None,

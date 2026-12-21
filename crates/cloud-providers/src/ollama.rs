@@ -260,6 +260,7 @@ mod tests {
 
         let config = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: format!("http://{}", addr),
             api_key_env: None,
             api_key: None,
@@ -297,6 +298,7 @@ mod tests {
         let adapter = OllamaAdapter::new().unwrap();
         let config = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost:11434".to_string(),
             api_key_env: None,
             api_key: None,
@@ -349,6 +351,7 @@ mod tests {
 
         let config = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: format!("http://{}", addr),
             api_key_env: None,
             api_key: None,
@@ -382,6 +385,7 @@ mod tests {
     fn keyless_cfg() -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://127.0.0.1:9".into(),
             api_key_env: None,
             api_key: None,

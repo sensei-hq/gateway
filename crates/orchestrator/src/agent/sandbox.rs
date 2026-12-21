@@ -26,6 +26,9 @@ pub struct CapOutcome {
     pub stdout: String,
     pub stderr: String,
     pub killed: Option<KillReason>,
+    /// True when stdout or stderr hit `ResourceCaps::output_bytes` and was
+    /// truncated (the child kept running; excess output was drained away).
+    pub output_truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +56,36 @@ pub enum KillReason {
 /// cannot be allowed to drift apart when they live in two files.
 pub(crate) const CAPTURE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Drain one pipe to EOF keeping at most `cap` bytes (`None` keeps all).
+/// Past the cap the reader keeps draining — discarding — so the child
+/// never blocks on a full pipe; the bool flags that truncation happened
+/// (gh#157: an output-size cap, deferred since s4 because a flooding
+/// command could exhaust parent memory before the CAS split).
+fn read_capped<R: Read>(h: Option<R>, cap: Option<u64>) -> (Vec<u8>, bool) {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    if let Some(mut h) = h {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match h.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => match cap {
+                    None => buf.extend_from_slice(&chunk[..n]),
+                    Some(c) => {
+                        let room = c.saturating_sub(buf.len() as u64) as usize;
+                        let take = n.min(room);
+                        buf.extend_from_slice(&chunk[..take]);
+                        if take < n {
+                            truncated = true;
+                        }
+                    }
+                },
+            }
+        }
+    }
+    (buf, truncated)
+}
+
 // The thin wrapper is reached by tests + `MacosSandbox`; on Linux the only in-crate caller is
 // `LinuxSandbox`, which uses `spawn_capped_with` directly, so allow dead_code for it there.
 #[allow(dead_code)]
@@ -61,7 +94,7 @@ pub(crate) fn spawn_capped(
     caps: &ResourceCaps,
     stdin: Option<&str>,
 ) -> Result<CapOutcome, OrchestratorError> {
-    spawn_capped_with(argv, caps, stdin, None, &[])
+    spawn_capped_with(argv, caps, stdin, None, &[], None)
 }
 
 /// Like `spawn_capped`, but runs `extra_pre_exec` (if any) in the child AFTER the rlimits and
@@ -74,6 +107,7 @@ pub(crate) fn spawn_capped_with(
     stdin: Option<&str>,
     mut extra_pre_exec: Option<Box<dyn FnMut() -> std::io::Result<()> + Send + Sync>>,
     extra_env: &[(String, String)],
+    cwd: Option<&Path>,
 ) -> Result<CapOutcome, OrchestratorError> {
     let (cmd0, rest) = argv.split_first().ok_or_else(|| OrchestratorError::Tool {
         tool: "sandbox".into(),
@@ -90,15 +124,26 @@ pub(crate) fn spawn_capped_with(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0); // new group; pgid == child pid
-    // AG-8: the egress-proxy steering env (proxy URL + cleared NO_PROXY). `Command::env` adds or
-    // overrides per pair, so the rest of the parent env is inherited unchanged. Empty ⇒ untouched.
+    // gh#157: the child inherits NOTHING from the daemon's environment
+    // (DATABASE_URL &c would leak into every sandboxed command). PATH
+    // alone survives — program lookup for a bare argv[0] needs it, and it
+    // carries no secret. The egress-proxy steering pairs (AG-8) apply on
+    // top, so the proxy URL (and cleared NO_PROXY) still reach the child.
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
     for (k, v) in extra_env {
         command.env(k, v);
+    }
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
     }
 
     // `.max(1)`: a `Some(0)` cap must not become RLIMIT_CPU=0 (an instant SIGXCPU on start).
     let cpu_secs = caps.cpu_ms.map(|ms| ms.div_ceil(1000).max(1));
     let mem = caps.mem_bytes;
+    let out_cap = caps.output_bytes;
     // SAFETY: the closure runs post-fork, before the program starts; setrlimit is
     // async-signal-safe.
     unsafe {
@@ -130,8 +175,8 @@ pub(crate) fn spawn_capped_with(
     // OWN thread (never inline). A child that blocks writing >64KiB of stdout before draining its
     // stdin — or a large stdin payload — would otherwise deadlock the parent before the wall timer
     // is even armed; draining concurrently and writing off-thread keeps the wall cap the backstop.
-    let mut out_h = child.stdout.take();
-    let mut err_h = child.stderr.take();
+    let out_h = child.stdout.take();
+    let err_h = child.stderr.take();
     let stdin_h = child.stdin.take();
     // Readers SEND their captured output over a channel (fire-and-forget — NOT joined). A
     // descendant that escapes the process group via setsid() can hold the pipe write-end open
@@ -140,19 +185,11 @@ pub(crate) fn spawn_capped_with(
     // returns instantly (no truncation).
     let (out_tx, out_rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(h) = out_h.as_mut() {
-            let _ = h.read_to_string(&mut s);
-        }
-        let _ = out_tx.send(s); // ignore if the receiver already gave up
+        let _ = out_tx.send(read_capped(out_h, out_cap)); // ignore if the receiver already gave up
     });
     let (err_tx, err_rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(h) = err_h.as_mut() {
-            let _ = h.read_to_string(&mut s);
-        }
-        let _ = err_tx.send(s);
+        let _ = err_tx.send(read_capped(err_h, out_cap));
     });
     // The stdin writer is fire-and-forget too: a child that never drains a large payload must not
     // block us. Dropping the handle sends EOF.
@@ -226,10 +263,15 @@ pub(crate) fn spawn_capped_with(
     // zero-length wait, which `recv_timeout` treats as a single non-blocking poll — still
     // correct (a reader that has already sent is picked up), and it cannot extend the total.
     let deadline = std::time::Instant::now() + CAPTURE_GRACE;
-    let stdout = out_rx.recv_timeout(CAPTURE_GRACE).unwrap_or_default();
-    let stderr = err_rx
+    let (stdout_bytes, stdout_truncated) = out_rx.recv_timeout(CAPTURE_GRACE).unwrap_or_default();
+    let (stderr_bytes, stderr_truncated) = err_rx
         .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
         .unwrap_or_default();
+    // Lossy conversion: the bounded reader keeps bytes; invalid UTF-8 (or a
+    // multibyte char split by the cap) becomes U+FFFD rather than discarding
+    // the whole stream as the old `read_to_string` error path did (gh#157).
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
     let killed = if wall_killed {
         Some(KillReason::Wall)
@@ -245,6 +287,7 @@ pub(crate) fn spawn_capped_with(
         stdout,
         stderr,
         killed,
+        output_truncated: stdout_truncated || stderr_truncated,
     })
 }
 
@@ -556,6 +599,145 @@ fn relay(client: TcpStream, upstream: TcpStream) {
     let _ = h.join();
 }
 
+/// Resolve argv[0] to the absolute file it would exec, for the read
+/// carve-out (gh#157): an absolute path as-is; a relative path against the
+/// daemon cwd; a bare name via PATH (first hit). `None` when unresolvable
+/// (missing file) — the spawn then fails on its own. Canonicalized so
+/// Seatbelt/landlock path matching sees the real path.
+fn resolve_argv0(argv0: &str) -> Option<PathBuf> {
+    let p = Path::new(argv0);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else if argv0.contains('/') {
+        std::env::current_dir().ok()?.join(p)
+    } else {
+        let path_var = std::env::var_os("PATH")?;
+        let mut found = None;
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(argv0);
+            if cand.is_file() {
+                found = Some(cand);
+                break;
+            }
+        }
+        found?
+    };
+    std::fs::canonicalize(abs).ok()
+}
+
+/// Env override naming a delegated, writable cgroup-v2 root (gh#157).
+// Only the Linux backend calls these; the pure-logic tests run everywhere.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const CGROUP_ROOT_ENV: &str = "SENSEI_SANDBOX_CGROUP_ROOT";
+
+/// Pick the cgroup root for this run (gh#157): the explicit env root when
+/// set (unwritable ⇒ `Err` — the operator asked for delegation, so refuse
+/// loud rather than silently account less), else `/sys/fs/cgroup` when
+/// `probe` can create a leaf there, else `None` (rlimits-only fallback:
+/// cpu/mem totals stay enforced by setrlimit; the cgroup adds real memory
+/// accounting on top). `probe` is injected so the choice is unit-testable.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pick_cgroup_root(
+    explicit: Option<&std::ffi::OsStr>,
+    probe: &dyn Fn(&Path) -> bool,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(root) = explicit {
+        let root = PathBuf::from(root);
+        if probe(&root) {
+            return Ok(Some(root));
+        }
+        return Err(format!(
+            "{CGROUP_ROOT_ENV}={} is not a writable cgroup root",
+            root.display()
+        ));
+    }
+    let default = PathBuf::from("/sys/fs/cgroup");
+    Ok(probe(&default).then_some(default))
+}
+
+/// Decimal digits of `pid` in `buf` (gh#157): formatting without allocation
+/// for the post-fork hook. `buf` holds 16 bytes (an i32 pid is ≤ 10 digits).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pid_digits(pid: i32, buf: &mut [u8; 16]) -> &[u8] {
+    let mut n = u64::from(pid.max(0) as u32);
+    let mut i = buf.len();
+    if n == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    }
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &buf[i..]
+}
+
+/// Directory holding shell crash markers (gh#158): `<base>/.shell-markers`,
+/// one `<idempotency_key>.json` per completed shell effect. `base` is the
+/// executor's workspace base (per-run roots are `<base>/<run_id>`).
+pub(crate) fn shell_markers_dir(base: &Path) -> PathBuf {
+    base.join(".shell-markers")
+}
+
+/// The marker path for one effect, or `None` for a key that cannot be a
+/// filename component (empty, `..`, path separators) — such a key simply
+/// gets no marker (resume pauses, the pre-marker behavior). Structural
+/// keys are sha256 hex, so the guard never fires in practice.
+pub(crate) fn shell_marker_path(markers_dir: &Path, idempotency_key: &str) -> Option<PathBuf> {
+    if idempotency_key.is_empty()
+        || idempotency_key.contains(['/', '\\'])
+        || idempotency_key.contains("..")
+    {
+        return None;
+    }
+    Some(markers_dir.join(format!("{idempotency_key}.json")))
+}
+
+/// Crash reconciler for `shell` effects (gh#158): the marker the tool
+/// wrote under the journaled idempotency key is the proof the command
+/// completed. Present + well-formed ⇒ `Confirmed(marker outcome)` (the
+/// executor redacts + journals it like a live result — see
+/// `reconcile_in_doubt`); absent/corrupt ⇒ `Indeterminate` (pause loud,
+/// never guess, never blind re-run). Register it under `"shell"` next to
+/// the workspace base: `.with_provider("shell", Arc::new(ShellReconciler::new(base)))`.
+/// Without registration, shell resumes keep today's pause behavior.
+pub struct ShellReconciler {
+    markers_dir: PathBuf,
+}
+
+impl ShellReconciler {
+    pub fn new(base: &Path) -> Self {
+        Self {
+            markers_dir: shell_markers_dir(base),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl orchestrator_core::ReconcileProvider for ShellReconciler {
+    async fn reconcile(
+        &self,
+        idempotency_key: &str,
+        _args: &serde_json::Value,
+    ) -> Result<orchestrator_core::ReconcileOutcome, OrchestratorError> {
+        let Some(path) = shell_marker_path(&self.markers_dir, idempotency_key) else {
+            return Ok(orchestrator_core::ReconcileOutcome::Indeterminate);
+        };
+        let Ok(body) = std::fs::read_to_string(&path) else {
+            return Ok(orchestrator_core::ReconcileOutcome::Indeterminate);
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+            return Ok(orchestrator_core::ReconcileOutcome::Indeterminate);
+        };
+        if !v.is_object() || v.get("exit_code").is_none() {
+            return Ok(orchestrator_core::ReconcileOutcome::Indeterminate);
+        }
+        let _ = std::fs::remove_file(&path); // consumed
+        Ok(orchestrator_core::ReconcileOutcome::Confirmed(v))
+    }
+}
+
 /// macOS `sandbox-exec` backend: fs writes confined to the workspace subpath, network per policy.
 #[cfg(target_os = "macos")]
 pub struct MacosSandbox;
@@ -578,7 +760,22 @@ impl Sandbox for MacosSandbox {
                 message: "workspace path contains characters unsafe for a sandbox profile".into(),
             });
         }
-        let profile = macos_profile(spec.workspace, spec.network);
+        // gh#157 read carve-out: the argv0 file itself stays readable even
+        // outside the profile's system prefixes (e.g. ~/.cargo/bin/cargo).
+        // Same metacharacter refusal as the workspace path above.
+        let argv0 = spec.argv.first().and_then(|a0| resolve_argv0(a0));
+        if let Some(a0) = &argv0 {
+            match a0.to_str() {
+                Some(s) if !s.contains(['"', '\\', '\n']) => {}
+                _ => {
+                    return Err(OrchestratorError::Tool {
+                        tool: "sandbox".into(),
+                        message: "argv0 path is unsafe for a sandbox profile".into(),
+                    });
+                }
+            }
+        }
+        let profile = macos_profile(spec.workspace, spec.network, argv0.as_deref());
         let mut wrapped = Vec::with_capacity(spec.argv.len() + 3);
         wrapped.push("sandbox-exec".to_string());
         wrapped.push("-p".to_string());
@@ -594,20 +791,74 @@ impl Sandbox for MacosSandbox {
             NetworkPolicy::Hosts(hosts) => {
                 let proxy = EgressProxy::start(hosts.clone())?;
                 let env = proxy_env(proxy.port());
-                let out = spawn_capped_with(&wrapped, spec.caps, spec.stdin, None, &env);
+                let out = spawn_capped_with(
+                    &wrapped,
+                    spec.caps,
+                    spec.stdin,
+                    None,
+                    &env,
+                    Some(spec.workspace),
+                );
                 drop(proxy); // shut the proxy down once the child has exited
                 out
             }
-            _ => spawn_capped(&wrapped, spec.caps, spec.stdin),
+            _ => spawn_capped_with(
+                &wrapped,
+                spec.caps,
+                spec.stdin,
+                None,
+                &[],
+                Some(spec.workspace),
+            ),
         }
     }
 }
 
-/// Build a Seatbelt profile: deny by default, allow exec + broad READ (a binary needs it to
-/// start), confine WRITES to the workspace subpath, deny network unless the policy allows it.
+/// Build a Seatbelt profile: deny by default, allow exec, confine READS
+/// (gh#157) to the workspace and the system prefixes a binary needs to
+/// start plus the argv0 file, confine WRITES to the workspace subpath,
+/// deny network unless the policy allows it.
 #[cfg(target_os = "macos")]
-fn macos_profile(workspace: &Path, network: &NetworkPolicy) -> String {
+fn macos_profile(workspace: &Path, network: &NetworkPolicy, argv0: Option<&Path>) -> String {
     let ws = workspace.display();
+    // gh#157 read-confinement: dyld + libraries live under /usr and /System
+    // (/bin is a firmlink into the Data volume under /System); /etc and its
+    // /private/etc symlink target carry resolver/passwd/localtime; /dev for
+    // device reads. $HOME, /tmp and other workspaces are unreadable. The
+    // argv0 literal covers tools installed outside the prefixes.
+    // The developer_dir literals cover xcode-select shim resolution
+    // (/usr/bin/python3 &c read /var/select/developer_dir to find the real
+    // tool — system tooling infrastructure, not user data); the metadata
+    // literals cover component traversal (stat checks every component;
+    // `file-read-metadata /var` is denied otherwise).
+    let mut reads = format!(
+        // The literal "/" is load-bearing: dyld reads/stats the root path
+        // itself during startup, and deny-default without a rule for it
+        // aborts every confined binary in dyld (found by bisecting the
+        // profile against /bin/echo; no prefix rule substitutes).
+        "(allow file-read* (literal \"/\"))\n\
+         (allow file-read* (subpath \"{ws}\"))\n\
+         (allow file-read* (subpath \"/usr\"))\n\
+         (allow file-read* (subpath \"/System\"))\n\
+         (allow file-read* (subpath \"/Library\"))\n\
+         (allow file-read* (subpath \"/bin\"))\n\
+         (allow file-read* (subpath \"/sbin\"))\n\
+         (allow file-read* (subpath \"/etc\"))\n\
+         (allow file-read* (subpath \"/private/etc\"))\n\
+         (allow file-read* (subpath \"/dev\"))\n\
+         (allow file-read-metadata (literal \"/var\"))\n\
+         (allow file-read-metadata (literal \"/var/select\"))\n\
+         (allow file-read-metadata (literal \"/private/var\"))\n\
+         (allow file-read-metadata (literal \"/private/var/select\"))\n\
+         (allow file-read* (literal \"/private/var/select/developer_dir\"))\n\
+         (allow file-read* (literal \"/var/select/developer_dir\"))\n"
+    );
+    if let Some(a0) = argv0 {
+        reads.push_str(&format!(
+            "(allow file-read* (literal \"{}\"))\n",
+            a0.display()
+        ));
+    }
     let net = match network {
         // `Hosts(_)` is allow-ALL at the Seatbelt layer (proxy steering only): Seatbelt cannot
         // filter network by destination host/port, so a child that ignores the proxy env and
@@ -619,7 +870,7 @@ fn macos_profile(workspace: &Path, network: &NetworkPolicy) -> String {
     };
     format!(
         "(version 1)\n(deny default)\n(allow process-fork)\n(allow process-exec*)\n\
-         (allow file-read*)\n(allow file-write* (subpath \"{ws}\"))\n\
+         {reads}(allow file-write* (subpath \"{ws}\"))\n\
          (allow file-write-data (literal \"/dev/null\") (literal \"/dev/stdout\") (literal \"/dev/stderr\"))\n\
          {net}\n"
     )
@@ -631,6 +882,93 @@ fn macos_profile(workspace: &Path, network: &NetworkPolicy) -> String {
 /// denied (landlock `ConnectTcp` restricted to the proxy port + a TCP-only seccomp filter).
 /// Unprivileged (landlock ≥ 5.13; the net rules need the landlock network ABI, proven at apply
 /// time by a self-test — see the child hook). Parity target: `MacosSandbox`.
+/// Per-run cgroup leaf (gh#157): `dir` under a delegated root with
+/// `memory.max` set; `procs` is the pre-built `cgroup.procs` CString the
+/// child hook writes its own pid to (syscalls only).
+#[cfg(target_os = "linux")]
+struct CgroupLeaf {
+    dir: PathBuf,
+    procs: std::ffi::CString,
+}
+
+#[cfg(target_os = "linux")]
+static CGROUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Probe whether `root` accepts a new cgroup leaf (gh#157): create +
+/// remove a throwaway leaf. Unwritable roots (the common container case)
+/// fail here and the run falls back to rlimits.
+#[cfg(target_os = "linux")]
+fn probe_cgroup_root(root: &Path) -> bool {
+    let seq = CGROUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe = root.join(format!("gwprobe-{}-{seq}", std::process::id()));
+    match std::fs::create_dir(&probe) {
+        Ok(()) => {
+            let _ = std::fs::remove_dir(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Create this run's cgroup leaf under `root` with `memory.max` set from
+/// the grant's `mem_bytes` (gh#157). CPU deliberately stays RLIMIT_CPU:
+/// `cpu.max` is a *rate* (us per period) while `cpu_ms` is a *total* —
+/// the rlimit enforces the total exactly.
+#[cfg(target_os = "linux")]
+fn setup_cgroup_leaf(root: &Path, mem_bytes: u64) -> std::io::Result<CgroupLeaf> {
+    use std::os::unix::ffi::OsStrExt;
+    let seq = CGROUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = root.join(format!("gw-{}-{seq}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    if let Err(e) = std::fs::write(dir.join("memory.max"), mem_bytes.to_string()) {
+        let _ = std::fs::remove_dir(&dir);
+        return Err(e);
+    }
+    let procs =
+        std::ffi::CString::new(dir.join("cgroup.procs").as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "cgroup path contains NUL")
+        })?;
+    Ok(CgroupLeaf { dir, procs })
+}
+
+/// Tear down a run's cgroup leaf (gh#157): `cgroup.kill` terminates every
+/// remaining member — including setsid escapees the process-group kill
+/// cannot reach — then the empty leaf rmdirs. Best-effort: a leaf that
+/// will not rmdir is a leaked kernel directory, not a correctness issue
+/// for the run that already ended.
+#[cfg(target_os = "linux")]
+fn teardown_cgroup_leaf(dir: &Path) {
+    let _ = std::fs::write(dir.join("cgroup.kill"), "1");
+    for _ in 0..5 {
+        if std::fs::remove_dir(dir).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Join the child's own cgroup leaf (gh#157): write our pid to
+/// `cgroup.procs`. Syscalls only (open/write/close, stack-buffer digits)
+/// — safe in the post-fork hook. Errno-only failures, like the rest of
+/// the hook, so a failed join surfaces as a fail-closed spawn refuse.
+#[cfg(target_os = "linux")]
+fn join_cgroup_self(procs: &std::ffi::CString) -> std::io::Result<()> {
+    let fd = unsafe { libc::open(procs.as_ptr(), libc::O_WRONLY) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let pid = unsafe { libc::getpid() };
+    let mut buf = [0u8; 16];
+    let digits = pid_digits(pid, &mut buf);
+    let written = unsafe { libc::write(fd, digits.as_ptr() as *const libc::c_void, digits.len()) };
+    let _ = unsafe { libc::close(fd) };
+    if written < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub struct LinuxSandbox;
 
@@ -648,7 +986,12 @@ impl Sandbox for LinuxSandbox {
         // BUILD the confinement in the PARENT (the landlock ruleset + seccomp BPF program allocate).
         // Refuse-loud if the fs-confinement can't be built (e.g. an unopenable workspace) — never an
         // unconfined run.
-        let mut ruleset = Some(build_landlock_ruleset(spec.workspace, proxy_port)?);
+        let argv0 = spec.argv.first().and_then(|a0| resolve_argv0(a0));
+        let mut ruleset = Some(build_landlock_ruleset(
+            spec.workspace,
+            proxy_port,
+            argv0.as_deref(),
+        )?);
         // Egress control is a seccomp filter, built in the PARENT (it allocates); refuse-loud if the
         // build fails. `Deny` denies `socket(AF_INET|AF_INET6)` (EPERM); `Hosts` denies non-TCP IP
         // sockets + AF_PACKET + io_uring (TCP stays open for the proxy; landlock restricts the
@@ -665,6 +1008,37 @@ impl Sandbox for LinuxSandbox {
         // proxy) — see `verify_connect_restricted`. The bool moves into the hook; the port is
         // already baked into the env.
         let prove_net = proxy_port.is_some();
+        // gh#157 cgroup memory accounting: only when the grant carries a
+        // mem cap. Explicit env root unwritable ⇒ refuse loud; no
+        // delegation anywhere ⇒ rlimits-only fallback (totals still
+        // enforced; the cgroup adds real RSS accounting + cgroup.kill
+        // containment for setsid escapees).
+        let (cgroup_dir, cgroup_procs): (Option<PathBuf>, Option<std::ffi::CString>) =
+            match spec.caps.mem_bytes {
+                None => (None, None),
+                Some(mem) => {
+                    let explicit = std::env::var_os(CGROUP_ROOT_ENV);
+                    match pick_cgroup_root(explicit.as_deref(), &probe_cgroup_root) {
+                        Err(m) => {
+                            return Err(OrchestratorError::Tool {
+                                tool: "sandbox".into(),
+                                message: m,
+                            });
+                        }
+                        Ok(None) => (None, None),
+                        Ok(Some(root)) => match setup_cgroup_leaf(&root, mem) {
+                            Ok(leaf) => (Some(leaf.dir.clone()), Some(leaf.procs)),
+                            Err(_) if explicit.is_some() => {
+                                return Err(OrchestratorError::Tool {
+                                    tool: "sandbox".into(),
+                                    message: "cgroup leaf setup failed".into(),
+                                });
+                            }
+                            Err(_) => (None, None),
+                        },
+                    }
+                }
+            };
         // APPLY in the CHILD via the extra pre_exec hook. The hook runs post-fork, before execve,
         // so it must be async-signal-safe: it issues syscalls ONLY (`restrict_self` +
         // `apply_filter`; the ruleset AND the BPF program were allocated in the parent) on the
@@ -674,6 +1048,12 @@ impl Sandbox for LinuxSandbox {
         // child. The parent surfaces a failed hook as "spawn ... : Operation not permitted" (a
         // fail-closed refuse).
         let hook: Box<dyn FnMut() -> std::io::Result<()> + Send + Sync> = Box::new(move || {
+            // gh#157 cgroup join FIRST: after landlock restrict_self the
+            // write to cgroup.procs would be denied (writes are confined
+            // to the workspace). Syscalls only, like the rest of the hook.
+            if let Some(procs) = cgroup_procs.as_ref() {
+                join_cgroup_self(procs)?;
+            }
             // `let-else`, not `.expect()`: the FnMut runs once so `None` is unreachable, but never
             // panic post-fork.
             let Some(rs) = ruleset.take() else {
@@ -705,13 +1085,24 @@ impl Sandbox for LinuxSandbox {
             }
             Ok(())
         });
-        let out = spawn_capped_with(spec.argv, spec.caps, spec.stdin, Some(hook), &env);
+        let out = spawn_capped_with(
+            spec.argv,
+            spec.caps,
+            spec.stdin,
+            Some(hook),
+            &env,
+            Some(spec.workspace),
+        );
+        if let Some(dir) = &cgroup_dir {
+            teardown_cgroup_leaf(dir);
+        }
         drop(proxy); // shut the proxy down once the child has exited
         out
     }
 }
 
-/// Build a landlock ruleset: broad READ+execute on `/` (a binary must start + read shared libs),
+/// Build a landlock ruleset: confined READ+execute on the system prefixes (gh#157; a binary
+/// must start + read shared libs),
 /// WRITE (+create/remove/make-* + TRUNCATE/REFER/IOCTL_DEV) confined to the canonical `workspace`
 /// subpath, plus a WriteFile+Truncate carve-out for safe pseudo-devices (`/dev/null` &c) so common
 /// redirects work. Handles the ABI V5 access set (`CompatLevel::BestEffort` degrades gracefully on
@@ -733,6 +1124,7 @@ impl Sandbox for LinuxSandbox {
 fn build_landlock_ruleset(
     workspace: &std::path::Path,
     proxy_port: Option<u16>,
+    argv0: Option<&std::path::Path>,
 ) -> Result<landlock::RulesetCreated, OrchestratorError> {
     use landlock::{
         ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, PathBeneath, PathFd,
@@ -782,11 +1174,21 @@ fn build_landlock_ruleset(
     } else {
         builder
     };
+    // gh#157 read-confinement (parity with the Seatbelt profile): READ
+    // (+execute) only on the system prefixes a binary needs to start —
+    // ld.so + libraries under /lib*, /usr; resolver config under /etc;
+    // devices under /dev. Filtered to paths that exist so merged-/usr
+    // layouts still build. /proc is deliberately absent: a ruleset built
+    // in the parent cannot name the child's /proc/self, and programs
+    // degrade without it.
+    let read_dirs: Vec<&str> = ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/dev"]
+        .into_iter()
+        .filter(|p| std::path::Path::new(p).exists())
+        .collect();
     let ruleset = builder
         .create()
         .map_err(|e| mk(e.to_string()))?
-        // Broad READ+execute on `/` so the binary + its shared libs load.
-        .add_rules(path_beneath_rules(["/"], AccessFs::from_read(abi)))
+        .add_rules(path_beneath_rules(read_dirs, AccessFs::from_read(abi)))
         .map_err(|e| mk(e.to_string()))?
         // WRITE (+create/remove/make-*) confined to the workspace subpath (fd opened above so an
         // unopenable workspace already refused-loud). `from_all` is the same access
@@ -815,6 +1217,19 @@ fn build_landlock_ruleset(
             .map_err(|e| mk(e.to_string()))?
     } else {
         ruleset
+    };
+    // gh#157 argv0 carve-out (parity with macOS): the executable file
+    // itself stays readable/executable outside the system prefixes
+    // (e.g. ~/.cargo/bin/cargo). Unresolvable argv0 gets no carve-out
+    // (the spawn fails on its own).
+    let ruleset = match argv0 {
+        Some(p) => {
+            let fd = PathFd::new(p).map_err(|e| mk(format!("open argv0: {e}")))?;
+            ruleset
+                .add_rule(PathBeneath::new(fd, AccessFs::from_read(abi)))
+                .map_err(|e| mk(e.to_string()))?
+        }
+        None => ruleset,
     };
     Ok(ruleset)
 }
@@ -1028,6 +1443,7 @@ mod tests {
 
     fn caps(wall_ms: Option<u64>, mem_bytes: Option<u64>) -> ResourceCaps {
         ResourceCaps {
+            output_bytes: None,
             cpu_ms: None,
             mem_bytes,
             wall_ms,
@@ -1035,6 +1451,124 @@ mod tests {
     }
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn output_cap_truncates_stdout_and_flags_it() {
+        // gh#157: captured output is bounded by ResourceCaps::output_bytes.
+        // The child keeps draining past the cap (no pipe deadlock — it
+        // exits 0) and the outcome flags that truncation happened.
+        let mut c = caps(Some(5000), None);
+        c.output_bytes = Some(1024);
+        let out = spawn_capped(
+            &argv(&["sh", "-c", "head -c 100000 /dev/zero | tr '\\0' x"]),
+            &c,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, Some(0), "capped child deadlocked: {out:?}");
+        assert_eq!(out.killed, None, "capped child must not be killed: {out:?}");
+        assert!(
+            out.stdout.len() <= 1024,
+            "stdout escaped the cap: {} bytes",
+            out.stdout.len()
+        );
+        assert!(out.output_truncated, "truncation must be flagged: {out:?}");
+    }
+
+    #[test]
+    fn output_under_the_cap_is_not_flagged() {
+        let mut c = caps(Some(5000), None);
+        c.output_bytes = Some(1024);
+        let out = spawn_capped(&argv(&["echo", "hi"]), &c, None).unwrap();
+        assert_eq!(out.stdout, "hi\n");
+        assert!(!out.output_truncated, "under-cap output flagged: {out:?}");
+    }
+
+    #[test]
+    fn cgroup_root_explicit_unwritable_refuses() {
+        // gh#157: an operator-configured delegation root that is not
+        // writable refuses loud — silently falling back would account less
+        // than the configuration promised.
+        let r = pick_cgroup_root(Some(std::ffi::OsStr::new("/nope")), &|_| false);
+        match r {
+            Err(m) => assert!(m.contains("SENSEI_SANDBOX_CGROUP_ROOT"), "{m}"),
+            other => panic!("explicit unwritable root must refuse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cgroup_root_explicit_writable_wins_over_default() {
+        let r = pick_cgroup_root(Some(std::ffi::OsStr::new("/delegated")), &|root| {
+            root == std::path::Path::new("/delegated")
+        })
+        .unwrap();
+        assert_eq!(r, Some(std::path::PathBuf::from("/delegated")));
+    }
+
+    #[test]
+    fn cgroup_root_default_probe_decides() {
+        // gh#157: no explicit root → the well-known v2 root iff a probe
+        // leaf can be created there; probe miss ⇒ None (rlimits fallback).
+        let hit =
+            pick_cgroup_root(None, &|root| root == std::path::Path::new("/sys/fs/cgroup")).unwrap();
+        assert_eq!(hit, Some(std::path::PathBuf::from("/sys/fs/cgroup")));
+        let miss = pick_cgroup_root(None, &|_| false).unwrap();
+        assert_eq!(miss, None);
+    }
+
+    #[test]
+    fn pid_digits_formats_decimal() {
+        let mut buf = [0u8; 16];
+        assert_eq!(pid_digits(0, &mut buf), b"0");
+        assert_eq!(pid_digits(7, &mut buf), b"7");
+        assert_eq!(pid_digits(12345, &mut buf), b"12345");
+        assert_eq!(pid_digits(i32::MAX, &mut buf), b"2147483647");
+    }
+
+    #[tokio::test]
+    async fn shell_marker_roundtrip_confirms_and_consumes() {
+        // gh#158: marker present ⇒ Confirmed(marker value), file consumed;
+        // a second reconcile finds nothing ⇒ Indeterminate (never guess).
+        use orchestrator_core::{ReconcileOutcome, ReconcileProvider as _};
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join(".shell-markers");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("k1.json");
+        std::fs::write(
+            &path,
+            r#"{"exit_code":0,"stdout":"hi\n","stderr":"","killed":null,"output_truncated":false}"#,
+        )
+        .unwrap();
+        let rec = ShellReconciler::new(base.path());
+        let out = rec.reconcile("k1", &serde_json::json!({})).await.unwrap();
+        match out {
+            ReconcileOutcome::Confirmed(v) => assert_eq!(v["stdout"], "hi\n"),
+            other => panic!("marker must confirm: {other:?}"),
+        }
+        assert!(!path.exists(), "confirmed marker is consumed");
+        let out2 = rec.reconcile("k1", &serde_json::json!({})).await.unwrap();
+        assert_eq!(out2, ReconcileOutcome::Indeterminate);
+    }
+
+    #[tokio::test]
+    async fn shell_marker_absent_or_corrupt_is_indeterminate() {
+        // gh#158: no marker, corrupt marker, and traversal-ish keys all
+        // resolve to Indeterminate — the executor pauses loud rather than guess.
+        use orchestrator_core::{ReconcileOutcome, ReconcileProvider as _};
+        let base = tempfile::tempdir().unwrap();
+        let rec = ShellReconciler::new(base.path());
+        let out = rec.reconcile("nope", &serde_json::json!({})).await.unwrap();
+        assert_eq!(out, ReconcileOutcome::Indeterminate);
+        std::fs::create_dir_all(base.path().join(".shell-markers")).unwrap();
+        std::fs::write(base.path().join(".shell-markers/bad.json"), "{not json").unwrap();
+        let out = rec.reconcile("bad", &serde_json::json!({})).await.unwrap();
+        assert_eq!(out, ReconcileOutcome::Indeterminate);
+        let out = rec
+            .reconcile("../escape", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(out, ReconcileOutcome::Indeterminate);
     }
 
     #[test]
@@ -1169,6 +1703,28 @@ mod tests {
     }
 
     #[test]
+    fn child_environment_is_cleared_except_path() {
+        // gh#157: children must not inherit the daemon's environment
+        // (DATABASE_URL &c would leak into every sandboxed command). PATH
+        // alone survives — program lookup needs it.
+        // SAFETY (test): unique var name no other test reads; restored below.
+        unsafe { std::env::set_var("GW157_SECRET", "leakme") };
+        let out = spawn_capped(
+            &argv(&[
+                "sh",
+                "-c",
+                "echo \"S=${GW157_SECRET:-unset} P=${PATH:+set}\"",
+            ]),
+            &caps(Some(5000), None),
+            None,
+        );
+        unsafe { std::env::remove_var("GW157_SECRET") };
+        let out = out.unwrap();
+        assert_eq!(out.stdout, "S=unset P=set\n", "child env leaked: {out:?}");
+        assert_eq!(out.exit_code, Some(0));
+    }
+
+    #[test]
     fn cpu_cap_kills_a_busy_loop() {
         // RLIMIT_CPU is POSIX + implemented on Darwin (unlike RLIMIT_AS). A busy loop capped at 1s
         // CPU is killed by the cpu cap. The delivered signal is arch/kernel-specific: SIGXCPU(24)
@@ -1184,6 +1740,7 @@ mod tests {
                 cpu_ms: Some(1000),
                 mem_bytes: None,
                 wall_ms: Some(15000),
+                output_bytes: None,
             },
             None,
         )
@@ -1328,6 +1885,95 @@ mod tests {
     /// `TcpListener` in the (unsandboxed) test and run the SAME connect under `Any` (positive
     /// control → must connect) and `Deny` (must be blocked). Because the port IS listening, a Deny
     /// failure can only be Seatbelt, never conn-refused.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_denies_read_outside_the_workspace() {
+        // gh#157 read-confinement: a file outside the workspace (and outside
+        // the system prefixes a binary needs to start) must not be readable
+        // by the confined command — broad file-read* is gone.
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().canonicalize().unwrap().join("secret.txt");
+        std::fs::write(&secret, "topsecret").unwrap();
+        let a = argv(&["sh", "-c", &format!("cat {}", secret.display())]);
+        let out = MacosSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(5000), None),
+                network: &orchestrator_core::NetworkPolicy::Deny,
+                stdin: None,
+            })
+            .unwrap();
+        assert!(
+            !out.stdout.contains("topsecret"),
+            "read escaped the workspace (read-confinement is broken): {out:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_allows_reads_the_command_needs_to_start_and_work() {
+        // Contrast (non-vacuous): in-workspace reads and the system prefixes
+        // startup depends on (/bin/sh itself, dyld under /usr + /System)
+        // still work under read-confinement.
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        std::fs::write(root.join("inside.txt"), "from-workspace").unwrap();
+        let a = argv(&[
+            "sh",
+            "-c",
+            &format!(
+                "cat {}/inside.txt; test -r /bin/sh && echo sys-ok",
+                root.display()
+            ),
+        ]);
+        let out = MacosSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(5000), None),
+                network: &orchestrator_core::NetworkPolicy::Deny,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(out.exit_code, Some(0), "confined command failed: {out:?}");
+        assert!(out.stdout.contains("from-workspace"), "{out:?}");
+        assert!(out.stdout.contains("sys-ok"), "{out:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_allows_executing_a_binary_outside_the_system_prefixes() {
+        // The argv0 carve-out: a tool installed outside the system prefixes
+        // (e.g. ~/.cargo/bin) still runs — its own file is readable, its
+        // libraries come from /usr.
+        let outside = tempfile::tempdir().unwrap();
+        let bin = outside.path().canonicalize().unwrap().join("echo-script");
+        // A script, not a copied Mach-O: macOS SIGKILLs copies of system
+        // binaries (sealed signatures), scripts run. The carve-out under
+        // test is the read of the argv0 file itself either way.
+        std::fs::write(&bin, "#!/bin/sh\necho carveout\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let a = vec![bin.to_string_lossy().into_owned()];
+        let out = MacosSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(5000), None),
+                network: &orchestrator_core::NetworkPolicy::Deny,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(out.stdout, "carveout\n", "argv0 carve-out failed: {out:?}");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_network_deny_blocks_a_live_socket_that_any_allows() {
@@ -1584,6 +2230,164 @@ mod tests {
     /// actual `TcpListener` (unsandboxed) and run the SAME connect under `Any` (positive control →
     /// must connect) and `Deny` (must be blocked). Because the port IS listening, a Deny failure can
     /// only be the seccomp `socket(AF_INET)->EPERM`, never connection-refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_denies_read_outside_the_workspace() {
+        // gh#157 read-confinement (landlock parity with the macOS profile):
+        // a file outside the workspace and the system prefixes must not be
+        // readable by the confined command.
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().canonicalize().unwrap().join("secret.txt");
+        std::fs::write(&secret, "topsecret").unwrap();
+        let a = argv(&["sh", "-c", &format!("cat {}", secret.display())]);
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(5000), None),
+                network: &orchestrator_core::NetworkPolicy::Deny,
+                stdin: None,
+            })
+            .unwrap();
+        assert!(
+            !out.stdout.contains("topsecret"),
+            "read escaped the workspace (read-confinement is broken): {out:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_allows_reads_the_command_needs_to_start_and_work() {
+        // Contrast (non-vacuous): in-workspace reads and the system prefixes
+        // startup depends on (/bin/sh, ld.so + libs under /lib, /usr) work.
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        std::fs::write(root.join("inside.txt"), "from-workspace").unwrap();
+        let a = argv(&[
+            "sh",
+            "-c",
+            &format!(
+                "cat {}/inside.txt; test -r /bin/sh && echo sys-ok",
+                root.display()
+            ),
+        ]);
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(5000), None),
+                network: &orchestrator_core::NetworkPolicy::Deny,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(out.exit_code, Some(0), "confined command failed: {out:?}");
+        assert!(out.stdout.contains("from-workspace"), "{out:?}");
+        assert!(out.stdout.contains("sys-ok"), "{out:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_allows_executing_a_binary_outside_the_system_prefixes() {
+        // The argv0 carve-out, landlock parity with macOS.
+        let outside = tempfile::tempdir().unwrap();
+        let bin = outside.path().canonicalize().unwrap().join("echo-script");
+        // A script, not a copied Mach-O: macOS SIGKILLs copies of system
+        // binaries (sealed signatures), scripts run. The carve-out under
+        // test is the read of the argv0 file itself either way.
+        std::fs::write(&bin, "#!/bin/sh\necho carveout\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let a = vec![bin.to_string_lossy().into_owned()];
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(5000), None),
+                network: &orchestrator_core::NetworkPolicy::Deny,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(out.stdout, "carveout\n", "argv0 carve-out failed: {out:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_runs_with_a_mem_cap_without_cgroup_delegation() {
+        // gh#157 fallback half (environment-independent): with no delegated
+        // cgroup root the run proceeds on rlimits and succeeds; delegation
+        // (when present) only changes the accounting mechanism.
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let a = argv(&["sh", "-c", "echo ok"]);
+        let out = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &a,
+                workspace: &root,
+                caps: &caps(Some(5000), Some(64 * 1024 * 1024)),
+                network: &orchestrator_core::NetworkPolicy::Any,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(out.exit_code, Some(0), "mem-capped run failed: {out:?}");
+        assert_eq!(out.stdout, "ok\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_cgroup_memory_cap_kills_a_hog_when_delegated() {
+        // gh#157 enforce half: with a delegated writable cgroup-v2 root, a
+        // 256MiB hog under a 64MiB memory.max must not succeed (real RSS
+        // accounting; RLIMIT_AS bounds virtual size only), while the same
+        // hog uncapped succeeds. AC6-style environment gate: where no
+        // delegation exists this half cannot trigger and the test returns
+        // early — the pick/probe logic is covered unconditionally above.
+        let Some(_root) = pick_cgroup_root(None, &probe_cgroup_root)
+            .expect("probe must not refuse without an explicit root")
+        else {
+            return;
+        };
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let hog = argv(&[
+            "python3",
+            "-c",
+            "x = bytearray(256 * 1024 * 1024); print(len(x))",
+        ]);
+        let capped = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &hog,
+                workspace: &root,
+                caps: &caps(Some(20000), Some(64 * 1024 * 1024)),
+                network: &orchestrator_core::NetworkPolicy::Any,
+                stdin: None,
+            })
+            .unwrap();
+        assert!(
+            capped.exit_code != Some(0),
+            "hog under memory.max must not succeed: {capped:?}"
+        );
+        let free = LinuxSandbox
+            .run(&SandboxSpec {
+                argv: &hog,
+                workspace: &root,
+                caps: &caps(Some(20000), None),
+                network: &orchestrator_core::NetworkPolicy::Any,
+                stdin: None,
+            })
+            .unwrap();
+        assert_eq!(
+            free.exit_code,
+            Some(0),
+            "hog without a cap must succeed: {free:?}"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_network_deny_blocks_a_live_socket_that_any_allows() {

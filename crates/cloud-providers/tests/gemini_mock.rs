@@ -68,6 +68,7 @@ async fn gemini_stream_longer_than_total_timeout_completes() {
     let url = common::spawn_sse_server(parts, true).await;
     let config = RouterConfig {
         adapter: None,
+        plane: Default::default(),
         url,
         api_key: Some("test-key".into()),
         bearer_token: None,

@@ -223,6 +223,7 @@ mod tests {
         let adapter = RecraftAdapter::new().unwrap();
         let config = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://external.api.recraft.ai/v1".to_string(),
             api_key_env: Some("__NONEXISTENT_RECRAFT_KEY_FOR_TEST__".to_string()),
             api_key: None,
@@ -259,6 +260,7 @@ mod tests {
         let adapter = RecraftAdapter::new().unwrap();
         let config = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://127.0.0.1:9".into(),
             api_key_env: None,
             api_key: Some("test-key".into()),

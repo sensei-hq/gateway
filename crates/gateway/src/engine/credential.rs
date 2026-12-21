@@ -380,6 +380,7 @@ mod tests {
     fn router(api_key: Option<String>, bearer_token: Option<String>) -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key,

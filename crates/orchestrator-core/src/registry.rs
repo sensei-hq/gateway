@@ -329,6 +329,12 @@ pub struct ResourceCaps {
     pub mem_bytes: Option<u64>,
     #[serde(default)]
     pub wall_ms: Option<u64>,
+    /// Ceiling on captured stdout/stderr bytes per stream (gh#157). Past
+    /// the cap the reader keeps draining (discarding) so the child never
+    /// deadlocks on a full pipe; the outcome flags the truncation.
+    /// `None` = unbounded capture (the pre-cap behavior).
+    #[serde(default)]
+    pub output_bytes: Option<u64>,
 }
 
 impl Permissions {
@@ -365,6 +371,7 @@ impl ResourceCaps {
         cap_covers(self.cpu_ms, need.cpu_ms)
             && cap_covers(self.mem_bytes, need.mem_bytes)
             && cap_covers(self.wall_ms, need.wall_ms)
+            && cap_covers(self.output_bytes, need.output_bytes)
     }
 }
 
@@ -1570,6 +1577,28 @@ impl AgentDefinition {
     }
 }
 
+/// Parse an `activate_semantic` scalar into a threshold (gh#238): a finite
+/// number in `[0.0, 1.0]`. Anything else — a list, prose, NaN/infinity
+/// (which `f32::from_str` happily accepts), or an out-of-range value — is a
+/// loud parse error naming the key, never a silently-wrong gate.
+fn parse_semantic_threshold(v: &FmValue) -> Result<f32, OrchestratorError> {
+    let err = |got: &str| {
+        OrchestratorError::FrontmatterParse(format!(
+            "activate_semantic must be a number in [0.0, 1.0], got {got:?}"
+        ))
+    };
+    match v {
+        FmValue::Scalar(s) => {
+            let t: f32 = s.trim().parse().map_err(|_| err(s))?;
+            if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+                return Err(err(s));
+            }
+            Ok(t)
+        }
+        FmValue::List(_) => Err(err("a list")),
+    }
+}
+
 impl SkillDef {
     /// Parse a skill from the md+frontmatter subset.
     pub fn from_frontmatter(input: &str) -> Result<Self, OrchestratorError> {
@@ -1579,18 +1608,32 @@ impl SkillDef {
             Some(FmValue::Scalar(s)) => Some(s.clone()),
             _ => None,
         };
-        // A scalar `activate_on` is a loud parse error: forgetting the brackets
-        // (`activate_on: summarize`) must NOT silently become `Always` and defeat
-        // the gate. Absent → Always; empty list → Always (no gating); non-empty
-        // list → OnKeywords.
-        let activation = match f.get("activate_on") {
-            None => Activation::Always,
-            Some(FmValue::List(kw)) if !kw.is_empty() => Activation::OnKeywords(kw.clone()),
-            Some(FmValue::List(_)) => Activation::Always,
-            Some(FmValue::Scalar(_)) => {
-                return Err(OrchestratorError::FrontmatterParse(
-                    "activate_on must be a list, e.g. [summarize, tldr]".into(),
-                ));
+        // gh#238: `activate_semantic: 0.7` selects semantic activation. The
+        // two activation keys are mutually exclusive — a silent precedence
+        // would defeat whichever gate the author meant.
+        if f.contains_key("activate_on") && f.contains_key("activate_semantic") {
+            return Err(OrchestratorError::FrontmatterParse(
+                "activate_on and activate_semantic are mutually exclusive; set only one".into(),
+            ));
+        }
+        let activation = if let Some(v) = f.get("activate_semantic") {
+            Activation::OnSemantic {
+                threshold: parse_semantic_threshold(v)?,
+            }
+        } else {
+            // A scalar `activate_on` is a loud parse error: forgetting the brackets
+            // (`activate_on: summarize`) must NOT silently become `Always` and defeat
+            // the gate. Absent → Always; empty list → Always (no gating); non-empty
+            // list → OnKeywords.
+            match f.get("activate_on") {
+                None => Activation::Always,
+                Some(FmValue::List(kw)) if !kw.is_empty() => Activation::OnKeywords(kw.clone()),
+                Some(FmValue::List(_)) => Activation::Always,
+                Some(FmValue::Scalar(_)) => {
+                    return Err(OrchestratorError::FrontmatterParse(
+                        "activate_on must be a list, e.g. [summarize, tldr]".into(),
+                    ));
+                }
             }
         };
         Ok(SkillDef {
@@ -2908,6 +2951,59 @@ mod tests {
             ),
             "scalar activate_on must be a loud FrontmatterParse, not a silent Always"
         );
+    }
+
+    #[test]
+    fn skill_frontmatter_parses_activate_semantic_into_onsemantic() {
+        // gh#238: the scalar threshold key selects semantic activation.
+        let md = "---\nname: s\nactivate_semantic: 0.7\n---\nBODY\n";
+        let s = SkillDef::from_frontmatter(md).unwrap();
+        assert_eq!(s.activation, Activation::OnSemantic { threshold: 0.7 });
+    }
+
+    #[test]
+    fn skill_frontmatter_activate_semantic_roundtrips_through_serde() {
+        // gh#238: the file form survives the registry (serde) form losslessly.
+        let md = "---\nname: s\nactivate_semantic: 0.7\n---\nBODY\n";
+        let s = SkillDef::from_frontmatter(md).unwrap();
+        let json = serde_json::to_string(&s).unwrap();
+        let back: SkillDef = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.activation, Activation::OnSemantic { threshold: 0.7 });
+        assert_eq!(back.name, s.name);
+    }
+
+    #[test]
+    fn skill_frontmatter_activate_semantic_rejects_bad_values_loudly() {
+        // gh#238: out-of-range, non-numeric, non-finite, and list forms are
+        // parse errors that name the key — never a silent Always.
+        for bad in ["1.5", "-0.1", "high", "NaN", "inf", "[0.7]"] {
+            let md = format!("---\nname: s\nactivate_semantic: {bad}\n---\nBODY\n");
+            match SkillDef::from_frontmatter(&md) {
+                Err(OrchestratorError::FrontmatterParse(msg)) => {
+                    assert!(
+                        msg.contains("activate_semantic"),
+                        "{bad:?} error must name the key: {msg}"
+                    );
+                }
+                other => panic!("activate_semantic {bad:?} must be a loud error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn skill_frontmatter_activate_semantic_with_activate_on_is_a_loud_error() {
+        // gh#238: the two activation keys are mutually exclusive — a silent
+        // precedence would defeat whichever gate the author meant.
+        let md = "---\nname: s\nactivate_on: [summarize]\nactivate_semantic: 0.7\n---\nBODY\n";
+        match SkillDef::from_frontmatter(md) {
+            Err(OrchestratorError::FrontmatterParse(msg)) => {
+                assert!(
+                    msg.contains("activate_semantic"),
+                    "error must name the key: {msg}"
+                );
+            }
+            other => panic!("combined activation keys must be a loud error, got {other:?}"),
+        }
     }
 
     #[test]

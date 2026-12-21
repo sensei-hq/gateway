@@ -34,6 +34,7 @@ const ROUTER_TIMEOUT_MS: u64 = 5000;
 pub fn router_config(url: &str) -> RouterConfig {
     RouterConfig {
         adapter: None,
+        plane: Default::default(),
         url: url.to_string(),
         api_key: Some("test-key".into()),
         bearer_token: None,
@@ -50,6 +51,7 @@ pub fn router_config(url: &str) -> RouterConfig {
 pub fn router_config_missing_key(url: &str) -> RouterConfig {
     RouterConfig {
         adapter: None,
+        plane: Default::default(),
         url: url.to_string(),
         api_key: None,
         bearer_token: None,

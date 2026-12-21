@@ -112,6 +112,7 @@ mod tests {
     fn cfg(url: &str, key: Option<&str>) -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: url.to_string(),
             api_key_env: None,
             api_key: key.map(Into::into),

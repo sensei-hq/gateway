@@ -527,6 +527,7 @@ mod tests {
     fn fixture(api_key: Option<String>, env: Option<String>) -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://x".into(),
             api_key,
             bearer_token: None,

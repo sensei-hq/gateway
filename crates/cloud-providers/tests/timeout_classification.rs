@@ -14,6 +14,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 fn router_config(url: &str, timeout_ms: Option<u64>) -> RouterConfig {
     RouterConfig {
         adapter: None,
+        plane: Default::default(),
         url: url.to_string(),
         api_key_env: None,
         api_key: None,

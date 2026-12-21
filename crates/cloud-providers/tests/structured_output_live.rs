@@ -64,6 +64,7 @@ fn env_pair(key_var: &str, model_var: &str) -> Option<(String, String)> {
 fn router(url: &str, key: String) -> RouterConfig {
     RouterConfig {
         adapter: None,
+        plane: Default::default(),
         url: url.to_string(),
         api_key_env: None,
         api_key: Some(key),

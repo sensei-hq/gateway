@@ -31,6 +31,7 @@ const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ";
 fn cfg(server: &MockServer) -> RouterConfig {
     RouterConfig {
         adapter: None,
+        plane: Default::default(),
         url: format!("{}{ACCOUNT_BASE}", server.uri()),
         api_key: Some("cf-token".into()),
         bearer_token: None,
@@ -261,6 +262,7 @@ async fn live_clef_flash_answers() {
     let account = std::env::var("CLOUDFLARE_ACCOUNT_ID").expect("CLOUDFLARE_ACCOUNT_ID");
     let cfg = RouterConfig {
         adapter: None,
+        plane: Default::default(),
         url: format!("https://api.cloudflare.com/client/v4/accounts/{account}/ai"),
         api_key: None,
         bearer_token: None,

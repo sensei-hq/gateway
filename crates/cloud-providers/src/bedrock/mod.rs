@@ -792,6 +792,7 @@ mod tests {
     fn blank_cfg() -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: String::new(),
             api_key_env: None,
             api_key: None,

@@ -24,6 +24,13 @@ pub struct RouterConfig {
     /// the mismatch in `BuildSkipped` instead of building it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
+    /// Which plane this router runs on (gh#237): `Local` is on-device
+    /// (llama.cpp, ONNX engines), `Cloud` is a hosted provider. Used for
+    /// attempts that have no chain entry (direct dispatch); a chain
+    /// entry's own `plane` (gh#37) keeps precedence. `#[serde(default)]`
+    /// so configs authored before this field parse unchanged (Cloud).
+    #[serde(default)]
+    pub plane: Plane,
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
@@ -75,6 +82,7 @@ impl std::fmt::Debug for RouterConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RouterConfig")
             .field("adapter", &self.adapter)
+            .field("plane", &self.plane)
             .field("url", &self.url)
             .field("api_key_env", &self.api_key_env)
             .field("api_key", &self.api_key.as_ref().map(|_| "***"))
@@ -588,6 +596,7 @@ mod tests {
     fn router_config_debug_redacts_api_key() {
         let cfg = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://x".into(),
             api_key_env: None,
             api_key: Some("sk-super-secret".into()),
@@ -608,9 +617,21 @@ mod tests {
     }
 
     #[test]
+    fn router_config_plane_defaults_to_cloud_and_parses_local() {
+        // gh#237: configs authored before the field parse unchanged (Cloud);
+        // an on-device router declares itself Local (snake_case wire form).
+        let absent: RouterConfig = serde_json::from_str(r#"{"url":"https://x"}"#).unwrap();
+        assert_eq!(absent.plane, Plane::Cloud);
+        let local: RouterConfig =
+            serde_json::from_str(r#"{"url":"https://x","plane":"local"}"#).unwrap();
+        assert_eq!(local.plane, Plane::Local);
+    }
+
+    #[test]
     fn router_config_serde_roundtrip() {
         let config = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://api.openai.com/v1".to_string(),
             api_key_env: Some("OPENAI_API_KEY".to_string()),
             api_key: None,
@@ -643,6 +664,7 @@ mod tests {
         // serializes and deserializes faithfully.
         let config = RouterConfig {
             adapter: Some("openai".to_string()),
+            plane: Default::default(),
             url: "https://api.groq.com/openai/v1".to_string(),
             api_key_env: None,
             api_key: None,
@@ -816,6 +838,7 @@ mod tests {
     fn router_config_api_key_field_serializes() {
         let config = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://api.example.com".to_string(),
             api_key_env: None,
             api_key: Some("sk-literal".to_string()),
@@ -835,6 +858,7 @@ mod tests {
     fn router_config_omits_api_key_when_none() {
         let config = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://api.example.com".to_string(),
             api_key_env: Some("X_KEY".to_string()),
             api_key: None,

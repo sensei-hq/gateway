@@ -318,6 +318,7 @@ mod tests {
     fn ollama_router() -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost:11434".to_string(),
             api_key_env: None,
             api_key: None,

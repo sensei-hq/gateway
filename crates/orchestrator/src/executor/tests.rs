@@ -12866,6 +12866,7 @@ impl crate::agent::sandbox::Sandbox for FakeSandbox {
             stdout: self.stdout.clone(),
             stderr: String::new(),
             killed: None,
+            output_truncated: false,
         })
     }
 }
@@ -12895,6 +12896,7 @@ async fn shell_runs_through_the_sandbox_and_journals() {
                 cpu_ms: None,
                 mem_bytes: None,
                 wall_ms: Some(2000),
+                output_bytes: None,
             },
             // A NON-default network (default is `Deny`) so the assertion below proves the
             // executor forwards the grant's network — a mis-wire hardcoding `Deny`/`Any` fails.
@@ -12957,6 +12959,159 @@ async fn shell_runs_through_the_sandbox_and_journals() {
         orchestrator_core::NetworkPolicy::Hosts(vec!["api.example.com".to_string()]),
         "the sandbox saw the grant's network policy"
     );
+}
+
+/// gh#158 seed: a completed shell run truncated right after its
+/// EffectIntent (the crash point); the live tool's marker survives under
+/// the workspace base. Returns the truncated journal, run, and key.
+async fn seed_in_doubt_shell(
+    base: &std::path::Path,
+    spawns: Arc<AtomicUsize>,
+) -> (InMemoryJournal, RunId, String) {
+    let full = InMemoryJournal::new();
+    let run = RunId(uuid::Uuid::new_v4());
+    let graph = Graph {
+        nodes: vec![agent_node("n1", "a", "run a command")],
+    };
+    let (gw, _c) = scripted_gateway(vec![
+        tool_call_response("t1", "shell", r#"{"argv":["echo","hi"]}"#),
+        final_response("done"),
+    ])
+    .await;
+    let grants = std::collections::HashMap::from([(
+        "shell".to_string(),
+        Permissions {
+            commands: vec!["echo".into()],
+            ..Default::default()
+        },
+    )]);
+    let fake = Arc::new(FakeSandbox {
+        spawns: spawns.clone(),
+        seen: std::sync::Mutex::new(None),
+        stdout: "hello\n".into(),
+    });
+    let tools =
+        Arc::new(ToolRegistry::default().with_tool(Arc::new(crate::agent::tools::ShellTool)));
+    Executor::new(Arc::new(gw), Arc::new(full.clone()), "v1")
+        .with_registry(fs_registry(vec!["shell".into()], grants))
+        .with_tools(tools)
+        .with_workspace_root(base)
+        .with_sandbox(fake)
+        .run(run, &graph)
+        .await
+        .expect("seed shell run completes");
+    let events = full.load(run).await.unwrap();
+    let cut = events
+        .iter()
+        .position(|(_, e)| matches!(e, JournalEvent::EffectIntent { .. }))
+        .expect("seed journaled an EffectIntent");
+    let key = match &events[cut].1 {
+        JournalEvent::EffectIntent {
+            idempotency_key, ..
+        } => idempotency_key.clone(),
+        _ => unreachable!(),
+    };
+    let seeded = InMemoryJournal::new();
+    for (_, e) in &events[..=cut] {
+        seeded.append(run, e.clone()).await.unwrap();
+    }
+    (seeded, run, key)
+}
+
+/// gh#158 resume: fresh executor over the truncated journal with the
+/// marker reconciler registered; the sandbox spawn counter is shared so
+/// a re-spawn on resume is observable.
+async fn resume_in_doubt_shell(
+    journal: InMemoryJournal,
+    run: RunId,
+    base: &std::path::Path,
+    spawns: Arc<AtomicUsize>,
+) -> (RunOutcome, Vec<(Seq, JournalEvent)>) {
+    let graph = Graph {
+        nodes: vec![agent_node("n1", "a", "run a command")],
+    };
+    let (gw, _c) = scripted_gateway(vec![final_response("done")]).await;
+    let grants = std::collections::HashMap::from([(
+        "shell".to_string(),
+        Permissions {
+            commands: vec!["echo".into()],
+            ..Default::default()
+        },
+    )]);
+    let fake = Arc::new(FakeSandbox {
+        spawns,
+        seen: std::sync::Mutex::new(None),
+        stdout: "hello\n".into(),
+    });
+    let tools =
+        Arc::new(ToolRegistry::default().with_tool(Arc::new(crate::agent::tools::ShellTool)));
+    let reconcilers = ReconcileRegistry::default().with_provider(
+        "shell",
+        Arc::new(crate::agent::sandbox::ShellReconciler::new(base)),
+    );
+    let out = Executor::new(Arc::new(gw), Arc::new(journal.clone()), "v1")
+        .with_registry(fs_registry(vec!["shell".into()], grants))
+        .with_tools(tools)
+        .with_workspace_root(base)
+        .with_sandbox(fake)
+        .with_reconcilers(Arc::new(reconcilers))
+        .start(run, &graph)
+        .await
+        .expect("resume yields an outcome");
+    let events = journal.load(run).await.unwrap();
+    (out, events)
+}
+
+/// gh#158 e2e: crash between EffectIntent and EffectRecorded; the marker
+/// the live tool wrote confirms on resume — sandbox NOT re-spawned, outcome
+/// journaled from the marker.
+#[tokio::test]
+async fn shell_crash_resume_confirms_from_marker_without_respawning() {
+    let base = tempfile::tempdir().unwrap();
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let (journal, run, key) = seed_in_doubt_shell(base.path(), spawns.clone()).await;
+    assert_eq!(spawns.load(Ordering::SeqCst), 1, "seed spawned once");
+    let marker = base
+        .path()
+        .join(".shell-markers")
+        .join(format!("{key}.json"));
+    assert!(marker.exists(), "live tool wrote its crash marker");
+    let (out, events) = resume_in_doubt_shell(journal, run, base.path(), spawns.clone()).await;
+    assert!(
+        out.failed.is_none() && out.paused.is_none(),
+        "Confirmed resumes clean: failed={:?} paused={:?}",
+        out.failed,
+        out.paused
+    );
+    assert_eq!(
+        spawns.load(Ordering::SeqCst),
+        1,
+        "sandbox NOT re-spawned on resume"
+    );
+    let rec = recorded_output(&events, &effect_id("n1", 0, 1)).expect("shell effect recorded");
+    assert_eq!(rec["stdout"], serde_json::json!("hello\n"));
+    assert!(!marker.exists(), "confirmed marker is consumed");
+}
+
+/// gh#158 contrast: same crash with the marker deleted ⇒ Indeterminate
+/// ⇒ pause loud (R3), never a blind re-run.
+#[tokio::test]
+async fn shell_crash_resume_without_marker_pauses_loud() {
+    let base = tempfile::tempdir().unwrap();
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let (journal, run, key) = seed_in_doubt_shell(base.path(), spawns.clone()).await;
+    std::fs::remove_file(
+        base.path()
+            .join(".shell-markers")
+            .join(format!("{key}.json")),
+    )
+    .unwrap();
+    let (out, _events) = resume_in_doubt_shell(journal, run, base.path(), spawns.clone()).await;
+    assert!(
+        out.paused.is_some(),
+        "no marker ⇒ Indeterminate ⇒ pause loud: {out:?}"
+    );
+    assert_eq!(spawns.load(Ordering::SeqCst), 1, "never blind-re-runs");
 }
 
 /// SP-4 s4 e2e (AC5): NO sandbox wired ⇒ `shell` refuses LOUD (fail-closed) — the tested
@@ -13044,6 +13199,7 @@ async fn shell_replays_from_memo_without_respawning_on_resume() {
                 cpu_ms: None,
                 mem_bytes: None,
                 wall_ms: Some(2000),
+                output_bytes: None,
             },
             ..Default::default()
         },
@@ -13158,6 +13314,7 @@ async fn shell_stdout_is_redacted() {
                 cpu_ms: None,
                 mem_bytes: None,
                 wall_ms: Some(2000),
+                output_bytes: None,
             },
             ..Default::default()
         },

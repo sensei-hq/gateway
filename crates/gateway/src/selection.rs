@@ -146,8 +146,9 @@ pub struct SelectedModel {
     pub api_model_id: String,
     pub priority: u8,
     pub cost_estimate: Option<CostEstimate>,
-    /// Which plane this candidate runs on (the chain entry's `plane`, gh#37;
-    /// `Plane::Cloud` for the single-model tiers, which carry no entry).
+    /// Which plane this candidate runs on: the chain entry's `plane` when
+    /// the candidate came from a chain (gh#37), else the router's declared
+    /// `plane` (gh#237; Cloud unless the router config says otherwise).
     pub plane: kernel::types::config::Plane,
 }
 
@@ -567,13 +568,10 @@ impl<'a> ModelSelectionService<'a> {
             model_config,
             router_config,
         };
-        self.admit(
-            cand,
-            api_model_id,
-            1,
-            kernel::types::config::Plane::default(),
-            criteria,
-        )
+        // gh#237: no chain entry on this path, so the candidate takes the
+        // plane the router declares (Cloud unless configured otherwise).
+        let plane = cand.router_config.plane;
+        self.admit(cand, api_model_id, 1, plane, criteria)
     }
 
     /// Tier 2/3: Walk chain entries, structurally resolving + gating each, then
@@ -844,6 +842,7 @@ mod tests {
             "ollama".to_string(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "http://localhost:11434".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -857,6 +856,7 @@ mod tests {
             "anthropic".to_string(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "https://api.anthropic.com".to_string(),
                 api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
                 api_key: None,
@@ -1013,6 +1013,74 @@ mod tests {
         let selected = result.selected.unwrap();
         assert_eq!(selected.model, "gemma3:27b");
         assert_eq!(selected.router, "ollama");
+    }
+
+    #[test]
+    fn tier1_direct_selection_uses_the_routers_plane() {
+        // gh#237: a direct (no-chain-entry) candidate takes the plane the
+        // router declares, not the Cloud default.
+        let mut config = test_config();
+        config.routers.get_mut("ollama").unwrap().plane = kernel::types::config::Plane::Local;
+        let cb = test_cb();
+        let cooldown = crate::gates::cooldown::ConnectionCooldownStore::new();
+        let lockout = crate::gates::lockout::ModelLockoutStore::new();
+        let svc = ModelSelectionService::new(&config, &cb, &cooldown, &lockout);
+
+        let result = svc.select(&SelectionCriteria {
+            capability: Capability::TextChat,
+            model: Some("gemma3:27b".to_string()),
+            router: Some("ollama".to_string()),
+            chain: None,
+            budget: None,
+            input_tokens: None,
+            input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
+            preferences: None,
+            caller_credentials: Default::default(),
+        });
+
+        let selected = result.selected.expect("direct candidate admitted");
+        assert_eq!(selected.plane, kernel::types::config::Plane::Local);
+    }
+
+    #[test]
+    fn tier2_chain_entry_plane_wins_over_the_routers_plane() {
+        // gh#237: a chain entry's own plane keeps precedence over the
+        // router's declared plane.
+        let mut config = test_config();
+        for router in config.routers.values_mut() {
+            router.plane = kernel::types::config::Plane::Local;
+        }
+        let cb = test_cb();
+        let cooldown = crate::gates::cooldown::ConnectionCooldownStore::new();
+        let lockout = crate::gates::lockout::ModelLockoutStore::new();
+        let svc = ModelSelectionService::new(&config, &cb, &cooldown, &lockout);
+
+        let result = svc.select_all(&SelectionCriteria {
+            capability: Capability::TextChat,
+            model: None,
+            router: None,
+            chain: Some("chat_chain".to_string()),
+            budget: None,
+            input_tokens: None,
+            input_tokens_pessimistic: None,
+            max_output_tokens: None,
+            needs_structured_output: false,
+            needs_tool_calling: false,
+            needs_vision: false,
+            preferences: None,
+            caller_credentials: Default::default(),
+        });
+
+        assert_eq!(result.all_candidates.len(), 2);
+        assert_eq!(
+            result.all_candidates[0].plane,
+            kernel::types::config::Plane::Cloud,
+            "the chain entry's plane wins over every router's"
+        );
     }
 
     #[test]
@@ -1794,6 +1862,7 @@ mod tests {
             "r".to_string(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -2641,6 +2710,7 @@ mod tests {
                 id.to_string(),
                 RouterConfig {
                     adapter: None,
+                    plane: Default::default(),
                     url: "http://localhost".to_string(),
                     api_key_env: None,
                     api_key: None,
@@ -3089,6 +3159,7 @@ mod tests {
                 id.to_string(),
                 RouterConfig {
                     adapter: None,
+                    plane: Default::default(),
                     url: "http://localhost".to_string(),
                     api_key_env: None,
                     api_key: None,

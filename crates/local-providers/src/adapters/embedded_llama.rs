@@ -347,6 +347,7 @@ mod tests {
         };
         let cfg = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "embedded://embedded-llama".into(),
             api_key_env: None,
             api_key: None,
@@ -383,6 +384,7 @@ mod tests {
                 .expect("backend");
         let cfg = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "embedded://embedded-llama".into(),
             api_key_env: None,
             api_key: None,
