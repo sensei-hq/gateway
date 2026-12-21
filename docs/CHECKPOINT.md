@@ -1,32 +1,38 @@
-# Checkpoint — 2026-12-18
+# Checkpoint — 2026-12-21
 
-Slice: 0.17.0 release — bump cut, docs fix riding release branch.
+Slice: issues #237, #238, #157, #158 done; #159 awaiting design call.
 
-## Done
+## Done (branch feat/237-238-157-158, all test-first red/green)
 
-- All stacks merged to main: #242 foundation, #240 stack (#243–#246),
-  #247 (PR-5), #249 (PR-6), #248 (PR-7), #251 (PR-9), #252 (PR-10),
-  #253 (PR-11 docs), #250 (PR-8) — merge 55ffa15b.
-- `make bump v=minor` on release-0.17.0: full check green, bump commit
-  1ca0ca0e, annotated tag v0.17.0 pushed, 11.1GiB target reclaimed.
-- Fix edits: quickstart + observability pins → v0.17.0, CHANGELOG
-  headed `## 0.17.0 (2026-12-18)`. docs_sync gate 3/3 green.
+- #237 `RouterConfig.plane`: direct dispatch records the router's plane;
+  chain entry keeps precedence; serde default Cloud. 3d540cd2 + 7925668c.
+- #238 `activate_semantic`: OnSemantic frontmatter, mutual exclusion,
+  loud bad values, serde round-trip. 8f293345 + 9f379682.
+- #157 sandbox: env_clear (+PATH, proxy pairs on top), `output_bytes`
+  cap with truncation flag, read-confinement both backends (argv0
+  carve-out; macOS `/` literal + developer_dir shim chain), cgroup-v2
+  memory when delegated (CPU stays rlimit). Reds 7375655b/154c56ee/
+  3e1cf22e/7e7fbf1a; greens 784fbff8/2a8d10d1/fb8c638f.
+- #158 shell crash reconciler (markers under <base>/.shell-markers) +
+  workspace cwd (landed in 2a8d10d1). Reds e1c38710/3b809cd8; green a485b1e9.
+- Docs: feature doc deferred list + CHANGELOG (ade17584).
+- Gates: workspace 2817 passed / 0 failed, clippy -D warnings clean,
+  fmt clean, docs_sync 3/3. Linux sandbox code mirrors patterns;
+  verified by PR CI ubuntu leg (no local cross-cc).
 
 ## Next command
 
-Push release-0.17.0 fix commit, PR → main, merge on green CI. Then
-verify shipped artifact (release-build a bin from tag v0.17.0, run
---version), confirm main CI green, close #239/#240/#241. Sensei
-consumer re-pin to v0.17.0 pending (bump reminder).
+Push branch + PR to main; merge on green CI. #159 saga: questions
+asked (shape / trigger / comp-failure policy), timed out unanswered —
+re-ask in PR description thread / chat when owner present.
 
 ## Open questions
 
-- Owner may revisit 9be58dd (throttled poll waits out the throttle).
-- Relay lane init blocked on user "Deliver account key" click +
-  muse key deposit; then coordinate with StorySmith (rainy-radiance).
+- #159 design (see above). Recommended defaults: per-tool compensation,
+  on run failure, pause loud if a compensation fails.
+- Relay lane init still blocked on user Deliver-account-key click.
+- Owner may revisit 9be58dd (throttled poll) from the #240 stack.
 
 ## Known-broken
 
-- Tag v0.17.0 tree: docs_sync red (quickstart pin lags) until fix
-  commit reaches main — same wart as v0.16.0 (d21f9a47). Harmless.
-- Site client browser tests need Playwright Chromium; CI provides it.
+- Nothing locally. Site browser tests need Playwright Chromium (CI has it).
