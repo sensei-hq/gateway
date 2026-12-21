@@ -1169,6 +1169,28 @@ mod tests {
     }
 
     #[test]
+    fn child_environment_is_cleared_except_path() {
+        // gh#157: children must not inherit the daemon's environment
+        // (DATABASE_URL &c would leak into every sandboxed command). PATH
+        // alone survives — program lookup needs it.
+        // SAFETY (test): unique var name no other test reads; restored below.
+        unsafe { std::env::set_var("GW157_SECRET", "leakme") };
+        let out = spawn_capped(
+            &argv(&[
+                "sh",
+                "-c",
+                "echo \"S=${GW157_SECRET:-unset} P=${PATH:+set}\"",
+            ]),
+            &caps(Some(5000), None),
+            None,
+        );
+        unsafe { std::env::remove_var("GW157_SECRET") };
+        let out = out.unwrap();
+        assert_eq!(out.stdout, "S=unset P=set\n", "child env leaked: {out:?}");
+        assert_eq!(out.exit_code, Some(0));
+    }
+
+    #[test]
     fn cpu_cap_kills_a_busy_loop() {
         // RLIMIT_CPU is POSIX + implemented on Darwin (unlike RLIMIT_AS). A busy loop capped at 1s
         // CPU is killed by the cpu cap. The delivered signal is arch/kernel-specific: SIGXCPU(24)
