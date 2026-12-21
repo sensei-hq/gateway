@@ -12866,6 +12866,7 @@ impl crate::agent::sandbox::Sandbox for FakeSandbox {
             stdout: self.stdout.clone(),
             stderr: String::new(),
             killed: None,
+            output_truncated: false,
         })
     }
 }
@@ -12895,6 +12896,7 @@ async fn shell_runs_through_the_sandbox_and_journals() {
                 cpu_ms: None,
                 mem_bytes: None,
                 wall_ms: Some(2000),
+                output_bytes: None,
             },
             // A NON-default network (default is `Deny`) so the assertion below proves the
             // executor forwards the grant's network — a mis-wire hardcoding `Deny`/`Any` fails.
@@ -13044,6 +13046,7 @@ async fn shell_replays_from_memo_without_respawning_on_resume() {
                 cpu_ms: None,
                 mem_bytes: None,
                 wall_ms: Some(2000),
+                output_bytes: None,
             },
             ..Default::default()
         },
@@ -13158,6 +13161,7 @@ async fn shell_stdout_is_redacted() {
                 cpu_ms: None,
                 mem_bytes: None,
                 wall_ms: Some(2000),
+                output_bytes: None,
             },
             ..Default::default()
         },

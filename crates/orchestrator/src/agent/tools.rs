@@ -895,6 +895,7 @@ impl Tool for ShellTool {
             "stdout": out.stdout,
             "stderr": out.stderr,
             "killed": killed,
+            "output_truncated": out.output_truncated,
         }))
     }
 }
@@ -1482,6 +1483,7 @@ mod tests {
                 stdout: "canned".into(),
                 stderr: String::new(),
                 killed: None,
+                output_truncated: false,
             })
         }
     }
@@ -1534,6 +1536,7 @@ mod tests {
             cpu_ms: None,
             mem_bytes: None,
             wall_ms: Some(1234),
+            output_bytes: None,
         };
         let ctx = shell_ctx(Some(bound(
             rec.clone(),
@@ -1545,7 +1548,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             out,
-            serde_json::json!({"exit_code": 0, "stdout": "canned", "stderr": "", "killed": null})
+            serde_json::json!({"exit_code": 0, "stdout": "canned", "stderr": "", "killed": null, "output_truncated": false})
         );
         // AC8: the sandbox saw the GRANT's caps/network, not anything derived from argv.
         let (a, seen_caps, seen_net) = rec.0.lock().unwrap().clone().unwrap();
@@ -1567,6 +1570,7 @@ mod tests {
                     stdout: String::new(),
                     stderr: String::new(),
                     killed: Some(crate::agent::sandbox::KillReason::Wall),
+                    output_truncated: false,
                 })
             }
         }
@@ -1574,6 +1578,7 @@ mod tests {
             cpu_ms: None,
             mem_bytes: None,
             wall_ms: Some(100),
+            output_bytes: None,
         };
         let ctx = shell_ctx(Some(bound(
             std::sync::Arc::new(KillingSandbox),
@@ -1585,7 +1590,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             out,
-            serde_json::json!({"exit_code": null, "stdout": "", "stderr": "", "killed": "wall"})
+            serde_json::json!({"exit_code": null, "stdout": "", "stderr": "", "killed": "wall", "output_truncated": false})
         );
     }
 
@@ -1601,6 +1606,7 @@ mod tests {
                 cpu_ms: None,
                 mem_bytes: None,
                 wall_ms: Some(1000),
+                output_bytes: None,
             },
             orchestrator_core::NetworkPolicy::Deny,
         )));

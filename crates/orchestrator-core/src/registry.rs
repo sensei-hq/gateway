@@ -329,6 +329,12 @@ pub struct ResourceCaps {
     pub mem_bytes: Option<u64>,
     #[serde(default)]
     pub wall_ms: Option<u64>,
+    /// Ceiling on captured stdout/stderr bytes per stream (gh#157). Past
+    /// the cap the reader keeps draining (discarding) so the child never
+    /// deadlocks on a full pipe; the outcome flags the truncation.
+    /// `None` = unbounded capture (the pre-cap behavior).
+    #[serde(default)]
+    pub output_bytes: Option<u64>,
 }
 
 impl Permissions {
@@ -365,6 +371,7 @@ impl ResourceCaps {
         cap_covers(self.cpu_ms, need.cpu_ms)
             && cap_covers(self.mem_bytes, need.mem_bytes)
             && cap_covers(self.wall_ms, need.wall_ms)
+            && cap_covers(self.output_bytes, need.output_bytes)
     }
 }
 

@@ -26,6 +26,9 @@ pub struct CapOutcome {
     pub stdout: String,
     pub stderr: String,
     pub killed: Option<KillReason>,
+    /// True when stdout or stderr hit `ResourceCaps::output_bytes` and was
+    /// truncated (the child kept running; excess output was drained away).
+    pub output_truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +55,36 @@ pub enum KillReason {
 /// and failing about one full-suite run in six. A bound and the constant it must clear
 /// cannot be allowed to drift apart when they live in two files.
 pub(crate) const CAPTURE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Drain one pipe to EOF keeping at most `cap` bytes (`None` keeps all).
+/// Past the cap the reader keeps draining — discarding — so the child
+/// never blocks on a full pipe; the bool flags that truncation happened
+/// (gh#157: an output-size cap, deferred since s4 because a flooding
+/// command could exhaust parent memory before the CAS split).
+fn read_capped<R: Read>(h: Option<R>, cap: Option<u64>) -> (Vec<u8>, bool) {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    if let Some(mut h) = h {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match h.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => match cap {
+                    None => buf.extend_from_slice(&chunk[..n]),
+                    Some(c) => {
+                        let room = c.saturating_sub(buf.len() as u64) as usize;
+                        let take = n.min(room);
+                        buf.extend_from_slice(&chunk[..take]);
+                        if take < n {
+                            truncated = true;
+                        }
+                    }
+                },
+            }
+        }
+    }
+    (buf, truncated)
+}
 
 // The thin wrapper is reached by tests + `MacosSandbox`; on Linux the only in-crate caller is
 // `LinuxSandbox`, which uses `spawn_capped_with` directly, so allow dead_code for it there.
@@ -90,8 +123,15 @@ pub(crate) fn spawn_capped_with(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0); // new group; pgid == child pid
-    // AG-8: the egress-proxy steering env (proxy URL + cleared NO_PROXY). `Command::env` adds or
-    // overrides per pair, so the rest of the parent env is inherited unchanged. Empty ⇒ untouched.
+    // gh#157: the child inherits NOTHING from the daemon's environment
+    // (DATABASE_URL &c would leak into every sandboxed command). PATH
+    // alone survives — program lookup for a bare argv[0] needs it, and it
+    // carries no secret. The egress-proxy steering pairs (AG-8) apply on
+    // top, so the proxy URL (and cleared NO_PROXY) still reach the child.
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
     for (k, v) in extra_env {
         command.env(k, v);
     }
@@ -99,6 +139,7 @@ pub(crate) fn spawn_capped_with(
     // `.max(1)`: a `Some(0)` cap must not become RLIMIT_CPU=0 (an instant SIGXCPU on start).
     let cpu_secs = caps.cpu_ms.map(|ms| ms.div_ceil(1000).max(1));
     let mem = caps.mem_bytes;
+    let out_cap = caps.output_bytes;
     // SAFETY: the closure runs post-fork, before the program starts; setrlimit is
     // async-signal-safe.
     unsafe {
@@ -130,8 +171,8 @@ pub(crate) fn spawn_capped_with(
     // OWN thread (never inline). A child that blocks writing >64KiB of stdout before draining its
     // stdin — or a large stdin payload — would otherwise deadlock the parent before the wall timer
     // is even armed; draining concurrently and writing off-thread keeps the wall cap the backstop.
-    let mut out_h = child.stdout.take();
-    let mut err_h = child.stderr.take();
+    let out_h = child.stdout.take();
+    let err_h = child.stderr.take();
     let stdin_h = child.stdin.take();
     // Readers SEND their captured output over a channel (fire-and-forget — NOT joined). A
     // descendant that escapes the process group via setsid() can hold the pipe write-end open
@@ -140,19 +181,11 @@ pub(crate) fn spawn_capped_with(
     // returns instantly (no truncation).
     let (out_tx, out_rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(h) = out_h.as_mut() {
-            let _ = h.read_to_string(&mut s);
-        }
-        let _ = out_tx.send(s); // ignore if the receiver already gave up
+        let _ = out_tx.send(read_capped(out_h, out_cap)); // ignore if the receiver already gave up
     });
     let (err_tx, err_rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(h) = err_h.as_mut() {
-            let _ = h.read_to_string(&mut s);
-        }
-        let _ = err_tx.send(s);
+        let _ = err_tx.send(read_capped(err_h, out_cap));
     });
     // The stdin writer is fire-and-forget too: a child that never drains a large payload must not
     // block us. Dropping the handle sends EOF.
@@ -226,10 +259,15 @@ pub(crate) fn spawn_capped_with(
     // zero-length wait, which `recv_timeout` treats as a single non-blocking poll — still
     // correct (a reader that has already sent is picked up), and it cannot extend the total.
     let deadline = std::time::Instant::now() + CAPTURE_GRACE;
-    let stdout = out_rx.recv_timeout(CAPTURE_GRACE).unwrap_or_default();
-    let stderr = err_rx
+    let (stdout_bytes, stdout_truncated) = out_rx.recv_timeout(CAPTURE_GRACE).unwrap_or_default();
+    let (stderr_bytes, stderr_truncated) = err_rx
         .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
         .unwrap_or_default();
+    // Lossy conversion: the bounded reader keeps bytes; invalid UTF-8 (or a
+    // multibyte char split by the cap) becomes U+FFFD rather than discarding
+    // the whole stream as the old `read_to_string` error path did (gh#157).
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
     let killed = if wall_killed {
         Some(KillReason::Wall)
@@ -245,6 +283,7 @@ pub(crate) fn spawn_capped_with(
         stdout,
         stderr,
         killed,
+        output_truncated: stdout_truncated || stderr_truncated,
     })
 }
 
@@ -1028,6 +1067,7 @@ mod tests {
 
     fn caps(wall_ms: Option<u64>, mem_bytes: Option<u64>) -> ResourceCaps {
         ResourceCaps {
+            output_bytes: None,
             cpu_ms: None,
             mem_bytes,
             wall_ms,
@@ -1238,6 +1278,7 @@ mod tests {
                 cpu_ms: Some(1000),
                 mem_bytes: None,
                 wall_ms: Some(15000),
+                output_bytes: None,
             },
             None,
         )
