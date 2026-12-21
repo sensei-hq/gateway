@@ -2911,6 +2911,59 @@ mod tests {
     }
 
     #[test]
+    fn skill_frontmatter_parses_activate_semantic_into_onsemantic() {
+        // gh#238: the scalar threshold key selects semantic activation.
+        let md = "---\nname: s\nactivate_semantic: 0.7\n---\nBODY\n";
+        let s = SkillDef::from_frontmatter(md).unwrap();
+        assert_eq!(s.activation, Activation::OnSemantic { threshold: 0.7 });
+    }
+
+    #[test]
+    fn skill_frontmatter_activate_semantic_roundtrips_through_serde() {
+        // gh#238: the file form survives the registry (serde) form losslessly.
+        let md = "---\nname: s\nactivate_semantic: 0.7\n---\nBODY\n";
+        let s = SkillDef::from_frontmatter(md).unwrap();
+        let json = serde_json::to_string(&s).unwrap();
+        let back: SkillDef = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.activation, Activation::OnSemantic { threshold: 0.7 });
+        assert_eq!(back.name, s.name);
+    }
+
+    #[test]
+    fn skill_frontmatter_activate_semantic_rejects_bad_values_loudly() {
+        // gh#238: out-of-range, non-numeric, non-finite, and list forms are
+        // parse errors that name the key — never a silent Always.
+        for bad in ["1.5", "-0.1", "high", "NaN", "inf", "[0.7]"] {
+            let md = format!("---\nname: s\nactivate_semantic: {bad}\n---\nBODY\n");
+            match SkillDef::from_frontmatter(&md) {
+                Err(OrchestratorError::FrontmatterParse(msg)) => {
+                    assert!(
+                        msg.contains("activate_semantic"),
+                        "{bad:?} error must name the key: {msg}"
+                    );
+                }
+                other => panic!("activate_semantic {bad:?} must be a loud error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn skill_frontmatter_activate_semantic_with_activate_on_is_a_loud_error() {
+        // gh#238: the two activation keys are mutually exclusive — a silent
+        // precedence would defeat whichever gate the author meant.
+        let md = "---\nname: s\nactivate_on: [summarize]\nactivate_semantic: 0.7\n---\nBODY\n";
+        match SkillDef::from_frontmatter(md) {
+            Err(OrchestratorError::FrontmatterParse(msg)) => {
+                assert!(
+                    msg.contains("activate_semantic"),
+                    "error must name the key: {msg}"
+                );
+            }
+            other => panic!("combined activation keys must be a loud error, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn tool_spec_deserializes_activation_default_and_onkeywords() {
         // Absent → Always.
         let t: ToolSpec =
