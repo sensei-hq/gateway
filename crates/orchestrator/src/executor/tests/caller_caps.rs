@@ -276,6 +276,7 @@ fn caller_caps_chain_config(max_output_tokens: u32) -> GatewayConfig {
         "r".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,

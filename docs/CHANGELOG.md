@@ -4,6 +4,15 @@ One entry per workspace release (v0.1.0 … v0.17.0). The workspace version is
 tracked in `Cargo.toml`; every crate inherits it, and `site/package.json`
 carries its own copy, so bump both together.
 
+## Unreleased
+
+### Fixed
+
+- **`RouterConfig.plane` (gh#237):** a router can declare its plane (`"local"` for
+  on-device engines). Direct-dispatch attempts (no chain entry) now record the
+  router's declared plane instead of always recording Cloud; a chain entry's own
+  `plane` still wins. Configs without the field parse unchanged (Cloud).
+
 ## 0.17.0 (2026-12-18) — #239, #240, #241, #242
 
 ### Breaking

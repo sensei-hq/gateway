@@ -19,6 +19,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 fn router(url: &str) -> RouterConfig {
     RouterConfig {
         adapter: None,
+        plane: Default::default(),
         url: url.to_string(),
         api_key_env: None,
         api_key: Some("test-key".into()),
@@ -142,6 +143,7 @@ fn anthropic_reply() -> ResponseTemplate {
 fn router_with(url: &str, api_key: &str, headers: HashMap<String, String>) -> RouterConfig {
     RouterConfig {
         adapter: None,
+        plane: Default::default(),
         url: url.to_string(),
         api_key_env: None,
         api_key: Some(api_key.to_string()),

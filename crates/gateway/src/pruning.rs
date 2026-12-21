@@ -119,6 +119,7 @@ mod tests {
     fn router(enabled: bool) -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://example".into(),
             api_key_env: None,
             api_key: None,

@@ -20,6 +20,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 fn router(url: String) -> RouterConfig {
     RouterConfig {
         adapter: None,
+        plane: Default::default(),
         url,
         api_key_env: None,
         api_key: None,

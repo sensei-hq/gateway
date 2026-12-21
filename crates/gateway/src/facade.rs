@@ -578,6 +578,7 @@ mod cloud_tests {
     fn router() -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://example.test".to_string(),
             api_key_env: None,
             api_key: None,
@@ -1153,6 +1154,7 @@ mod pricing_tests {
     fn bench_router() -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,

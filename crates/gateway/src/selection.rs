@@ -146,8 +146,9 @@ pub struct SelectedModel {
     pub api_model_id: String,
     pub priority: u8,
     pub cost_estimate: Option<CostEstimate>,
-    /// Which plane this candidate runs on (the chain entry's `plane`, gh#37;
-    /// `Plane::Cloud` for the single-model tiers, which carry no entry).
+    /// Which plane this candidate runs on: the chain entry's `plane` when
+    /// the candidate came from a chain (gh#37), else the router's declared
+    /// `plane` (gh#237; Cloud unless the router config says otherwise).
     pub plane: kernel::types::config::Plane,
 }
 
@@ -567,13 +568,10 @@ impl<'a> ModelSelectionService<'a> {
             model_config,
             router_config,
         };
-        self.admit(
-            cand,
-            api_model_id,
-            1,
-            kernel::types::config::Plane::default(),
-            criteria,
-        )
+        // gh#237: no chain entry on this path, so the candidate takes the
+        // plane the router declares (Cloud unless configured otherwise).
+        let plane = cand.router_config.plane;
+        self.admit(cand, api_model_id, 1, plane, criteria)
     }
 
     /// Tier 2/3: Walk chain entries, structurally resolving + gating each, then
@@ -844,6 +842,7 @@ mod tests {
             "ollama".to_string(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "http://localhost:11434".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -857,6 +856,7 @@ mod tests {
             "anthropic".to_string(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "https://api.anthropic.com".to_string(),
                 api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
                 api_key: None,
@@ -1862,6 +1862,7 @@ mod tests {
             "r".to_string(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -2709,6 +2710,7 @@ mod tests {
                 id.to_string(),
                 RouterConfig {
                     adapter: None,
+                    plane: Default::default(),
                     url: "http://localhost".to_string(),
                     api_key_env: None,
                     api_key: None,
@@ -3157,6 +3159,7 @@ mod tests {
                 id.to_string(),
                 RouterConfig {
                     adapter: None,
+                    plane: Default::default(),
                     url: "http://localhost".to_string(),
                     api_key_env: None,
                     api_key: None,

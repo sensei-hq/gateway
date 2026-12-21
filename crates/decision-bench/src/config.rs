@@ -69,6 +69,7 @@ impl BenchConfig {
         }
         let router = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: m.url.clone(),
             api_key_env: m.api_key_env.clone(),
             api_key: None,

@@ -27,6 +27,7 @@ use common::{assert_authentication_error, router_config};
 fn keyless(url: &str) -> RouterConfig {
     RouterConfig {
         adapter: None,
+        plane: Default::default(),
         url: url.to_string(),
         api_key: None,
         bearer_token: None,

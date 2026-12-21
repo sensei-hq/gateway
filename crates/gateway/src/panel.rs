@@ -250,6 +250,7 @@ mod tests {
             "r".to_string(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "http://x".into(),
                 api_key_env: None,
                 api_key: None,

@@ -90,6 +90,7 @@ fn router(
 ) -> RouterConfig {
     RouterConfig {
         adapter: None,
+        plane: Default::default(),
         url: url.to_string(),
         api_key_env: api_key_env.map(str::to_string),
         api_key,

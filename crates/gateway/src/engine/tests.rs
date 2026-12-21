@@ -21,6 +21,7 @@ pub(super) fn test_config_with_noop() -> GatewayConfig {
         "noop".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -122,6 +123,7 @@ pub(super) fn priced_gateway_config() -> GatewayConfig {
         "priced".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -279,6 +281,7 @@ async fn execute_dispatches_rerank_through_the_registered_adapter() {
         "rerank".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -469,6 +472,7 @@ async fn chain_selection_injects_resolved_api_model_id() {
         "noop".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -2036,6 +2040,7 @@ async fn reserved_capability_returns_unsupported_not_no_adapter() {
         "r".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -2736,6 +2741,7 @@ pub(super) fn test_config_with_failing_and_noop() -> GatewayConfig {
         "failing".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -2749,6 +2755,7 @@ pub(super) fn test_config_with_failing_and_noop() -> GatewayConfig {
         "noop".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -3547,6 +3554,7 @@ pub(super) fn a_fail_a2_b_chain_gateway(triggers: Vec<FallbackTrigger>) -> Gatew
             r.to_string(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -3636,6 +3644,7 @@ pub(super) fn same_router_only_chain_gateway(triggers: Vec<FallbackTrigger>) -> 
         "failing".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -3913,6 +3922,7 @@ pub(super) fn cap_config() -> GatewayConfig {
         "cap".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -4137,6 +4147,7 @@ async fn execute_all_fail_returns_error() {
         "failing".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -4222,6 +4233,7 @@ async fn execute_adapter_not_found() {
         "ghost".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -4235,6 +4247,7 @@ async fn execute_adapter_not_found() {
         "noop".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -4345,6 +4358,7 @@ async fn execute_all_fail_populates_attempts_detail() {
             id.to_string(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -5083,6 +5097,7 @@ async fn execute_stream_yields_chunks_then_done_with_cost() {
         "priced".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -5203,6 +5218,7 @@ async fn execute_stream_falls_back_before_first_byte() {
             id.to_string(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -5866,6 +5882,7 @@ async fn execute_stream_terminal_credits_on_one_router_exhausts_all_gated() {
 pub(super) fn router(enabled: bool) -> RouterConfig {
     RouterConfig {
         adapter: None,
+        plane: Default::default(),
         url: "http://localhost".to_string(),
         api_key_env: None,
         api_key: None,
@@ -7329,6 +7346,7 @@ pub(super) fn ab_chain_config_priced(
             id.to_string(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -7647,6 +7665,7 @@ async fn all_structural_selection_stays_no_candidates() {
         "A".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -7971,6 +7990,7 @@ pub(super) fn window_chain_config(big: u32, small: u32) -> GatewayConfig {
         "noop".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -8455,6 +8475,7 @@ async fn a_mid_stream_failure_is_recorded_as_a_failure() {
         "mid".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -8562,6 +8583,7 @@ async fn a_completed_stream_is_recorded_as_a_success_with_its_throughput() {
         "priced".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -8741,6 +8763,7 @@ pub(super) fn single_endpoint_config(id: &str) -> GatewayConfig {
         id.to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -9138,6 +9161,7 @@ pub(super) fn mid_gateway_config() -> GatewayConfig {
         "mid".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -11402,6 +11426,7 @@ fn chain_gateway_with(
             r.to_string(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -12791,6 +12816,7 @@ fn all_triggers_chain(
             r.to_string(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -13967,6 +13993,7 @@ fn two_chain_panel_config() -> GatewayConfig {
             r.to_string(),
             RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,
@@ -14130,6 +14157,7 @@ fn addressed_consensus_gateway() -> (Gateway, Arc<ScriptedChatFake>) {
         "noop".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,

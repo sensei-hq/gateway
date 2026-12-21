@@ -1441,6 +1441,7 @@ mod tests {
     fn router() -> crate::types::config::RouterConfig {
         crate::types::config::RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -2155,6 +2156,7 @@ mod tests {
             router: "r".to_string(),
             router_config: RouterConfig {
                 adapter: None,
+                plane: Default::default(),
                 url: "http://localhost".to_string(),
                 api_key_env: None,
                 api_key: None,

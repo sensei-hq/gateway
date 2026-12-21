@@ -435,6 +435,7 @@ mod tests {
     fn keyed_config() -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://127.0.0.1:9".into(),
             api_key_env: None,
             api_key: Some("test-key".into()),

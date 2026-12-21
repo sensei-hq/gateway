@@ -640,6 +640,7 @@ mod tests {
     fn cfg(url: &str) -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: url.into(),
             api_key: None,
             bearer_token: None,

@@ -238,6 +238,7 @@ fn single_chain_config_with_output_limit(max_output_tokens: u32) -> GatewayConfi
         "r".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -361,6 +362,7 @@ pub fn two_window_chain_config() -> GatewayConfig {
         "r".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -741,6 +743,7 @@ fn single_decision_chain_config() -> GatewayConfig {
         "d".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,
@@ -1702,6 +1705,7 @@ pub async fn fallover_gateway() -> (Gateway, CallLog) {
         "r".to_string(),
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://localhost".to_string(),
             api_key_env: None,
             api_key: None,

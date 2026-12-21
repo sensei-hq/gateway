@@ -368,6 +368,7 @@ mod tests {
     fn config_with_headers(headers: std::collections::HashMap<String, String>) -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://api.anthropic.com".to_string(),
             api_key_env: None,
             api_key: None,
@@ -471,6 +472,7 @@ mod tests {
         let adapter = AnthropicAdapter::new().unwrap();
         let config = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://api.anthropic.com".to_string(),
             api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
             api_key: None,
@@ -509,6 +511,7 @@ mod tests {
     fn keyed_config() -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://127.0.0.1:9".into(),
             api_key_env: None,
             api_key: Some("test-key".into()),

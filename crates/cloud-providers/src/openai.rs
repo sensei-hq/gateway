@@ -406,6 +406,7 @@ mod tests {
         cfg_headers.insert("X-Test".into(), "true".into());
         let cfg = kernel::types::config::RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://example.com".into(),
             api_key_env: None,
             api_key: None,
@@ -514,6 +515,7 @@ mod tests {
         let adapter = OpenAIAdapter::new().unwrap();
         let config = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://api.openai.com".to_string(),
             api_key_env: Some("OPENAI_API_KEY".to_string()),
             api_key: None,
@@ -571,6 +573,7 @@ mod tests {
         let adapter = OpenAIAdapter::new().unwrap();
         let config = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://api.openai.com".to_string(),
             api_key_env: Some("__NONEXISTENT_OPENAI_KEY_FOR_TEST__".to_string()),
             api_key: None,
@@ -611,6 +614,7 @@ mod tests {
     fn keyed_config() -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://127.0.0.1:9".into(),
             api_key_env: None,
             api_key: Some("test-key".into()),

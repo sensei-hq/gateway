@@ -110,6 +110,7 @@ impl crate::adapters::DecisionModel for Decider {
 fn router() -> RouterConfig {
     RouterConfig {
         adapter: None,
+        plane: Default::default(),
         url: "http://localhost".into(),
         api_key_env: None,
         api_key: None,

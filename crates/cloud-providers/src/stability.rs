@@ -211,6 +211,7 @@ mod tests {
         let adapter = StabilityAdapter::new().unwrap();
         let config = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "https://api.stability.ai/v2beta".to_string(),
             api_key_env: Some("__NONEXISTENT_STABILITY_KEY_FOR_TEST__".to_string()),
             api_key: None,
@@ -247,6 +248,7 @@ mod tests {
         let adapter = StabilityAdapter::new().unwrap();
         let config = RouterConfig {
             adapter: None,
+            plane: Default::default(),
             url: "http://127.0.0.1:9".into(),
             api_key_env: None,
             api_key: Some("test-key".into()),

@@ -147,6 +147,7 @@ pub fn with_reference_tiers_and_chains(
 fn router(url: &str, key_env: Option<&str>) -> RouterConfig {
     RouterConfig {
         adapter: None,
+        plane: Default::default(),
         url: url.into(),
         api_key_env: key_env.map(str::to_string),
         api_key: None,
