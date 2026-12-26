@@ -1,10 +1,18 @@
 # Changelog — sensei gateway
 
-One entry per workspace release (v0.1.0 … v0.17.0). The workspace version is
+One entry per workspace release (v0.1.0 … v0.18.0). The workspace version is
 tracked in `Cargo.toml`; every crate inherits it, and `site/package.json`
 carries its own copy, so bump both together.
 
-## Unreleased
+## 0.18.0 (2026-12-26) — dependency refresh (dependabot batch)
+
+### Changed
+
+- **Dependency sweep:** all workspace dependencies bumped to current releases
+  (tokio, serde, sqlx, reqwest, arrow stack, tracing, rustls stack, and the
+  GitHub Actions in CI). No API changes for consumers beyond the entries below.
+
+### Fixed
 
 ### Fixed
 
