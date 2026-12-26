@@ -8,7 +8,7 @@ reference version see `docs/features/observability/metrics-and-spans.md`.
 ## Dependencies
 
 ```toml
-gateway = { package = "sensei-gateway", git = "https://github.com/sensei-hq/gateway", tag = "v0.17.0", features = ["metrics"] }
+gateway = { package = "sensei-gateway", git = "https://github.com/sensei-hq/gateway", tag = "v0.18.0", features = ["metrics"] }
 # tracing spans need no feature; `tracing` is an unconditional dependency.
 ```
 
